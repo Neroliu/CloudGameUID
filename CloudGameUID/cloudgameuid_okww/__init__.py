@@ -148,9 +148,12 @@ _SUBCOMMAND_ALIASES: dict[str, str] = {
     "": "help",
     "帮助": "help",
     "help": "help",
+    "重新登录": "relogin",
+    "重登": "relogin",
+    "网页登录": "relogin",
+    "relogin": "relogin",
     "登录": "login",
     "绑定": "login",
-    "网页登录": "login",
     "login": "login",
     "bind": "login",
     "确认登录": "confirm_login",
@@ -655,7 +658,8 @@ def _format_help(cmd: str) -> str:
     return "\n".join(
         [
             f"🌊 OK-WW 云·鸣潮助手指令（前缀：{cmd}，可在后台配置修改，与其它云游戏共享排队）",
-            f"• {cmd}登录[别名] / {cmd}绑定[别名]：校验登录态或通过合并转发发送一次性安全网页登录链接",
+            f"• {cmd}登录[别名] / {cmd}绑定[别名]：新增账号或校验登录态，发送一次性安全网页登录链接",
+            f"• {cmd}重新登录[别名] / {cmd}网页登录[别名]：强制使用全新会话打开网页重新登录（换手机号/重登用）",
             f"• {cmd}确认登录：手动同步校验当前网页登录状态（兜底指令）",
             f"• {cmd}用户列表[全部]：查看已绑定账号、登录态、任务与自动每日状态（主人可查全部）",
             f"• {cmd}切换<序号/别名> / {cmd}解绑<序号/别名>：切换当前账号或解除绑定",
@@ -1260,7 +1264,7 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
             await bot.send(f"⏹️ 已关闭 OK-WW 无头浏览器，当前状态：{st.state}")
             return
 
-        if action == "login":
+        if action in {"login", "relogin"}:
             sender = make_session_sender(bot, ev, logger_tag="OK-WW")
             is_group = getattr(ev, "user_type", "group") == "group" or bool(getattr(ev, "group_id", None))
             reply = await _SESSION_MANAGER.start_web_login(
@@ -1278,6 +1282,7 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
                 is_group=is_group,
                 bot_id=str(getattr(ev, "bot_id", "") or ""),
                 temp_dir=TEMP_PATH,
+                force_web_login=(action == "relogin"),
             )
             if reply is not None and reply != "":
                 await bot.send(reply)

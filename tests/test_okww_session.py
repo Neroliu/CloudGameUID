@@ -241,3 +241,73 @@ class OKWWSessionTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
             self.assertFalse(store.get_active_account("20001").session_valid)
             self.assertTrue(any("登录态已过期" in str(m) for m in pushed))
+
+    async def test_unbind_then_relogin_uses_fresh_tag_and_forces_web_login(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = self.bindings_mod.OKWWBindingStore(Path(tmpdir) / "okww_bindings.json")
+            # Bind then delete/unbind 账号1
+            store.bind_account("20001", "账号1", "okww_20001_账号1", session_valid=True)
+            store.unbind_account("20001", "账号1")
+
+            coord = self.coord_mod.CloudTaskCoordinator()
+            login_store = self.web_mod.OKWWLoginSessionStore()
+            mgr = self.session_mod.OKWWSessionManager(
+                store, coordinator=coord, login_store=login_store
+            )
+            client = _FakeOKWWClient(
+                self.client_mod.OKWWTaskStatus,
+                self.client_mod.OKWWCloudStatus,
+                self.client_mod.OKWWLoginStatus,
+            )
+            # Even if server initially reports logged_in=True, newly-bound account MUST NOT skip web login!
+            client.cloud_seq = [
+                self.client_mod.OKWWCloudStatus(state="stopped", connected=False, logged_in=False),
+                self.client_mod.OKWWCloudStatus(state="logged_in_lobby", connected=True, logged_in=True),
+            ]
+            client.login_seq = [
+                self.client_mod.OKWWLoginStatus(ok=True, connected=True, logged_in=True, stage="logged_in", state="logged_in_lobby", login_dialog_visible=True),
+                self.client_mod.OKWWLoginStatus(ok=True, connected=True, logged_in=True, stage="logged_in", state="logged_in_lobby", login_dialog_visible=True),
+            ]
+
+            pushed = []
+
+            async def _send(p):
+                pushed.append(p)
+
+            sender = self.sender_mod.SessionSender(_send, user_id="20001", is_group=True)
+            reply = await mgr.start_web_login(
+                client,
+                user_id="20001",
+                user_pm=6,
+                requested_alias=None,
+                send=sender,
+                cmd_prefix="okww",
+                login_base_url="https://bot.example.com",
+                login_ttl=300,
+                forward=True,
+                is_group=True,
+                bot_id="onebot",
+                poll_interval=0.01,
+            )
+
+            # 1. Must use a fresh tag, NOT the retired okww_20001_账号1
+            self.assertNotEqual(client.started_tags[-1], "okww_20001_账号1")
+            # 2. Must send merged-forward web login link (not auto-succeed!)
+            self.assertEqual(reply["type"], "node")
+            self.assertTrue(any("/okww/i/" in str(item) for item in reply["data"]))
+
+            # 3. Wait a couple polls: MUST NOT falsely auto-succeed on stale initial logged_in=True
+            await asyncio.sleep(0.05)
+            self.assertIsNotNone(coord.active_entry)
+            self.assertEqual(pushed, [])
+
+            # 4. Once user explicitly confirms via web page / confirm command, it succeeds & binds
+            await mgr.confirm_web_login(client, user_id="20001", user_pm=6)
+            for _ in range(50):
+                if coord.active_entry is None:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIsNone(coord.active_entry)
+            acc = store.get_active_account("20001")
+            self.assertIsNotNone(acc)
+            self.assertEqual(acc.account_tag, client.started_tags[-1])

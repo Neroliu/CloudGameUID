@@ -228,8 +228,28 @@ class OKWWSessionManager:
         bot_id: str = "",
         temp_dir: Path | None = None,
         poll_interval: float = 3.0,
+        force_web_login: bool = False,
     ) -> Any:
-        alias, account_tag = self.bindings.allocate_alias_and_tag(user_id, requested_alias)
+        existing_account = (
+            self.bindings.resolve_account(user_id, requested_alias)
+            if (requested_alias and requested_alias.strip())
+            else None
+        )
+        alias, account_tag = self.bindings.allocate_alias_and_tag(
+            user_id,
+            requested_alias,
+            force_new_tag=force_web_login,
+        )
+        if existing_account is None and requested_alias is None and force_web_login:
+            existing_account = self.bindings.get_active_account(user_id)
+
+        # New/re-bound accounts (e.g. after deleting an old account) or explicit relogin MUST open web login
+        allow_reuse_saved_session = (
+            (not force_web_login)
+            and (existing_account is not None)
+            and existing_account.session_valid
+            and existing_account.account_tag == account_tag
+        )
 
         async def _execute(ctx: CloudTaskContext) -> None:
             task_status = await client.get_task_status()
@@ -273,7 +293,7 @@ class OKWWSessionManager:
                 await ctx.report_started(f"🚧 云·鸣潮服务器维护中，无法登录：{detail}")
                 return
 
-            if login_status.is_logged_in:
+            if allow_reuse_saved_session and login_status.is_logged_in:
                 self.bindings.bind_account(
                     user_id,
                     alias,
@@ -284,7 +304,8 @@ class OKWWSessionManager:
                 await self._stop_backend_safely(client, context="复用登录态完成")
                 msg = (
                     f"✅ 检测到账号【{alias}】已有有效的云·鸣潮持久化登录态！\n"
-                    f"已完成绑定并设为当前账号，可直接发送 {cmd_prefix}运行 或 {cmd_prefix}开启自动每日。"
+                    f"已完成绑定并设为当前账号，可直接发送 {cmd_prefix}运行 或 {cmd_prefix}开启自动每日。\n"
+                    f"如需切换其他手机号重新登录，请发送 {cmd_prefix}重新登录{alias}。"
                 )
                 if ctx.was_queued:
                     await ctx.report_started(None)
@@ -294,9 +315,12 @@ class OKWWSessionManager:
                 return
 
             # Proactively open the login dialog if not yet visible so the web page is ready immediately
+            initial_logged_in = login_status.is_logged_in
             if not login_status.login_dialog_visible:
                 with suppress(OKWWClientError):
-                    await client.login_open(timeout=4.0)
+                    _, _, open_data = await client.login_open(timeout=4.0)
+                    if isinstance(open_data, dict) and isinstance(open_data.get("logged_in"), bool):
+                        initial_logged_in = bool(open_data["logged_in"])
 
             login_sess: OKWWLoginSession = self.login_store.create(
                 user_id=user_id,
@@ -345,6 +369,7 @@ class OKWWSessionManager:
                 client,
                 ctx,
                 poll_interval=poll_interval,
+                initial_logged_in=initial_logged_in,
             )
 
         entry = CloudTaskEntry(
@@ -369,8 +394,10 @@ class OKWWSessionManager:
         ctx: CloudTaskContext,
         *,
         poll_interval: float,
+        initial_logged_in: bool = False,
     ) -> None:
         consecutive_errors = 0
+        saw_not_logged_in = not initial_logged_in
         try:
             while not ctx.is_cancelled:
                 try:
@@ -413,7 +440,9 @@ class OKWWSessionManager:
                         return
                     continue
 
-                if login_st.is_logged_in:
+                if not login_st.is_logged_in:
+                    saw_not_logged_in = True
+                elif saw_not_logged_in:
                     await self._finish_web_login_success(session, client)
                     return
                 if login_st.is_maintenance:

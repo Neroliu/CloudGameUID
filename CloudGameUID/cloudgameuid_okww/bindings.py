@@ -71,15 +71,19 @@ class OKWWBindingStore:
 
     def _read_raw(self) -> dict[str, Any]:
         if not self.path.is_file():
-            return {"users": {}, "queue_seq": 0}
+            return {"users": {}, "queue_seq": 0, "tag_seq": 0, "retired_tags": []}
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return {"users": {}, "queue_seq": 0}
+            return {"users": {}, "queue_seq": 0, "tag_seq": 0, "retired_tags": []}
         if not isinstance(payload, dict) or not isinstance(payload.get("users"), dict):
-            return {"users": {}, "queue_seq": 0}
+            return {"users": {}, "queue_seq": 0, "tag_seq": 0, "retired_tags": []}
         if not isinstance(payload.get("queue_seq"), int):
             payload["queue_seq"] = 0
+        if not isinstance(payload.get("tag_seq"), int):
+            payload["tag_seq"] = 0
+        if not isinstance(payload.get("retired_tags"), list):
+            payload["retired_tags"] = []
         return payload
 
     def _write_raw(self, payload: dict[str, Any]) -> None:
@@ -155,25 +159,74 @@ class OKWWBindingStore:
         accounts, active_alias = self.list_accounts(user_id)
         return self._resolve_in_accounts(accounts, active_alias, selector)
 
+    def _allocate_fresh_tag_locked(self, payload: dict[str, Any], user_id: str, alias: str) -> str:
+        base_tag = build_account_tag(user_id, alias)
+        retired = {str(t).lower() for t in payload.get("retired_tags", [])}
+        in_use: set[str] = set()
+        for entry in payload.get("users", {}).values():
+            accounts, _ = self._parse_user_entry(entry)
+            for acc in accounts:
+                in_use.add(acc.account_tag.lower())
+
+        taken = retired | in_use
+        if base_tag.lower() not in taken:
+            return base_tag
+
+        seq = int(payload.get("tag_seq", 0))
+        while True:
+            seq += 1
+            candidate = f"{base_tag}_{seq}"
+            if candidate.lower() not in taken:
+                payload["tag_seq"] = seq
+                return candidate
+
     def allocate_alias_and_tag(
         self,
         user_id: str,
         requested_alias: str | None = None,
+        *,
+        force_new_tag: bool = False,
     ) -> tuple[str, str]:
-        accounts, _ = self.list_accounts(user_id)
-        existing_by_lower = {acc.alias.lower(): acc for acc in accounts}
-        if requested_alias and requested_alias.strip():
-            cleaned = sanitize_token(requested_alias, "账号", max_len=24)
-            if cleaned.lower() in existing_by_lower:
-                existing = existing_by_lower[cleaned.lower()]
-                return existing.alias, existing.account_tag
-            return cleaned, build_account_tag(user_id, cleaned)
+        key = str(user_id)
+        with self._lock:
+            payload = self._read_raw()
+            accounts, _ = self._parse_user_entry(payload["users"].get(key))
+            existing_by_lower = {acc.alias.lower(): acc for acc in accounts}
+            if requested_alias and requested_alias.strip():
+                cleaned = sanitize_token(requested_alias, "账号", max_len=24)
+                if cleaned.lower() in existing_by_lower:
+                    existing = existing_by_lower[cleaned.lower()]
+                    if not force_new_tag:
+                        return existing.alias, existing.account_tag
+                    retired_list = payload.setdefault("retired_tags", [])
+                    if existing.account_tag not in retired_list:
+                        retired_list.append(existing.account_tag)
+                    new_tag = self._allocate_fresh_tag_locked(payload, user_id, existing.alias)
+                    self._write_raw(payload)
+                    return existing.alias, new_tag
+                new_tag = self._allocate_fresh_tag_locked(payload, user_id, cleaned)
+                if new_tag != build_account_tag(user_id, cleaned):
+                    self._write_raw(payload)
+                return cleaned, new_tag
 
-        index = 1
-        while f"账号{index}".lower() in existing_by_lower:
-            index += 1
-        alias = f"账号{index}"
-        return alias, build_account_tag(user_id, alias)
+            if force_new_tag and accounts:
+                active = self._resolve_in_accounts(accounts, str((payload["users"].get(key) or {}).get("active_alias") or ""), None)
+                if active is not None:
+                    retired_list = payload.setdefault("retired_tags", [])
+                    if active.account_tag not in retired_list:
+                        retired_list.append(active.account_tag)
+                    new_tag = self._allocate_fresh_tag_locked(payload, user_id, active.alias)
+                    self._write_raw(payload)
+                    return active.alias, new_tag
+
+            index = 1
+            while f"账号{index}".lower() in existing_by_lower:
+                index += 1
+            alias = f"账号{index}"
+            new_tag = self._allocate_fresh_tag_locked(payload, user_id, alias)
+            if new_tag != build_account_tag(user_id, alias):
+                self._write_raw(payload)
+            return alias, new_tag
 
     def bind_account(
         self,
@@ -364,6 +417,9 @@ class OKWWBindingStore:
             target = self._resolve_in_accounts(accounts, active_alias, selector)
             if target is None:
                 return None
+            retired_list = payload.setdefault("retired_tags", [])
+            if target.account_tag not in retired_list:
+                retired_list.append(target.account_tag)
             remaining = [acc for acc in accounts if acc.account_tag != target.account_tag]
             if remaining:
                 new_active = (

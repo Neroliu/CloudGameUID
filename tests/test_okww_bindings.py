@@ -45,3 +45,14 @@ class OKWWBindingsTests(unittest.TestCase):
             accounts, active = store.list_accounts("20001")
             self.assertEqual(len(accounts), 1)
             self.assertEqual(active, "账号1")
+
+            # Re-allocating a deleted alias MUST get a brand-new account_tag (never reuse retired profile)
+            re_alias, re_tag = store.allocate_alias_and_tag("20001", "小号")
+            self.assertEqual(re_alias, "小号")
+            self.assertNotEqual(re_tag, tag2)
+            self.assertTrue(re_tag.startswith(f"{tag2}_"))
+
+            # force_new_tag on an existing bound account also rotates to a fresh tag
+            rot_alias, rot_tag = store.allocate_alias_and_tag("20001", "账号1", force_new_tag=True)
+            self.assertEqual(rot_alias, "账号1")
+            self.assertNotEqual(rot_tag, tag1)

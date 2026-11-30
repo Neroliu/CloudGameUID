@@ -87,7 +87,8 @@ class OKWWCloudStatus:
     def is_logged_in(self) -> bool:
         if self.logged_in is not None:
             return bool(self.logged_in)
-        return self.state in {"logged_in_lobby", "in_queue", "in_game"}
+        # Never trust "logged_in_lobby" without an explicit logged_in=True from server
+        return self.state in {"in_queue", "in_game"}
 
     @property
     def is_maintenance(self) -> bool:
