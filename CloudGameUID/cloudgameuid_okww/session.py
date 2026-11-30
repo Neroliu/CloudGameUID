@@ -24,6 +24,7 @@ from .client import (
     OKWWClient,
     OKWWClientError,
     OKWWCloudStatus,
+    OKWWLoginStatus,
     OKWWMaintenanceError,
     OKWWTaskStatus,
 )
@@ -162,6 +163,23 @@ class OKWWSessionManager:
             if st.connected:
                 await client.stop_browser()
 
+    async def _probe_strict_login(self, client: OKWWClient) -> OKWWLoginStatus:
+        """Query strict /api/cloudgame/login/status (falls back to /api/cloudgame/status only on 404)."""
+        try:
+            return await client.get_login_status()
+        except OKWWClientError as err:
+            if err.status_code != 404:
+                raise
+        cloud = await client.get_cloud_status(inspect=True)
+        return OKWWLoginStatus(
+            ok=True,
+            connected=cloud.connected,
+            logged_in=bool(cloud.logged_in) if cloud.logged_in is not None else cloud.is_logged_in,
+            stage="logged_in" if cloud.is_logged_in else "need_login",
+            state=cloud.state,
+            message="当前已处于登录状态" if cloud.is_logged_in else "当前未登录",
+        )
+
     async def check_readonly_access(
         self,
         client: OKWWClient,
@@ -238,7 +256,24 @@ class OKWWSessionManager:
                 await ctx.report_started(f"🚧 云·鸣潮服务器维护中，无法登录：{detail}")
                 return
 
-            if cloud_status.is_logged_in:
+            try:
+                login_status = await self._probe_strict_login(client)
+            except OKWWMaintenanceError as err:
+                await self._stop_backend_safely(client, context="维护退出")
+                await ctx.report_started(f"🚧 云·鸣潮服务器维护中，无法登录：{err.detail}")
+                return
+            except OKWWClientError as err:
+                await self._stop_backend_safely(client, context="登录态检测失败")
+                await ctx.report_started(f"❌ 检测云·鸣潮登录状态失败：{err.message}")
+                return
+
+            if login_status.is_maintenance:
+                detail = login_status.error_message or login_status.message or "服务器维护中"
+                await self._stop_backend_safely(client, context="维护退出")
+                await ctx.report_started(f"🚧 云·鸣潮服务器维护中，无法登录：{detail}")
+                return
+
+            if login_status.is_logged_in:
                 self.bindings.bind_account(
                     user_id,
                     alias,
@@ -257,6 +292,11 @@ class OKWWSessionManager:
                 else:
                     await ctx.report_started(msg)
                 return
+
+            # Proactively open the login dialog if not yet visible so the web page is ready immediately
+            if not login_status.login_dialog_visible:
+                with suppress(OKWWClientError):
+                    await client.login_open(timeout=4.0)
 
             login_sess: OKWWLoginSession = self.login_store.create(
                 user_id=user_id,
@@ -355,7 +395,7 @@ class OKWWSessionManager:
                     return
 
                 try:
-                    cloud_st = await client.get_cloud_status(inspect=True)
+                    login_st = await self._probe_strict_login(client)
                     consecutive_errors = 0
                 except OKWWMaintenanceError as err:
                     await self._finish_web_login_maintenance(session, client, err.detail)
@@ -373,11 +413,11 @@ class OKWWSessionManager:
                         return
                     continue
 
-                if cloud_st.is_logged_in:
+                if login_st.is_logged_in:
                     await self._finish_web_login_success(session, client)
                     return
-                if cloud_st.is_maintenance:
-                    detail = str((cloud_st.maintenance or {}).get("detail") or "服务器维护中")
+                if login_st.is_maintenance:
+                    detail = login_st.error_message or login_st.message or "服务器维护中"
                     await self._finish_web_login_maintenance(session, client, detail)
                     return
         except asyncio.CancelledError:
@@ -470,12 +510,13 @@ class OKWWSessionManager:
             return "ℹ️ 当前没有正在进行的 OK-WW 网页登录会话。"
         if active.user_id != str(user_id) and not is_bot_owner(user_pm):
             return "⏳ 当前正在进行其他用户的 OK-WW 网页登录。"
-        cloud_st = await client.get_cloud_status(inspect=True)
-        if cloud_st.is_logged_in:
+        login_st = await self._probe_strict_login(client)
+        if login_st.is_logged_in:
             if active.login_token:
                 self.login_store.mark_done(active.login_token)
             return f"✅ 已检测到账号【{active.alias}】完成登录，正在保存绑定并释放队列..."
-        return f"⏳ 当前云·鸣潮页面状态为「{cloud_st.state}」，尚未检测到已登录状态，请在登录页确认。"
+        detail = login_st.error_message or login_st.message or login_st.stage
+        return f"⏳ 尚未确认登录成功（状态：{login_st.state} / {detail}），请在网页登录页完成验证与登录。"
 
     async def start_task(
         self,

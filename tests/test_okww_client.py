@@ -185,3 +185,77 @@ class OKWWClientTests(unittest.IsolatedAsyncioTestCase):
 
         g_msg, _ = await client.update_global_config("Monthly Card Config", {"Check Monthly Card": False})
         self.assertIn("已保存全局配置", g_msg)
+
+    async def test_stepwise_login_apis_and_strict_logged_in_verdict(self):
+        # Strict cloud status must NOT false-positive when logged_in is explicitly False
+        st_false = self.mod.OKWWCloudStatus.from_payload(
+            {"state": "logged_in_lobby", "connected": True, "logged_in": False}
+        )
+        self.assertFalse(st_false.is_logged_in)
+
+        def handler(method, url, headers, body, params):
+            if method == "GET" and url.endswith("/api/cloudgame/login/status"):
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "message": "登录窗口已打开",
+                        "data": {
+                            "ok": True,
+                            "connected": True,
+                            "logged_in": False,
+                            "stage": "login_dialog_open",
+                            "state": "need_login",
+                            "captcha_required": False,
+                            "login_dialog_visible": True,
+                        },
+                    },
+                )
+            if method == "POST" and url.endswith("/api/cloudgame/login/open"):
+                return _FakeResponse(200, {"success": True, "message": "已拉起", "data": {"logged_in": False, "stage": "login_dialog_open"}})
+            if method == "POST" and url.endswith("/api/cloudgame/login/phone"):
+                return _FakeResponse(200, {"success": True, "message": "已填入", "data": {"logged_in": False, "stage": "phone_filled"}})
+            if method == "POST" and url.endswith("/api/cloudgame/login/code/send"):
+                return _FakeResponse(200, {"success": True, "message": "已触发验证", "data": {"logged_in": False, "stage": "captcha_required", "captcha_required": True}})
+            if method == "GET" and url.endswith("/api/cloudgame/login/captcha/image"):
+                return _FakeResponse(200, content=b"\x89PNGFAKE", headers={"content-type": "image/png"})
+            if method == "POST" and url.endswith("/api/cloudgame/login/captcha/interact"):
+                return _FakeResponse(200, {"success": True, "message": "通过", "data": {"logged_in": False, "stage": "captcha_passed_code_sent", "sms_countdown": 60}})
+            if method == "POST" and url.endswith("/api/cloudgame/login/code/input"):
+                return _FakeResponse(200, {"success": True, "message": "已填入验证码", "data": {"logged_in": False, "stage": "code_filled"}})
+            if method == "POST" and url.endswith("/api/cloudgame/login/submit"):
+                # Even if envelope success were True without logged_in=True, strict check rejects false positive
+                if body.get("account_tag") == "fail_tag":
+                    return _FakeResponse(200, {"success": True, "message": "pending", "data": {"logged_in": False, "stage": "login_timeout"}})
+                return _FakeResponse(200, {"success": True, "message": "登录成功", "data": {"logged_in": True, "stage": "logged_in", "state": "logged_in_lobby"}})
+            return _FakeResponse(404, {"success": False})
+
+        client, _ = self._make_client(handler)
+        ls = await client.get_login_status()
+        self.assertFalse(ls.is_logged_in)
+        self.assertTrue(ls.login_dialog_visible)
+
+        ok, _, _ = await client.login_open()
+        self.assertTrue(ok)
+        ok, _, _ = await client.login_input_phone("13800138000")
+        self.assertTrue(ok)
+        ok, _, data = await client.login_send_code()
+        self.assertTrue(ok)
+        self.assertTrue(data["captcha_required"])
+
+        png = await client.login_get_captcha_image()
+        self.assertEqual(png, b"\x89PNGFAKE")
+
+        ok, _, data = await client.login_interact_captcha("drag", {"x1": 1, "y1": 2, "x2": 100, "y2": 2})
+        self.assertTrue(ok)
+        self.assertEqual(data["sms_countdown"], 60)
+
+        ok, _, _ = await client.login_input_code("123456")
+        self.assertTrue(ok)
+
+        ok_false, _, _ = await client.login_submit(account_tag="fail_tag")
+        self.assertFalse(ok_false)
+
+        ok_true, _, data_ok = await client.login_submit(account_tag="ok_tag")
+        self.assertTrue(ok_true)
+        self.assertTrue(data_ok["logged_in"])

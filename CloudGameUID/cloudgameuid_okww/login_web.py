@@ -16,7 +16,7 @@ try:
 except Exception:  # pragma: no cover
     MessageSegment = None  # type: ignore[assignment]
 
-from .client import OKWWClient, OKWWClientError, OKWWMaintenanceError
+from .client import OKWWClient, OKWWClientError, OKWWLoginStatus, OKWWMaintenanceError
 
 _TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "okww_login.html"
 
@@ -217,47 +217,118 @@ class OKWWLoginWebController:
             return 404, render_expired_html()
         return 200, render_login_html(session)
 
+    async def _probe_login(self, client: OKWWClient) -> OKWWLoginStatus:
+        """Use strict /api/cloudgame/login/status, falling back to /api/cloudgame/status only on 404."""
+        try:
+            return await client.get_login_status()
+        except OKWWClientError as err:
+            if err.status_code != 404:
+                raise
+        cloud = await client.get_cloud_status(inspect=True)
+        return OKWWLoginStatus(
+            ok=True,
+            connected=cloud.connected,
+            logged_in=bool(cloud.logged_in) if cloud.logged_in is not None else cloud.is_logged_in,
+            stage="logged_in" if cloud.is_logged_in else "need_login",
+            state=cloud.state,
+            message="当前已处于登录状态" if cloud.is_logged_in else "当前未登录",
+        )
+
+    @staticmethod
+    def _format_step_response(
+        ok: bool,
+        msg: str,
+        data: dict[str, Any],
+        *,
+        done: bool = False,
+    ) -> dict[str, Any]:
+        logged_in = bool(data.get("logged_in", False))
+        captcha_raw = data.get("captcha")
+        captcha = (
+            dict(captcha_raw)
+            if isinstance(captcha_raw, dict)
+            else {"active": bool(data.get("captcha_required", False)), "box": None, "hint": ""}
+        )
+        return {
+            "ok": bool(ok),
+            "done": bool(done and logged_in),
+            "logged_in": logged_in,
+            "stage": str(data.get("stage") or ""),
+            "state": str(data.get("state") or ""),
+            "captcha_required": bool(data.get("captcha_required", captcha.get("active", False))),
+            "captcha": captcha,
+            "sms_countdown": int(data.get("sms_countdown") or 0),
+            "error_message": str(data.get("error_message") or ""),
+            "login_dialog_visible": bool(data.get("login_dialog_visible", False)),
+            "message": msg or str(data.get("message") or ""),
+        }
+
     async def get_status(self, auth_token: str) -> tuple[int, dict[str, Any]]:
         session = self.store.get(auth_token)
         if session is None:
             return 404, {"ok": False, "expired": True, "message": "登录链接已失效"}
         try:
-            st = await session.client.get_cloud_status(inspect=True)
+            st = await self._probe_login(session.client)
         except OKWWMaintenanceError as err:
             session.maintenance_detail = err.detail
             return 200, {
                 "ok": False,
                 "done": False,
+                "logged_in": False,
                 "state": "maintenance",
+                "stage": "maintenance",
                 "detail": err.detail,
                 "message": f"服务器维护中: {err.detail}",
             }
         except OKWWClientError as err:
-            return 502, {"ok": False, "done": False, "state": "error", "message": err.message}
+            return 502, {
+                "ok": False,
+                "done": False,
+                "logged_in": False,
+                "state": "error",
+                "stage": "error",
+                "message": err.message,
+            }
 
         if st.is_logged_in:
             self.store.mark_done(auth_token)
             return 200, {
                 "ok": True,
                 "done": True,
+                "logged_in": True,
+                "stage": st.stage or "logged_in",
                 "state": st.state,
+                "captcha_required": False,
+                "captcha": {"active": False, "box": None, "hint": ""},
+                "sms_countdown": 0,
+                "error_message": "",
+                "login_dialog_visible": False,
                 "message": "✅ 云·鸣潮登录成功！登录态已保存，可关闭页面返回 QQ。",
             }
         if st.is_maintenance:
-            detail = str((st.maintenance or {}).get("detail") or "云·鸣潮服务器维护中")
+            detail = st.error_message or st.message or "云·鸣潮服务器维护中"
             session.maintenance_detail = detail
             return 200, {
                 "ok": False,
                 "done": False,
+                "logged_in": False,
+                "stage": "maintenance",
                 "state": "maintenance",
                 "detail": detail,
                 "message": detail,
             }
         return 200, {
-            "ok": True,
-            "done": session.done,
+            "ok": st.ok,
+            "done": False,
+            "logged_in": False,
+            "stage": st.stage,
             "state": st.state,
-            "queue_info": st.queue_info,
+            "captcha_required": st.captcha_required,
+            "captcha": st.captcha,
+            "sms_countdown": st.sms_countdown,
+            "error_message": st.error_message,
+            "login_dialog_visible": st.login_dialog_visible,
+            "message": st.message,
         }
 
     async def get_screen(self, auth_token: str) -> tuple[int, bytes, str]:
@@ -271,6 +342,124 @@ class OKWWLoginWebController:
             payload = f'{{"ok":false,"message":"{html.escape(err.message)}"}}'.encode()
             return 503, payload, "application/json"
 
+    async def login_open(self, auth_token: str) -> tuple[int, dict[str, Any]]:
+        session = self.store.get(auth_token)
+        if session is None:
+            return 404, {"ok": False, "expired": True, "message": "登录链接已失效"}
+        try:
+            ok, msg, data = await session.client.login_open()
+        except OKWWMaintenanceError as err:
+            session.maintenance_detail = err.detail
+            return 503, {"ok": False, "logged_in": False, "state": "maintenance", "message": f"服务器维护中: {err.detail}"}
+        except OKWWClientError as err:
+            return 502, {"ok": False, "logged_in": False, "message": err.message}
+        done = ok and bool(data.get("logged_in"))
+        if done:
+            self.store.mark_done(auth_token)
+        return (200 if ok else 400), self._format_step_response(ok, msg, data, done=done)
+
+    async def login_phone(self, auth_token: str, phone: str, *, agree: bool = True) -> tuple[int, dict[str, Any]]:
+        session = self.store.get(auth_token)
+        if session is None:
+            return 404, {"ok": False, "expired": True, "message": "登录链接已失效"}
+        try:
+            ok, msg, data = await session.client.login_input_phone(phone, agree=agree)
+        except OKWWMaintenanceError as err:
+            session.maintenance_detail = err.detail
+            return 503, {"ok": False, "logged_in": False, "state": "maintenance", "message": f"服务器维护中: {err.detail}"}
+        except OKWWClientError as err:
+            return 502, {"ok": False, "logged_in": False, "message": err.message}
+        return (200 if ok else 400), self._format_step_response(ok, msg, data, done=False)
+
+    async def login_code_send(self, auth_token: str) -> tuple[int, dict[str, Any]]:
+        session = self.store.get(auth_token)
+        if session is None:
+            return 404, {"ok": False, "expired": True, "message": "登录链接已失效"}
+        try:
+            ok, msg, data = await session.client.login_send_code()
+        except OKWWMaintenanceError as err:
+            session.maintenance_detail = err.detail
+            return 503, {"ok": False, "logged_in": False, "state": "maintenance", "message": f"服务器维护中: {err.detail}"}
+        except OKWWClientError as err:
+            return 502, {"ok": False, "logged_in": False, "message": err.message}
+        return (200 if ok else 400), self._format_step_response(ok, msg, data, done=False)
+
+    async def login_get_captcha(self, auth_token: str) -> tuple[int, dict[str, Any]]:
+        session = self.store.get(auth_token)
+        if session is None:
+            return 404, {"ok": False, "expired": True, "message": "登录链接已失效"}
+        try:
+            ok, msg, data = await session.client.login_get_captcha()
+        except OKWWClientError as err:
+            return 502, {"ok": False, "logged_in": False, "message": err.message}
+        done = ok and bool(data.get("logged_in"))
+        if done:
+            self.store.mark_done(auth_token)
+        return 200, self._format_step_response(ok, msg, data, done=done)
+
+    async def login_get_captcha_image(self, auth_token: str) -> tuple[int, bytes, str]:
+        session = self.store.get(auth_token)
+        if session is None:
+            return 404, b'{"ok":false,"expired":true,"message":"login link expired"}', "application/json"
+        try:
+            img = await session.client.login_get_captcha_image()
+        except OKWWClientError as err:
+            payload = f'{{"ok":false,"message":"{html.escape(err.message)}"}}'.encode()
+            return 502, payload, "application/json"
+        if not img:
+            return 404, b'{"ok":false,"message":"no active captcha"}', "application/json"
+        return 200, img, "image/png"
+
+    async def login_interact_captcha(
+        self,
+        auth_token: str,
+        action: str,
+        params: dict[str, Any] | None = None,
+        *,
+        wait_after: float = 1.5,
+    ) -> tuple[int, dict[str, Any]]:
+        session = self.store.get(auth_token)
+        if session is None:
+            return 404, {"ok": False, "expired": True, "message": "登录链接已失效"}
+        if str(action or "").strip().lower() not in {"drag", "clicks", "refresh"}:
+            return 400, {"ok": False, "message": "仅支持 drag / clicks / refresh 人机验证交互"}
+        try:
+            ok, msg, data = await session.client.login_interact_captcha(
+                action, params or {}, wait_after=wait_after
+            )
+        except OKWWClientError as err:
+            return 502, {"ok": False, "logged_in": False, "message": err.message}
+        done = ok and bool(data.get("logged_in"))
+        if done:
+            self.store.mark_done(auth_token)
+        return (200 if ok else 400), self._format_step_response(ok, msg, data, done=done)
+
+    async def login_code_input(self, auth_token: str, code: str) -> tuple[int, dict[str, Any]]:
+        session = self.store.get(auth_token)
+        if session is None:
+            return 404, {"ok": False, "expired": True, "message": "登录链接已失效"}
+        try:
+            ok, msg, data = await session.client.login_input_code(code)
+        except OKWWClientError as err:
+            return 502, {"ok": False, "logged_in": False, "message": err.message}
+        return (200 if ok else 400), self._format_step_response(ok, msg, data, done=False)
+
+    async def login_submit(self, auth_token: str) -> tuple[int, dict[str, Any]]:
+        session = self.store.get(auth_token)
+        if session is None:
+            return 404, {"ok": False, "expired": True, "message": "登录链接已失效"}
+        try:
+            ok, msg, data = await session.client.login_submit(account_tag=session.account_tag)
+        except OKWWMaintenanceError as err:
+            session.maintenance_detail = err.detail
+            return 503, {"ok": False, "logged_in": False, "state": "maintenance", "message": f"服务器维护中: {err.detail}"}
+        except OKWWClientError as err:
+            return 502, {"ok": False, "logged_in": False, "message": err.message}
+        done = ok and bool(data.get("logged_in"))
+        if done:
+            self.store.mark_done(auth_token)
+        return (200 if done else 400), self._format_step_response(done, msg, data, done=done)
+
     async def sms_send(self, auth_token: str, phone: str) -> tuple[int, dict[str, Any]]:
         session = self.store.get(auth_token)
         if session is None:
@@ -279,15 +468,13 @@ class OKWWLoginWebController:
             ok, msg, data = await session.client.sms_send_code(phone)
         except OKWWMaintenanceError as err:
             session.maintenance_detail = err.detail
-            return 503, {"ok": False, "state": "maintenance", "message": f"服务器维护中: {err.detail}"}
+            return 503, {"ok": False, "logged_in": False, "state": "maintenance", "message": f"服务器维护中: {err.detail}"}
         except OKWWClientError as err:
-            return 502, {"ok": False, "message": err.message}
-        return (200 if ok else 400), {
-            "ok": ok,
-            "message": msg or data.get("message", ""),
-            "stage": data.get("stage", ""),
-            "captcha_required": bool(data.get("captcha_required", False)),
-        }
+            return 502, {"ok": False, "logged_in": False, "message": err.message}
+        done = ok and bool(data.get("logged_in"))
+        if done:
+            self.store.mark_done(auth_token)
+        return (200 if ok else 400), self._format_step_response(ok, msg, data, done=done)
 
     async def sms_verify(self, auth_token: str, code: str) -> tuple[int, dict[str, Any]]:
         session = self.store.get(auth_token)
@@ -300,22 +487,15 @@ class OKWWLoginWebController:
             )
         except OKWWMaintenanceError as err:
             session.maintenance_detail = err.detail
-            return 503, {"ok": False, "state": "maintenance", "message": f"服务器维护中: {err.detail}"}
+            return 503, {"ok": False, "logged_in": False, "state": "maintenance", "message": f"服务器维护中: {err.detail}"}
         except OKWWClientError as err:
-            return 502, {"ok": False, "message": err.message}
+            return 502, {"ok": False, "logged_in": False, "message": err.message}
 
-        stage = str(data.get("stage") or "")
-        state = str(data.get("state") or "")
-        done = ok and (stage == "logged_in" or state in {"logged_in_lobby", "in_queue", "in_game"})
+        # Strictly require logged_in=True to mark login done (never trust pending/lobby text alone)
+        done = ok and bool(data.get("logged_in"))
         if done:
             self.store.mark_done(auth_token)
-        return (200 if ok else 400), {
-            "ok": ok,
-            "done": done,
-            "stage": stage,
-            "state": state,
-            "message": msg or data.get("message", ""),
-        }
+        return (200 if done else 400), self._format_step_response(done, msg, data, done=done)
 
     async def operator(
         self,
@@ -380,6 +560,73 @@ def register_okww_login_routes(app: Any | None = None) -> bool:
             media_type=media,
             headers={"Cache-Control": "no-store"},
         )
+
+    @target_app.post("/okww/api/{auth_token}/login/open")
+    async def _okww_login_open(auth_token: str) -> JSONResponse:
+        status, body = await controller.login_open(auth_token)
+        return JSONResponse(body, status_code=status)
+
+    @target_app.post("/okww/api/{auth_token}/login/phone")
+    async def _okww_login_phone(auth_token: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        phone = str(payload.get("phone") or "") if isinstance(payload, dict) else ""
+        agree = bool(payload.get("agree", True)) if isinstance(payload, dict) else True
+        status, body = await controller.login_phone(auth_token, phone, agree=agree)
+        return JSONResponse(body, status_code=status)
+
+    @target_app.post("/okww/api/{auth_token}/login/code/send")
+    async def _okww_login_code_send(auth_token: str) -> JSONResponse:
+        status, body = await controller.login_code_send(auth_token)
+        return JSONResponse(body, status_code=status)
+
+    @target_app.get("/okww/api/{auth_token}/login/captcha")
+    async def _okww_login_captcha(auth_token: str) -> JSONResponse:
+        status, body = await controller.login_get_captcha(auth_token)
+        return JSONResponse(body, status_code=status)
+
+    @target_app.get("/okww/api/{auth_token}/login/captcha/image")
+    async def _okww_login_captcha_image(auth_token: str) -> Response:
+        status, data, media = await controller.login_get_captcha_image(auth_token)
+        return Response(
+            content=data,
+            status_code=status,
+            media_type=media,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @target_app.post("/okww/api/{auth_token}/login/captcha/interact")
+    async def _okww_login_captcha_interact(auth_token: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            return JSONResponse({"ok": False, "message": "Invalid JSON body"}, status_code=400)
+        action = str(payload.get("action") or "")
+        wait_after = float(payload.get("wait_after", 1.5))
+        params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+        status, body = await controller.login_interact_captcha(
+            auth_token, action, params, wait_after=wait_after
+        )
+        return JSONResponse(body, status_code=status)
+
+    @target_app.post("/okww/api/{auth_token}/login/code/input")
+    async def _okww_login_code_input(auth_token: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        code = str(payload.get("code") or "") if isinstance(payload, dict) else ""
+        status, body = await controller.login_code_input(auth_token, code)
+        return JSONResponse(body, status_code=status)
+
+    @target_app.post("/okww/api/{auth_token}/login/submit")
+    async def _okww_login_submit(auth_token: str) -> JSONResponse:
+        status, body = await controller.login_submit(auth_token)
+        return JSONResponse(body, status_code=status)
 
     @target_app.post("/okww/api/{auth_token}/sms/send")
     async def _okww_login_sms_send(auth_token: str, request: Request) -> JSONResponse:

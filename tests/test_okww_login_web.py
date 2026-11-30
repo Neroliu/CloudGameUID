@@ -4,23 +4,55 @@ from tests.support import load_modules, stub_module
 
 
 class _FakeWebClient:
-    def __init__(self, cloud_cls):
+    def __init__(self, cloud_cls, login_cls):
         self.cloud_cls = cloud_cls
+        self.login_cls = login_cls
         self.state = "need_login"
+        self.logged_in = False
+        self.captcha_active = False
         self.op_calls = []
+        self.captcha_actions = []
+
+    async def get_login_status(self):
+        return self.login_cls(
+            ok=True,
+            connected=True,
+            logged_in=self.logged_in,
+            stage="logged_in" if self.logged_in else ("captcha_required" if self.captcha_active else "login_dialog_open"),
+            state=self.state,
+            captcha_required=self.captcha_active,
+            captcha={"active": self.captcha_active, "box": {"x": 10, "y": 20, "width": 300, "height": 200}, "hint": "拖动滑块"},
+            login_dialog_visible=not self.logged_in,
+        )
 
     async def get_cloud_status(self, *, inspect=True):
-        return self.cloud_cls(state=self.state, connected=True)
+        return self.cloud_cls(state=self.state, connected=True, logged_in=self.logged_in)
 
     async def get_screenshot(self, *, fmt="jpeg", quality=70, width=1280):
         return b"\xff\xd8FAKEJPEG"
 
+    async def login_open(self):
+        return True, "已拉起登录窗口", {"logged_in": self.logged_in, "stage": "login_dialog_open", "login_dialog_visible": True}
+
+    async def login_get_captcha_image(self):
+        return b"\x89PNGCAP" if self.captcha_active else None
+
+    async def login_interact_captcha(self, action, params=None, *, wait_after=1.5):
+        self.captcha_actions.append((action, params))
+        self.captcha_active = False
+        return True, "人机验证已通过", {"logged_in": False, "stage": "captcha_passed_code_sent", "captcha_required": False, "sms_countdown": 60}
+
     async def sms_send_code(self, phone):
-        return True, "ok", {"stage": "captcha_required", "captcha_required": True}
+        self.captcha_active = True
+        return True, "已触发人机验证", {"logged_in": False, "stage": "captcha_required", "captcha_required": True}
 
     async def sms_verify_code(self, code, *, account_tag=None):
+        if code == "000000":
+            # Simulate failed / unconfirmed login even if landing page says logged_in_lobby
+            return False, "验证码错误", {"logged_in": False, "stage": "login_failed", "state": "logged_in_lobby", "error_message": "验证码错误"}
         self.state = "logged_in_lobby"
-        return True, "登录成功", {"stage": "logged_in", "state": "logged_in_lobby"}
+        self.logged_in = True
+        return True, "登录成功", {"logged_in": True, "stage": "logged_in", "state": "logged_in_lobby"}
 
     async def operator_call(self, method, params=None):
         self.op_calls.append((method, params))
@@ -78,7 +110,7 @@ class OKWWLoginWebTests(unittest.IsolatedAsyncioTestCase):
     async def test_web_controller_whitelist_sms_and_expiry(self):
         store = self.web_mod.OKWWLoginSessionStore()
         ctrl = self.web_mod.OKWWLoginWebController(store)
-        fake_client = _FakeWebClient(self.client_mod.OKWWCloudStatus)
+        fake_client = _FakeWebClient(self.client_mod.OKWWCloudStatus, self.client_mod.OKWWLoginStatus)
 
         sess = store.create(
             user_id="10001",
@@ -103,15 +135,32 @@ class OKWWLoginWebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(op_code_ok, 200)
         self.assertEqual(fake_client.op_calls[0][0], "drag")
 
-        # SMS send reports captcha_required
+        # SMS send reports captcha_required and captcha image becomes available
         sms_code, sms_body = await ctrl.sms_send(sess.token, "13800138000")
         self.assertEqual(sms_code, 200)
         self.assertTrue(sms_body["captcha_required"])
+        cap_img_code, cap_img_bytes, cap_media = await ctrl.login_get_captcha_image(sess.token)
+        self.assertEqual((cap_img_code, cap_img_bytes, cap_media), (200, b"\x89PNGCAP", "image/png"))
 
-        # SMS verify completes login and marks session done
+        # Human captcha interaction forwards cleanly
+        cap_act_code, cap_act_body = await ctrl.login_interact_captcha(
+            sess.token, "drag", {"x1": 5, "y1": 5, "x2": 120, "y2": 5}
+        )
+        self.assertEqual(cap_act_code, 200)
+        self.assertEqual(cap_act_body["sms_countdown"], 60)
+
+        # Wrong code MUST NOT false-positive done=True even if state text says logged_in_lobby
+        bad_code, bad_body = await ctrl.sms_verify(sess.token, "000000")
+        self.assertEqual(bad_code, 400)
+        self.assertFalse(bad_body["done"])
+        self.assertFalse(bad_body["logged_in"])
+        self.assertFalse(sess.done)
+
+        # Valid SMS verify completes login and marks session done
         ver_code, ver_body = await ctrl.sms_verify(sess.token, "123456")
         self.assertEqual(ver_code, 200)
         self.assertTrue(ver_body["done"])
+        self.assertTrue(ver_body["logged_in"])
         self.assertTrue(sess.done)
 
         # After revoke, page & API return 404

@@ -7,13 +7,16 @@ from tests.support import load_modules, stub_module
 
 
 class _FakeOKWWClient:
-    def __init__(self, task_cls, cloud_cls):
+    def __init__(self, task_cls, cloud_cls, login_cls):
         self.task_cls = task_cls
         self.cloud_cls = cloud_cls
+        self.login_cls = login_cls
         self.task_seq = []
         self.cloud_seq = []
+        self.login_seq = []
         self.stop_backend_called = 0
         self.stop_browser_called = 0
+        self.login_open_called = 0
         self.started_tags = []
         self.run_calls = []
 
@@ -32,7 +35,18 @@ class _FakeOKWWClient:
             return self.cloud_seq.pop(0)
         if self.cloud_seq:
             return self.cloud_seq[0]
-        return self.cloud_cls(state="stopped", connected=False)
+        return self.cloud_cls(state="stopped", connected=False, logged_in=False)
+
+    async def get_login_status(self):
+        if len(self.login_seq) > 1:
+            return self.login_seq.pop(0)
+        if self.login_seq:
+            return self.login_seq[0]
+        return self.login_cls(ok=True, connected=True, logged_in=False, stage="need_login", state="need_login")
+
+    async def login_open(self, *, timeout=5.0, poll_interval=0.4):
+        self.login_open_called += 1
+        return True, "已拉起登录窗口", {"logged_in": False, "stage": "login_dialog_open"}
 
     async def start_browser(self, *, account_tag=None):
         self.started_tags.append(account_tag)
@@ -93,11 +107,20 @@ class OKWWSessionTests(unittest.IsolatedAsyncioTestCase):
             mgr = self.session_mod.OKWWSessionManager(
                 store, coordinator=coord, login_store=login_store
             )
-            client = _FakeOKWWClient(self.client_mod.OKWWTaskStatus, self.client_mod.OKWWCloudStatus)
+            client = _FakeOKWWClient(
+                self.client_mod.OKWWTaskStatus,
+                self.client_mod.OKWWCloudStatus,
+                self.client_mod.OKWWLoginStatus,
+            )
+            # Even if start_browser returned state="logged_in_lobby" with logged_in=False,
+            # strict login/status prevents false-positive login success!
             client.cloud_seq = [
-                self.client_mod.OKWWCloudStatus(state="stopped", connected=False),  # profile switch check
-                self.client_mod.OKWWCloudStatus(state="need_login", connected=True),  # start_browser
-                self.client_mod.OKWWCloudStatus(state="logged_in_lobby", connected=True),  # poll sees logged in
+                self.client_mod.OKWWCloudStatus(state="stopped", connected=False, logged_in=False),
+                self.client_mod.OKWWCloudStatus(state="logged_in_lobby", connected=True, logged_in=False),
+            ]
+            client.login_seq = [
+                self.client_mod.OKWWLoginStatus(ok=True, connected=True, logged_in=False, stage="need_login", state="need_login", login_dialog_visible=False),
+                self.client_mod.OKWWLoginStatus(ok=True, connected=True, logged_in=True, stage="logged_in", state="logged_in_lobby"),
             ]
 
             pushed = []
@@ -121,7 +144,8 @@ class OKWWSessionTests(unittest.IsolatedAsyncioTestCase):
                 poll_interval=0.01,
             )
 
-            # Returned reply is a merged forward node containing /okww/i/<token>
+            # Returned reply is a merged forward node containing /okww/i/<token>, and login_open was called
+            self.assertEqual(client.login_open_called, 1)
             self.assertEqual(reply["type"], "node")
             self.assertTrue(any("/okww/i/" in str(item) for item in reply["data"]))
 
@@ -152,7 +176,11 @@ class OKWWSessionTests(unittest.IsolatedAsyncioTestCase):
             coord = self.coord_mod.CloudTaskCoordinator()
             mgr = self.session_mod.OKWWSessionManager(store, coordinator=coord)
 
-            client = _FakeOKWWClient(self.client_mod.OKWWTaskStatus, self.client_mod.OKWWCloudStatus)
+            client = _FakeOKWWClient(
+                self.client_mod.OKWWTaskStatus,
+                self.client_mod.OKWWCloudStatus,
+                self.client_mod.OKWWLoginStatus,
+            )
             client.task_seq = [
                 self.client_mod.OKWWTaskStatus(running=False),
                 self.client_mod.OKWWTaskStatus(running=True, current_task="DailyTask"),

@@ -77,6 +77,7 @@ class OKWWTaskStatus:
 class OKWWCloudStatus:
     state: str = "stopped"
     connected: bool = False
+    logged_in: bool | None = None
     url: str = ""
     frame_source: str = "none"
     queue_info: str = ""
@@ -84,6 +85,8 @@ class OKWWCloudStatus:
 
     @property
     def is_logged_in(self) -> bool:
+        if self.logged_in is not None:
+            return bool(self.logged_in)
         return self.state in {"logged_in_lobby", "in_queue", "in_game"}
 
     @property
@@ -95,13 +98,71 @@ class OKWWCloudStatus:
         if not isinstance(data, dict):
             return cls()
         maint = data.get("maintenance")
+        raw_logged_in = data.get("logged_in")
+        logged_in = bool(raw_logged_in) if isinstance(raw_logged_in, bool) else None
         return cls(
             state=str(data.get("state") or "stopped"),
             connected=bool(data.get("connected", False)),
+            logged_in=logged_in,
             url=str(data.get("url") or ""),
             frame_source=str(data.get("frame_source") or "none"),
             queue_info=str(data.get("queue_info") or ""),
             maintenance=dict(maint) if isinstance(maint, dict) else None,
+        )
+
+
+@dataclass(slots=True)
+class OKWWLoginStatus:
+    ok: bool = True
+    connected: bool = False
+    logged_in: bool = False
+    stage: str = "need_login"
+    state: str = "stopped"
+    captcha_required: bool = False
+    captcha: dict[str, Any] = field(default_factory=lambda: {"active": False, "box": None, "hint": ""})
+    sms_countdown: int = 0
+    error_message: str = ""
+    login_dialog_visible: bool = False
+    message: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_logged_in(self) -> bool:
+        return bool(self.logged_in)
+
+    @property
+    def is_maintenance(self) -> bool:
+        return self.state == "maintenance"
+
+    @classmethod
+    def from_payload(cls, data: Any) -> OKWWLoginStatus:
+        if not isinstance(data, dict):
+            return cls()
+        cap_raw = data.get("captcha")
+        captcha = (
+            dict(cap_raw)
+            if isinstance(cap_raw, dict)
+            else {"active": bool(data.get("captcha_required", False)), "box": None, "hint": ""}
+        )
+        try:
+            countdown = int(data.get("sms_countdown") or 0)
+        except (TypeError, ValueError):
+            countdown = 0
+        state = str(data.get("state") or "stopped")
+        connected = bool(data.get("connected", state != "stopped"))
+        return cls(
+            ok=bool(data.get("ok", True)),
+            connected=connected,
+            logged_in=bool(data.get("logged_in", False)),
+            stage=str(data.get("stage") or ("logged_in" if data.get("logged_in") else "need_login")),
+            state=state,
+            captcha_required=bool(data.get("captcha_required", captcha.get("active", False))),
+            captcha=captcha,
+            sms_countdown=countdown,
+            error_message=str(data.get("error_message") or ""),
+            login_dialog_visible=bool(data.get("login_dialog_visible", False)),
+            message=str(data.get("message") or ""),
+            raw=dict(data),
         )
 
 
@@ -389,16 +450,41 @@ class OKWWClient:
         )
         return success, message
 
-    async def sms_send_code(self, phone: str) -> tuple[bool, str, dict[str, Any]]:
+    async def _request_login_step(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Any = None,
+        fallback_error: str = "登录步骤请求失败",
+        timeout: float | None = None,
+    ) -> tuple[bool, str, dict[str, Any]]:
         response = await self._request(
-            "POST",
-            "/api/cloudgame/sms/send",
-            json_body={"phone": phone},
+            method,
+            path,
+            json_body=json_body,
+            timeout=timeout,
         )
         payload = _safe_json(response)
         if response.status_code == 503:
             msg = _extract_error_message(response, "云·鸣潮服务器维护中")
-            raise OKWWMaintenanceError(msg, detail=msg)
+            data = payload.get("data") if isinstance(payload, dict) else {}
+            maint_info = data.get("maintenance") if isinstance(data, dict) else {}
+            detail = (
+                str(maint_info.get("detail") or msg)
+                if isinstance(maint_info, dict)
+                else msg
+            )
+            raise OKWWMaintenanceError(
+                msg,
+                detail=detail,
+                maintenance_info=maint_info if isinstance(maint_info, dict) else {},
+            )
+        if response.status_code == 404:
+            raise OKWWClientError(
+                _extract_error_message(response, f"服务端不支持接口 {path}"),
+                status_code=404,
+            )
         if isinstance(payload, dict):
             data = payload.get("data")
             return (
@@ -407,8 +493,132 @@ class OKWWClient:
                 data if isinstance(data, dict) else {},
             )
         raise OKWWClientError(
-            _extract_error_message(response, "发送短信验证码失败"),
+            _extract_error_message(response, fallback_error),
             status_code=response.status_code,
+        )
+
+    async def get_login_status(self) -> OKWWLoginStatus:
+        _, _, data = await self._request_login_step(
+            "GET",
+            "/api/cloudgame/login/status",
+            fallback_error="获取登录状态失败",
+        )
+        return OKWWLoginStatus.from_payload(data)
+
+    async def login_open(
+        self,
+        *,
+        timeout: float = 5.0,
+        poll_interval: float = 0.4,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        return await self._request_login_step(
+            "POST",
+            "/api/cloudgame/login/open",
+            json_body={"timeout": float(timeout), "poll_interval": float(poll_interval)},
+            fallback_error="打开登录窗口失败",
+            timeout=max(self.timeout, float(timeout) + 10.0),
+        )
+
+    async def login_input_phone(
+        self,
+        phone: str,
+        *,
+        agree: bool = True,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        return await self._request_login_step(
+            "POST",
+            "/api/cloudgame/login/phone",
+            json_body={"phone": phone, "agree": bool(agree)},
+            fallback_error="填入手机号失败",
+        )
+
+    async def login_send_code(
+        self,
+        *,
+        timeout: float = 4.0,
+        poll_interval: float = 0.4,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        return await self._request_login_step(
+            "POST",
+            "/api/cloudgame/login/code/send",
+            json_body={"timeout": float(timeout), "poll_interval": float(poll_interval)},
+            fallback_error="发送短信验证码失败",
+            timeout=max(self.timeout, float(timeout) + 10.0),
+        )
+
+    async def login_get_captcha(self) -> tuple[bool, str, dict[str, Any]]:
+        return await self._request_login_step(
+            "GET",
+            "/api/cloudgame/login/captcha",
+            fallback_error="查询人机验证状态失败",
+        )
+
+    async def login_get_captcha_image(self) -> bytes | None:
+        response = await self._request("GET", "/api/cloudgame/login/captcha/image")
+        if response.status_code == 404:
+            return None
+        content_type = response.headers.get("content-type", "").lower()
+        if response.status_code == 200 and content_type.startswith("image/") and response.content:
+            return response.content
+        msg = _extract_error_message(response, "获取人机验证图片失败")
+        raise OKWWClientError(msg, status_code=response.status_code)
+
+    async def login_interact_captcha(
+        self,
+        action: str,
+        params: dict[str, Any] | None = None,
+        *,
+        wait_after: float = 1.5,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        return await self._request_login_step(
+            "POST",
+            "/api/cloudgame/login/captcha/interact",
+            json_body={
+                "action": action,
+                "params": params or {},
+                "wait_after": float(wait_after),
+            },
+            fallback_error="人机验证交互失败",
+            timeout=max(self.timeout, float(wait_after) + 15.0),
+        )
+
+    async def login_input_code(self, code: str) -> tuple[bool, str, dict[str, Any]]:
+        return await self._request_login_step(
+            "POST",
+            "/api/cloudgame/login/code/input",
+            json_body={"code": code},
+            fallback_error="填入短信验证码失败",
+        )
+
+    async def login_submit(
+        self,
+        *,
+        account_tag: str | None = None,
+        timeout: float = 15.0,
+        poll_interval: float = 0.5,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        body: dict[str, Any] = {
+            "timeout": float(timeout),
+            "poll_interval": float(poll_interval),
+        }
+        if account_tag and account_tag.strip():
+            body["account_tag"] = account_tag.strip()
+        ok, msg, data = await self._request_login_step(
+            "POST",
+            "/api/cloudgame/login/submit",
+            json_body=body,
+            fallback_error="提交登录失败",
+            timeout=max(self.timeout, float(timeout) + 15.0),
+        )
+        strict_ok = ok and bool(data.get("logged_in"))
+        return strict_ok, msg, data
+
+    async def sms_send_code(self, phone: str) -> tuple[bool, str, dict[str, Any]]:
+        return await self._request_login_step(
+            "POST",
+            "/api/cloudgame/sms/send",
+            json_body={"phone": phone},
+            fallback_error="发送短信验证码失败",
         )
 
     async def sms_verify_code(
@@ -416,31 +626,25 @@ class OKWWClient:
         code: str,
         *,
         account_tag: str | None = None,
+        timeout: float = 15.0,
+        poll_interval: float = 0.5,
     ) -> tuple[bool, str, dict[str, Any]]:
-        body: dict[str, Any] = {"code": code}
+        body: dict[str, Any] = {
+            "code": code,
+            "timeout": float(timeout),
+            "poll_interval": float(poll_interval),
+        }
         if account_tag and account_tag.strip():
             body["account_tag"] = account_tag.strip()
-        response = await self._request(
+        ok, msg, data = await self._request_login_step(
             "POST",
             "/api/cloudgame/sms/verify",
             json_body=body,
-            timeout=max(self.timeout, 30.0),
+            fallback_error="提交验证码登录失败",
+            timeout=max(self.timeout, float(timeout) + 15.0),
         )
-        payload = _safe_json(response)
-        if response.status_code == 503:
-            msg = _extract_error_message(response, "云·鸣潮服务器维护中")
-            raise OKWWMaintenanceError(msg, detail=msg)
-        if isinstance(payload, dict):
-            data = payload.get("data")
-            return (
-                bool(payload.get("success", False)),
-                str(payload.get("message") or ""),
-                data if isinstance(data, dict) else {},
-            )
-        raise OKWWClientError(
-            _extract_error_message(response, "提交验证码登录失败"),
-            status_code=response.status_code,
-        )
+        strict_ok = ok and bool(data.get("logged_in"))
+        return strict_ok, msg, data
 
     async def operator_call(
         self,
