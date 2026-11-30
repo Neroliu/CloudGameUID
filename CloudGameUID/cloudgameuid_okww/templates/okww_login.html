@@ -432,7 +432,7 @@
 
     async function checkStatus(manual = false) {
       if (finished) return;
-      const { status, data } = await apiJson("/status");
+      const { status, data } = await apiJson(manual ? "/status?manual=1" : "/status");
       if (status !== 200) return;
 
       const stage = data.stage || data.state || "need_login";
@@ -452,6 +452,8 @@
       statePill.className = "pill warn";
       if (data.error_message) {
         showBanner("err", `❌ 页面提示：${data.error_message}`);
+      } else if (stage === "need_confirm" && data.message) {
+        showBanner("warn", data.message);
       } else if (manual) {
         showBanner("warn", `尚未确认登录成功（${STAGE_LABELS[stage] || stage}），请确认已在页面中完成验证与登录。`);
       }

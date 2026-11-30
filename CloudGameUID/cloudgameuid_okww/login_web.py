@@ -35,6 +35,7 @@ class OKWWLoginSession:
     created_at: float = field(default_factory=time.time)
     expires_at: float = 0.0
     done: bool = False
+    saw_not_logged_in: bool = True
     maintenance_detail: str = ""
 
     @property
@@ -57,6 +58,7 @@ class OKWWLoginSessionStore:
         account_tag: str,
         client: OKWWClient,
         ttl_seconds: float = 300.0,
+        initial_logged_in: bool = False,
     ) -> OKWWLoginSession:
         now = time.time()
         token = secrets.token_urlsafe(12)
@@ -68,6 +70,7 @@ class OKWWLoginSessionStore:
             client=client,
             created_at=now,
             expires_at=now + max(30.0, float(ttl_seconds)),
+            saw_not_logged_in=not initial_logged_in,
         )
         with self._lock:
             self._cleanup_locked(now)
@@ -263,7 +266,7 @@ class OKWWLoginWebController:
             "message": msg or str(data.get("message") or ""),
         }
 
-    async def get_status(self, auth_token: str) -> tuple[int, dict[str, Any]]:
+    async def get_status(self, auth_token: str, *, manual: bool = False) -> tuple[int, dict[str, Any]]:
         session = self.store.get(auth_token)
         if session is None:
             return 404, {"ok": False, "expired": True, "message": "登录链接已失效"}
@@ -290,20 +293,37 @@ class OKWWLoginWebController:
                 "message": err.message,
             }
 
+        if not st.is_logged_in:
+            session.saw_not_logged_in = True
+
         if st.is_logged_in:
-            self.store.mark_done(auth_token)
+            if session.saw_not_logged_in or manual:
+                self.store.mark_done(auth_token)
+                return 200, {
+                    "ok": True,
+                    "done": True,
+                    "logged_in": True,
+                    "stage": st.stage or "logged_in",
+                    "state": st.state,
+                    "captcha_required": False,
+                    "captcha": {"active": False, "box": None, "hint": ""},
+                    "sms_countdown": 0,
+                    "error_message": "",
+                    "login_dialog_visible": False,
+                    "message": "✅ 云·鸣潮登录成功！登录态已保存，可关闭页面返回 QQ。",
+                }
             return 200, {
                 "ok": True,
-                "done": True,
-                "logged_in": True,
-                "stage": st.stage or "logged_in",
+                "done": False,
+                "logged_in": False,
+                "stage": "need_confirm",
                 "state": st.state,
                 "captcha_required": False,
                 "captcha": {"active": False, "box": None, "hint": ""},
                 "sms_countdown": 0,
                 "error_message": "",
-                "login_dialog_visible": False,
-                "message": "✅ 云·鸣潮登录成功！登录态已保存，可关闭页面返回 QQ。",
+                "login_dialog_visible": st.login_dialog_visible,
+                "message": "请核对左侧实时画面：若未登录请点「打开登录窗口」；若确认已登录请点「立即校验」。",
             }
         if st.is_maintenance:
             detail = st.error_message or st.message or "云·鸣潮服务器维护中"
@@ -547,8 +567,9 @@ def register_okww_login_routes(app: Any | None = None) -> bool:
         return HTMLResponse(html_text, status_code=status)
 
     @target_app.get("/okww/api/{auth_token}/status")
-    async def _okww_login_status(auth_token: str) -> JSONResponse:
-        status, body = await controller.get_status(auth_token)
+    async def _okww_login_status(auth_token: str, request: Request) -> JSONResponse:
+        manual = str(request.query_params.get("manual", "")).lower() in {"1", "true", "yes"}
+        status, body = await controller.get_status(auth_token, manual=manual)
         return JSONResponse(body, status_code=status)
 
     @target_app.get("/okww/api/{auth_token}/screen")

@@ -293,6 +293,13 @@ class OKWWSessionManager:
                 await ctx.report_started(f"🚧 云·鸣潮服务器维护中，无法登录：{detail}")
                 return
 
+            logger.info(
+                f"[OK-WW] 登录态探针: tag={account_tag}, allow_reuse={allow_reuse_saved_session}, "
+                f"cloud_state={cloud_status.state}, cloud_logged_in={cloud_status.logged_in}, "
+                f"login_stage={login_status.stage}, login_logged_in={login_status.logged_in}, "
+                f"dialog={login_status.login_dialog_visible}"
+            )
+
             if allow_reuse_saved_session and login_status.is_logged_in:
                 self.bindings.bind_account(
                     user_id,
@@ -328,6 +335,7 @@ class OKWWSessionManager:
                 account_tag=account_tag,
                 client=client,
                 ttl_seconds=login_ttl,
+                initial_logged_in=initial_logged_in,
             )
             session = OKWWActiveSession(
                 session_type="web_login",
@@ -383,7 +391,7 @@ class OKWWSessionManager:
             execute=_execute,
             send=send,
         )
-        res = await self.coordinator.enqueue(entry)
+        res = await self.coordinator.enqueue(entry, startup_timeout=75.0)
         return res.reply
 
     async def _poll_web_login(

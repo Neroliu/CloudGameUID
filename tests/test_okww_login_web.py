@@ -169,3 +169,31 @@ class OKWWLoginWebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code_gone, 404)
         st_code_gone, _ = await ctrl.get_status(sess.token)
         self.assertEqual(st_code_gone, 404)
+
+    async def test_get_status_does_not_auto_mark_done_when_initially_logged_in(self):
+        store = self.web_mod.OKWWLoginSessionStore()
+        ctrl = self.web_mod.OKWWLoginWebController(store)
+        fake_client = _FakeWebClient(self.client_mod.OKWWCloudStatus, self.client_mod.OKWWLoginStatus)
+        fake_client.logged_in = True
+        fake_client.state = "logged_in_lobby"
+
+        sess = store.create(
+            user_id="10001",
+            alias="大号",
+            account_tag="okww_10001_大号_1",
+            client=fake_client,
+            ttl_seconds=300,
+            initial_logged_in=True,
+        )
+        # Auto poll on page load MUST NOT mark done!
+        code, body = await ctrl.get_status(sess.token, manual=False)
+        self.assertEqual(code, 200)
+        self.assertFalse(body["done"])
+        self.assertEqual(body["stage"], "need_confirm")
+        self.assertFalse(sess.done)
+
+        # Explicit manual confirmation button (?manual=1) succeeds
+        m_code, m_body = await ctrl.get_status(sess.token, manual=True)
+        self.assertEqual(m_code, 200)
+        self.assertTrue(m_body["done"])
+        self.assertTrue(sess.done)
