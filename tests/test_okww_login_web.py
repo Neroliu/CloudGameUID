@@ -11,6 +11,7 @@ class _FakeWebClient:
         self.logged_in = False
         self.captcha_active = False
         self.op_calls = []
+        self.step_calls = []
         self.captcha_actions = []
 
     async def get_login_status(self):
@@ -31,8 +32,27 @@ class _FakeWebClient:
     async def get_screenshot(self, *, fmt="jpeg", quality=70, width=1280):
         return b"\xff\xd8FAKEJPEG"
 
-    async def login_open(self):
+    async def login_open(self, *, force=False):
+        self.step_calls.append(("login_open", {"force": force}))
         return True, "已拉起登录窗口", {"logged_in": self.logged_in, "stage": "login_dialog_open", "login_dialog_visible": True}
+
+    async def login_input_phone(self, phone, *, agree=True):
+        self.step_calls.append(("login_phone", {"phone": phone, "agree": agree}))
+        return True, "已填入手机号", {"logged_in": False, "stage": "phone_filled"}
+
+    async def login_send_code(self):
+        self.step_calls.append(("login_code_send", {}))
+        self.captcha_active = True
+        return True, "已触发人机验证", {"logged_in": False, "stage": "captcha_required", "captcha_required": True}
+
+    async def login_input_code(self, code):
+        self.step_calls.append(("login_code", {"code": code}))
+        return True, "已填入验证码", {"logged_in": False, "stage": "code_filled"}
+
+    async def login_submit(self, *, account_tag=None):
+        self.state = "logged_in_lobby"
+        self.logged_in = True
+        return True, "登录成功", {"logged_in": True, "stage": "logged_in", "state": "logged_in_lobby"}
 
     async def login_get_captcha_image(self):
         return b"\x89PNGCAP" if self.captcha_active else None
@@ -120,11 +140,26 @@ class OKWWLoginWebTests(unittest.IsolatedAsyncioTestCase):
             ttl_seconds=300,
         )
 
-        # Valid page renders alias and token
+        # Valid page renders alias, user_id, token, and XutheringWavesUID-style stepwise form
         code, html_doc = ctrl.get_page(sess.token)
         self.assertEqual(code, 200)
         self.assertIn("大号", html_doc)
+        self.assertIn("10001", html_doc)
         self.assertIn(sess.token, html_doc)
+        self.assertIn("/login/phone", html_doc)
+        self.assertIn("/login/code/send", html_doc)
+        self.assertIn("/login/submit", html_doc)
+
+        # Stepwise login flow works end-to-end
+        open_code, open_body = await ctrl.login_open(sess.token, force=True)
+        self.assertEqual(open_code, 200)
+        self.assertEqual(open_body["stage"], "login_dialog_open")
+        phone_code, phone_body = await ctrl.login_phone(sess.token, "13800138000", agree=True)
+        self.assertEqual(phone_code, 200)
+        self.assertEqual(phone_body["stage"], "phone_filled")
+        send_code, send_body = await ctrl.login_code_send(sess.token)
+        self.assertEqual(send_code, 200)
+        self.assertTrue(send_body["captcha_required"])
 
         # Disallowed operator method is rejected with 403
         op_code, _ = await ctrl.operator(sess.token, "goto", {"url": "http://evil"})

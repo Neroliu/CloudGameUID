@@ -112,6 +112,7 @@ def render_login_html(session: OKWWLoginSession) -> str:
     return (
         template.replace("__AUTH_TOKEN__", html.escape(session.token, quote=True))
         .replace("__ALIAS__", html.escape(session.alias))
+        .replace("__USER_ID__", html.escape(session.user_id))
         .replace("__EXPIRES_AT_MS__", str(int(session.expires_at * 1000)))
     )
 
@@ -184,7 +185,7 @@ async def build_login_link_payload(
                 qr_b64 = await get_qrcode_base64(display_url, qr_path, bot_id or "onebot")
                 items: list[Any] = [
                     f"[OK-WW] 您的QQ为【{user_id}】，正在登录云·鸣潮账号【{alias}】",
-                    "请扫描下方二维码打开一次性安全登录页面，完成手机号验证码（及滑块）登录：",
+                    "请扫描下方二维码打开一次性登录页面，输入手机号与短信验证码完成登录：",
                     MessageSegment.image(qr_b64),
                     f"链接 {ttl_min} 分钟内有效，请勿转发给他人；登录成功后会自动通知并绑定。",
                 ]
@@ -199,7 +200,7 @@ async def build_login_link_payload(
 
     nodes = [
         f"[OK-WW] 您的QQ为【{user_id}】，正在登录云·鸣潮账号【{alias}】",
-        "请复制或点击下方一次性安全链接在浏览器中打开，输入手机号与短信验证码完成登录（如遇滑块验证可直接在页面实时画面手动拖动）：",
+        "请复制或点击下方一次性安全链接在浏览器中打开，输入手机号与短信验证码完成云·鸣潮登录：",
         f" {display_url}",
         f"⏰ 本链接 {ttl_min} 分钟内有效，仅限本人使用请勿转发；登录成功后会自动通知并持久化绑定。",
     ]
@@ -362,18 +363,24 @@ class OKWWLoginWebController:
             payload = f'{{"ok":false,"message":"{html.escape(err.message)}"}}'.encode()
             return 503, payload, "application/json"
 
-    async def login_open(self, auth_token: str) -> tuple[int, dict[str, Any]]:
+    async def login_open(self, auth_token: str, *, force: bool = False) -> tuple[int, dict[str, Any]]:
         session = self.store.get(auth_token)
         if session is None:
             return 404, {"ok": False, "expired": True, "message": "登录链接已失效"}
         try:
-            ok, msg, data = await session.client.login_open()
+            try:
+                ok, msg, data = await session.client.login_open(force=force)
+            except TypeError:
+                ok, msg, data = await session.client.login_open()
         except OKWWMaintenanceError as err:
             session.maintenance_detail = err.detail
             return 503, {"ok": False, "logged_in": False, "state": "maintenance", "message": f"服务器维护中: {err.detail}"}
         except OKWWClientError as err:
             return 502, {"ok": False, "logged_in": False, "message": err.message}
-        done = ok and bool(data.get("logged_in"))
+        logged_in = bool(data.get("logged_in"))
+        if not logged_in:
+            session.saw_not_logged_in = True
+        done = ok and logged_in and session.saw_not_logged_in
         if done:
             self.store.mark_done(auth_token)
         return (200 if ok else 400), self._format_step_response(ok, msg, data, done=done)
@@ -389,6 +396,8 @@ class OKWWLoginWebController:
             return 503, {"ok": False, "logged_in": False, "state": "maintenance", "message": f"服务器维护中: {err.detail}"}
         except OKWWClientError as err:
             return 502, {"ok": False, "logged_in": False, "message": err.message}
+        if not bool(data.get("logged_in")):
+            session.saw_not_logged_in = True
         return (200 if ok else 400), self._format_step_response(ok, msg, data, done=False)
 
     async def login_code_send(self, auth_token: str) -> tuple[int, dict[str, Any]]:
@@ -402,6 +411,8 @@ class OKWWLoginWebController:
             return 503, {"ok": False, "logged_in": False, "state": "maintenance", "message": f"服务器维护中: {err.detail}"}
         except OKWWClientError as err:
             return 502, {"ok": False, "logged_in": False, "message": err.message}
+        if not bool(data.get("logged_in")):
+            session.saw_not_logged_in = True
         return (200 if ok else 400), self._format_step_response(ok, msg, data, done=False)
 
     async def login_get_captcha(self, auth_token: str) -> tuple[int, dict[str, Any]]:
@@ -583,8 +594,13 @@ def register_okww_login_routes(app: Any | None = None) -> bool:
         )
 
     @target_app.post("/okww/api/{auth_token}/login/open")
-    async def _okww_login_open(auth_token: str) -> JSONResponse:
-        status, body = await controller.login_open(auth_token)
+    async def _okww_login_open(auth_token: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        force = bool(payload.get("force", False)) if isinstance(payload, dict) else False
+        status, body = await controller.login_open(auth_token, force=force)
         return JSONResponse(body, status_code=status)
 
     @target_app.post("/okww/api/{auth_token}/login/phone")

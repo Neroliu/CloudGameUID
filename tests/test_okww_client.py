@@ -235,7 +235,7 @@ class OKWWClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ls.is_logged_in)
         self.assertTrue(ls.login_dialog_visible)
 
-        ok, _, _ = await client.login_open()
+        ok, _, _ = await client.login_open(force=True)
         self.assertTrue(ok)
         ok, _, _ = await client.login_input_phone("13800138000")
         self.assertTrue(ok)
@@ -250,7 +250,7 @@ class OKWWClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertEqual(data["sms_countdown"], 60)
 
-        ok, _, _ = await client.login_input_code("123456")
+        ok, _, _ = await client.login_input_code("1234")
         self.assertTrue(ok)
 
         ok_false, _, _ = await client.login_submit(account_tag="fail_tag")
@@ -259,3 +259,28 @@ class OKWWClientTests(unittest.IsolatedAsyncioTestCase):
         ok_true, _, data_ok = await client.login_submit(account_tag="ok_tag")
         self.assertTrue(ok_true)
         self.assertTrue(data_ok["logged_in"])
+
+    async def test_inject_session_endpoint(self):
+        def handler(method, url, headers, body, params):
+            if method == "POST" and url.endswith("/api/cloudgame/session/inject"):
+                self.assertEqual(body["sdk_login_info"]["token"], "tok-1")
+                self.assertEqual(body["sdk_login_info"]["cuid"], "10086")
+                self.assertEqual(body["account_tag"], "okww_1_a")
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "message": "云游戏登录态注入并校验成功",
+                        "data": {"logged_in": True, "stage": "session_injected", "has_sdk_token": True, "cuid": "10086"},
+                    },
+                )
+            return _FakeResponse(404, {"success": False})
+
+        client, _ = self._make_client(handler)
+        ok, msg, data = await client.inject_session(
+            {"token": "tok-1", "cuid": "10086"},
+            account_tag="okww_1_a",
+        )
+        self.assertTrue(ok)
+        self.assertIn("注入", msg)
+        self.assertEqual(data["cuid"], "10086")

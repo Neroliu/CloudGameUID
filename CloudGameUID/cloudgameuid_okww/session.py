@@ -297,6 +297,7 @@ class OKWWSessionManager:
                 f"[OK-WW] 登录态探针: tag={account_tag}, allow_reuse={allow_reuse_saved_session}, "
                 f"cloud_state={cloud_status.state}, cloud_logged_in={cloud_status.logged_in}, "
                 f"login_stage={login_status.stage}, login_logged_in={login_status.logged_in}, "
+                f"has_sdk_token={login_status.has_sdk_token}, cuid={login_status.cuid or '-'}, "
                 f"dialog={login_status.login_dialog_visible}"
             )
 
@@ -321,11 +322,17 @@ class OKWWSessionManager:
                     await ctx.report_started(msg)
                 return
 
-            # Proactively open the login dialog if not yet visible so the web page is ready immediately
+            # Proactively open the Kuro H5 SDK login dialog so #anchor-phone is ready immediately
             initial_logged_in = login_status.is_logged_in
-            if not login_status.login_dialog_visible:
+            if not login_status.login_dialog_visible and not login_status.h5_sdk_phone_visible:
                 with suppress(OKWWClientError):
-                    _, _, open_data = await client.login_open(timeout=4.0)
+                    try:
+                        _, _, open_data = await client.login_open(
+                            force=not allow_reuse_saved_session,
+                            timeout=8.0,
+                        )
+                    except TypeError:
+                        _, _, open_data = await client.login_open(timeout=8.0)
                     if isinstance(open_data, dict) and isinstance(open_data.get("logged_in"), bool):
                         initial_logged_in = bool(open_data["logged_in"])
 

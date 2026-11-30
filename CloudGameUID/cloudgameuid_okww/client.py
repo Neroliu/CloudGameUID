@@ -124,6 +124,9 @@ class OKWWLoginStatus:
     sms_countdown: int = 0
     error_message: str = ""
     login_dialog_visible: bool = False
+    has_sdk_token: bool = False
+    cuid: str = ""
+    h5_sdk_phone_visible: bool = False
     message: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -162,6 +165,9 @@ class OKWWLoginStatus:
             sms_countdown=countdown,
             error_message=str(data.get("error_message") or ""),
             login_dialog_visible=bool(data.get("login_dialog_visible", False)),
+            has_sdk_token=bool(data.get("has_sdk_token", False)),
+            cuid=str(data.get("cuid") or ""),
+            h5_sdk_phone_visible=bool(data.get("h5_sdk_phone_visible", False)),
             message=str(data.get("message") or ""),
             raw=dict(data),
         )
@@ -509,13 +515,20 @@ class OKWWClient:
     async def login_open(
         self,
         *,
-        timeout: float = 5.0,
+        force: bool = False,
+        timeout: float = 8.0,
         poll_interval: float = 0.4,
     ) -> tuple[bool, str, dict[str, Any]]:
+        body: dict[str, Any] = {
+            "timeout": float(timeout),
+            "poll_interval": float(poll_interval),
+        }
+        if force:
+            body["force"] = True
         return await self._request_login_step(
             "POST",
             "/api/cloudgame/login/open",
-            json_body={"timeout": float(timeout), "poll_interval": float(poll_interval)},
+            json_body=body,
             fallback_error="打开登录窗口失败",
             timeout=max(self.timeout, float(timeout) + 10.0),
         )
@@ -536,7 +549,7 @@ class OKWWClient:
     async def login_send_code(
         self,
         *,
-        timeout: float = 4.0,
+        timeout: float = 5.0,
         poll_interval: float = 0.4,
     ) -> tuple[bool, str, dict[str, Any]]:
         return await self._request_login_step(
@@ -610,6 +623,38 @@ class OKWWClient:
             json_body=body,
             fallback_error="提交登录失败",
             timeout=max(self.timeout, float(timeout) + 15.0),
+        )
+        strict_ok = ok and bool(data.get("logged_in"))
+        return strict_ok, msg, data
+
+    async def inject_session(
+        self,
+        sdk_login_info: dict[str, Any],
+        *,
+        kr_sdk_storage: dict[str, Any] | str | None = None,
+        account_tag: str | None = None,
+        auto_start: bool = False,
+        reload_page: bool = True,
+        verify_timeout: float = 8.0,
+        poll_interval: float = 0.5,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        body: dict[str, Any] = {
+            "sdk_login_info": dict(sdk_login_info),
+            "auto_start": bool(auto_start),
+            "reload": bool(reload_page),
+            "verify_timeout": float(verify_timeout),
+            "poll_interval": float(poll_interval),
+        }
+        if kr_sdk_storage is not None:
+            body["kr_sdk_storage"] = kr_sdk_storage
+        if account_tag and account_tag.strip():
+            body["account_tag"] = account_tag.strip()
+        ok, msg, data = await self._request_login_step(
+            "POST",
+            "/api/cloudgame/session/inject",
+            json_body=body,
+            fallback_error="注入云游戏登录态失败",
+            timeout=max(self.timeout, float(verify_timeout) + 15.0),
         )
         strict_ok = ok and bool(data.get("logged_in"))
         return strict_ok, msg, data
