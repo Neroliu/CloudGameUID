@@ -170,6 +170,17 @@ _SUBCOMMAND_ALIASES: dict[str, str] = {
     "unbind": "unbind",
     "设置任务": "set_tasks",
     "任务设置": "set_tasks",
+    "任务配置": "task_config",
+    "每日配置": "task_config",
+    "任务开关": "task_config",
+    "修改全局配置": "global_config_set",
+    "改全局配置": "global_config_set",
+    "全局配置": "global_config",
+    "修改配置": "task_config_set",
+    "修改任务配置": "task_config_set",
+    "改配置": "task_config_set",
+    "重置配置": "task_config_reset",
+    "重置任务配置": "task_config_reset",
     "开启自动每日": "auto_daily_on",
     "打开自动每日": "auto_daily_on",
     "关闭自动每日": "auto_daily_off",
@@ -179,6 +190,8 @@ _SUBCOMMAND_ALIASES: dict[str, str] = {
     "自动每日": "auto_daily_list",
     "立即自动每日": "auto_daily_now",
     "执行自动每日": "auto_daily_now",
+    "开启": "task_config_on",
+    "关闭": "task_config_off",
     "取消排队": "cancel_queue",
     "取消": "cancel_queue",
     "任务列表": "tasks",
@@ -290,12 +303,311 @@ def format_tasks_list_text(tasks: list[dict[str, object]], cmd: str) -> str:
         zh_name, cls_name = get_task_display_name(item)
         raw_kind = str(item.get("kind") or "onetime").strip().lower()
         kind_label = TASK_KIND_LABELS_ZH.get(raw_kind, raw_kind)
+        idx = item.get("index")
+        prefix = f"{idx}. " if raw_kind == "onetime" and isinstance(idx, int) else "• "
+        cfg_count = item.get("config_count")
+        cfg_tag = f" · {cfg_count}项配置" if isinstance(cfg_count, int) and cfg_count > 0 else ""
         if zh_name and zh_name != cls_name:
-            lines.append(f"• [{kind_label}] {zh_name} ({cls_name})")
+            lines.append(f"{prefix}[{kind_label}] {zh_name} ({cls_name}){cfg_tag}")
         else:
-            lines.append(f"• [{kind_label}] {cls_name}")
-    lines.append(f"💡 可直接使用中文名或类名：{cmd}单任务无音区 / {cmd}设置任务日常,无音区")
+            lines.append(f"{prefix}[{kind_label}] {cls_name}{cfg_tag}")
+    lines.append(
+        f"💡 查看配置：{cmd}任务配置[任务名/序号] | 执行：{cmd}单任务<任务名> | 设置日常：{cmd}设置任务日常,无音区"
+    )
     return "\n".join(lines)
+
+
+_BOOL_TRUE_WORDS = frozenset({"1", "true", "yes", "y", "on", "是", "开", "开启", "打开", "启用"})
+_BOOL_FALSE_WORDS = frozenset({"0", "false", "no", "n", "off", "否", "关", "关闭", "停用", "禁用"})
+
+
+def _display_field_value(field: dict[str, object]) -> str:
+    kind = str(field.get("kind") or "text")
+    val = field.get("value")
+    options = field.get("options") if isinstance(field.get("options"), list) else None
+    opt_map: dict[object, str] = {}
+    if options:
+        for opt in options:
+            if isinstance(opt, dict):
+                opt_map[opt.get("value")] = str(opt.get("label") or opt.get("value") or "")
+
+    if kind == "boolean":
+        return "开启" if bool(val) else "关闭"
+    if isinstance(val, list):
+        if not val:
+            return "（空）"
+        return "、".join(opt_map.get(v, str(v)) for v in val)
+    if opt_map and val in opt_map:
+        return opt_map[val]
+    if val is None or val == "":
+        return "（空）"
+    return str(val)
+
+
+def _visible_or_all_fields(fields: list[dict[str, object]], *, show_all: bool = False) -> list[dict[str, object]]:
+    if show_all:
+        return list(fields)
+    visible = [f for f in fields if f.get("visible", True)]
+    return visible or list(fields)
+
+
+def format_task_config_detail_text(
+    detail: dict[str, object],
+    cmd: str,
+    *,
+    show_all: bool = False,
+) -> str:
+    name = str(detail.get("name") or detail.get("class_name") or "未知任务")
+    cls_name = str(detail.get("class_name") or "")
+    title = f"{name} ({cls_name})" if cls_name and cls_name not in name else name
+    raw_fields = detail.get("fields")
+    all_fields = [f for f in raw_fields if isinstance(f, dict)] if isinstance(raw_fields, list) else []
+    shown_fields = _visible_or_all_fields(all_fields, show_all=show_all)
+    hidden_count = len(all_fields) - len(shown_fields)
+
+    lines = [f"⚙️ OK-WW 任务配置【{title}】"]
+    if not shown_fields:
+        lines.append("（该任务暂无可配置项）")
+        return "\n".join(lines)
+
+    for idx, field in enumerate(shown_fields, start=1):
+        label = str(field.get("label") or field.get("key") or "")
+        kind = str(field.get("kind") or "text")
+        hidden_tag = " [隐藏]" if not field.get("visible", True) else ""
+        if kind == "boolean":
+            icon = "✅" if bool(field.get("value")) else "❌"
+            lines.append(f"{idx}. {icon} {label}{hidden_tag}")
+            continue
+
+        val_text = _display_field_value(field)
+        extra = ""
+        options = field.get("options") if isinstance(field.get("options"), list) else None
+        if options:
+            opt_labels = [str(o.get("label") or o.get("value") or "") for o in options if isinstance(o, dict)]
+            if opt_labels:
+                preview = " / ".join(opt_labels[:8])
+                if len(opt_labels) > 8:
+                    preview += f" 等{len(opt_labels)}项"
+                extra = f"（可选：{preview}）"
+        else:
+            lo = field.get("minimum")
+            hi = field.get("maximum")
+            if lo is not None or hi is not None:
+                extra = f"（范围：{lo if lo is not None else ''}~{hi if hi is not None else ''}）"
+
+        kind_icon = {
+            "integer": "🔢",
+            "number": "🔢",
+            "select": "🔽",
+            "multi_selection": "☑️",
+            "list": "📝",
+        }.get(kind, "✏️")
+        lines.append(f"{idx}. {kind_icon} {label}：{val_text}{extra}{hidden_tag}")
+
+    if hidden_count > 0:
+        lines.append(f"ℹ️ 另有 {hidden_count} 项条件隐藏配置，发送 {cmd}任务配置 {cls_name or name} 全部 可查看全部。")
+
+    short_target = cls_name if cls_name and cls_name != "DailyTask" else ""
+    prefix_arg = f"{short_target} " if short_target else ""
+    lines.append(
+        f"💡 修改：{cmd}修改配置 {prefix_arg}<序号/项名> <值> | 布尔开关：{cmd}开启/{cmd}关闭 {prefix_arg}<序号/项名> | 重置：{cmd}重置配置 {short_target or '日常'}"
+    )
+    return "\n".join(lines)
+
+
+def format_global_configs_text(
+    configs: list[dict[str, object]],
+    cmd: str,
+    *,
+    filter_name: str = "",
+) -> str:
+    query = filter_name.strip().lower()
+    matched = configs
+    if query:
+        matched = [
+            c
+            for c in configs
+            if query in str(c.get("name") or "").lower() or query in str(c.get("key") or "").lower()
+        ]
+        if not matched:
+            avail = " / ".join(str(c.get("name") or c.get("key") or "") for c in configs)
+            return f"❌ 未找到全局配置「{filter_name}」，可用配置：{avail}"
+
+    lines = ["🌐 OK-WW 全局配置："]
+    for cfg in matched:
+        cname = str(cfg.get("name") or cfg.get("key") or "")
+        ckey = str(cfg.get("key") or "")
+        header = f"【{cname}】({ckey})" if ckey and ckey != cname else f"【{cname}】"
+        lines.append(header)
+        raw_fields = cfg.get("fields")
+        fields = [f for f in raw_fields if isinstance(f, dict)] if isinstance(raw_fields, list) else []
+        for idx, field in enumerate(fields, start=1):
+            label = str(field.get("label") or field.get("key") or "")
+            kind = str(field.get("kind") or "text")
+            if kind == "boolean":
+                icon = "✅" if bool(field.get("value")) else "❌"
+                lines.append(f"  {idx}. {icon} {label}")
+            else:
+                lines.append(f"  {idx}. {label}：{_display_field_value(field)}")
+    lines.append(f"💡 修改示例：{cmd}修改全局配置 月卡配置 1 关 / {cmd}修改全局配置 月卡配置 月卡弹窗时间 4")
+    return "\n".join(lines)
+
+
+def resolve_config_field(
+    fields: list[dict[str, object]],
+    selector: str,
+) -> tuple[dict[str, object] | None, str]:
+    query = selector.strip()
+    if not query:
+        return None, "❌ 请提供配置项序号或名称。"
+
+    visible = _visible_or_all_fields(fields, show_all=False)
+    if query.isdigit():
+        idx = int(query) - 1
+        if 0 <= idx < len(visible):
+            return visible[idx], ""
+        if 0 <= idx < len(fields):
+            return fields[idx], ""
+        return None, f"❌ 配置项序号「{query}」超出范围（当前共 {len(visible)} 项）。"
+
+    low = query.lower()
+    for pool in (visible, fields):
+        for f in pool:
+            if str(f.get("label") or "").lower() == low or str(f.get("key") or "").lower() == low:
+                return f, ""
+
+    matches = [
+        f
+        for f in visible
+        if low in str(f.get("label") or "").lower() or low in str(f.get("key") or "").lower()
+    ]
+    if not matches:
+        matches = [
+            f
+            for f in fields
+            if low in str(f.get("label") or "").lower() or low in str(f.get("key") or "").lower()
+        ]
+    if len(matches) == 1:
+        return matches[0], ""
+    if len(matches) > 1:
+        names = "、".join(str(m.get("label") or m.get("key") or "") for m in matches[:6])
+        return None, f"❓ 匹配到多个配置项（{names}），请输入更完整的名称或直接使用序号。"
+    return None, f"❌ 未找到配置项「{query}」，请先发送任务配置指令查看序号与名称。"
+
+
+def parse_config_field_value(
+    field: dict[str, object],
+    raw_value: str,
+) -> tuple[object, str]:
+    kind = str(field.get("kind") or "text")
+    val_str = raw_value.strip()
+    label = str(field.get("label") or field.get("key") or "")
+    options = field.get("options") if isinstance(field.get("options"), list) else None
+
+    if kind == "boolean":
+        low = val_str.lower()
+        if low in _BOOL_TRUE_WORDS:
+            return True, ""
+        if low in _BOOL_FALSE_WORDS:
+            return False, ""
+        return None, f"❌ 【{label}】是开关项，请输入 开/关（或 true/false）。"
+
+    if kind == "integer":
+        try:
+            num = int(val_str)
+        except ValueError:
+            return None, f"❌ 【{label}】需要整数值，收到「{val_str}」。"
+        lo, hi = field.get("minimum"), field.get("maximum")
+        if lo is not None and num < int(lo):
+            return None, f"❌ 【{label}】不能小于 {lo}。"
+        if hi is not None and num > int(hi):
+            return None, f"❌ 【{label}】不能大于 {hi}。"
+        return num, ""
+
+    if kind == "number":
+        try:
+            num_f = float(val_str)
+        except ValueError:
+            return None, f"❌ 【{label}】需要数字值，收到「{val_str}」。"
+        lo, hi = field.get("minimum"), field.get("maximum")
+        if lo is not None and num_f < float(lo):
+            return None, f"❌ 【{label}】不能小于 {lo}。"
+        if hi is not None and num_f > float(hi):
+            return None, f"❌ 【{label}】不能大于 {hi}。"
+        return num_f, ""
+
+    if kind == "select" and options:
+        if val_str.isdigit():
+            idx = int(val_str) - 1
+            if 0 <= idx < len(options) and isinstance(options[idx], dict):
+                return options[idx].get("value"), ""
+        low = val_str.lower()
+        for opt in options:
+            if not isinstance(opt, dict):
+                continue
+            if str(opt.get("label") or "").lower() == low or str(opt.get("value") or "").lower() == low:
+                return opt.get("value"), ""
+        partial = [
+            opt
+            for opt in options
+            if isinstance(opt, dict)
+            and (low in str(opt.get("label") or "").lower() or low in str(opt.get("value") or "").lower())
+        ]
+        if len(partial) == 1:
+            return partial[0].get("value"), ""
+        avail = " / ".join(str(o.get("label") or o.get("value") or "") for o in options if isinstance(o, dict))
+        return None, f"❌ 【{label}】的值「{val_str}」无效，可选：{avail}"
+
+    if kind == "multi_selection":
+        if val_str.lower() in {"空", "无", "清空", "none", "[]"}:
+            return [], ""
+        raw_items = [x.strip() for x in re.split(r"[,，、/+]+", val_str) if x.strip()]
+        if options:
+            mapped: list[object] = []
+            for item in raw_items:
+                low = item.lower()
+                found = None
+                for opt in options:
+                    if not isinstance(opt, dict):
+                        continue
+                    if str(opt.get("label") or "").lower() == low or str(opt.get("value") or "").lower() == low:
+                        found = opt.get("value")
+                        break
+                if found is None and item.isdigit():
+                    idx = int(item) - 1
+                    if 0 <= idx < len(options) and isinstance(options[idx], dict):
+                        found = options[idx].get("value")
+                mapped.append(found if found is not None else item)
+            return mapped, ""
+        return raw_items, ""
+
+    if kind == "list":
+        if val_str.lower() in {"空", "无", "清空", "none", "[]"}:
+            return [], ""
+        return [x.strip() for x in re.split(r"[,，、]+", val_str) if x.strip()], ""
+
+    return val_str, ""
+
+
+def parse_modify_config_args(rest: str) -> tuple[str, str, str]:
+    """Parse `<field> <value>`, `<task> <field> <value>`, or `[task] <field>=<value>`."""
+    cleaned = rest.strip()
+    if not cleaned:
+        return "", "", ""
+
+    if "=" in cleaned:
+        left, right = cleaned.split("=", 1)
+        left_parts = left.strip().split()
+        if len(left_parts) >= 2:
+            return resolve_single_task_name(left_parts[0]), " ".join(left_parts[1:]), right.strip()
+        return "DailyTask", left.strip(), right.strip()
+
+    parts = cleaned.split()
+    if len(parts) < 2:
+        return "", "", ""
+    if len(parts) == 2:
+        return "DailyTask", parts[0], parts[1]
+    return resolve_single_task_name(parts[0]), parts[1], " ".join(parts[2:])
 
 
 def parse_single_task_args(rest: str) -> tuple[str, str | None]:
@@ -349,7 +661,12 @@ def _format_help(cmd: str) -> str:
             f"• {cmd}切换<序号/别名> / {cmd}解绑<序号/别名>：切换当前账号或解除绑定",
             f"• {cmd}运行[序号/别名]：执行每日任务，完成后自动 @ 推送结果",
             f"• {cmd}单任务<任务名>[序号/别名]：执行单个任务（例：{cmd}单任务无音区 / {cmd}单任务DailyTask）",
-            f"• {cmd}任务列表：查看 OK-WW 服务端可用任务列表",
+            f"• {cmd}任务列表：查看 OK-WW 服务端可用任务列表（含中文名与配置项数量）",
+            f"• {cmd}任务配置[任务名/序号]：查看任务中文配置项与当前值（默认日常一条龙）",
+            f"• {cmd}修改配置 [任务] <序号/项名> <值>：修改任务配置项（例：{cmd}修改配置 2 3 / {cmd}修改配置 无音区 1 2）",
+            f"• {cmd}开启[任务] <序号/项名> / {cmd}关闭[任务] <序号/项名>：快捷开关任务布尔选项（默认日常一条龙）",
+            f"• {cmd}重置配置[任务名/序号]：将指定任务配置恢复默认值",
+            f"• {cmd}全局配置[名] / {cmd}修改全局配置 <名> <序号/项名> <值>：查看/修改游戏快捷键、角色、月卡配置",
             f"• {cmd}设置任务<任务1,任务2>[ 别名]：自定义账号日常运行任务（传 默认 恢复全局配置）",
             f"• {cmd}开启自动每日[序号/别名]：开启每天 {hour:02d}:{minute:02d} 按共享队列自动每日",
             f"• {cmd}关闭自动每日[序号/别名] / {cmd}自动每日列表：关闭或查看自动每日队列",
@@ -651,6 +968,174 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
                 await bot.send("📭 OK-WW 服务端暂未返回可用任务列表。")
                 return
             await bot.send(format_tasks_list_text(tasks, cmd))
+            return
+
+        if action == "task_config":
+            tokens = rest.split()
+            show_all = False
+            if tokens and tokens[-1].lower() in {"全部", "all"}:
+                show_all = True
+                tokens = tokens[:-1]
+            raw_task = " ".join(tokens).strip()
+            task_id = resolve_single_task_name(raw_task) if raw_task else "DailyTask"
+            detail = await client.get_task_config(task_id)
+            await bot.send(format_task_config_detail_text(detail, cmd, show_all=show_all))
+            return
+
+        if action in {"task_config_on", "task_config_off"}:
+            if not is_bot_owner(user_pm) and not _BINDING_STORE.list_accounts(user_id)[0]:
+                await bot.send(f"❌ 请先发送 {cmd}登录 绑定账号后再修改任务配置。")
+                return
+            enabled = action == "task_config_on"
+            verb = "开启" if enabled else "关闭"
+            parts = rest.split(maxsplit=1)
+            if not parts or not parts[0].strip():
+                await bot.send(
+                    f"用法：{cmd}{verb}<序号/项名> 或 {cmd}{verb} <任务名> <序号/项名>\n"
+                    f"例：{cmd}{verb}1 / {cmd}{verb}任务完成后退出 / {cmd}{verb} 梦魇巢穴 1"
+                )
+                return
+            if len(parts) == 1:
+                task_id, field_sel = "DailyTask", parts[0].strip()
+            else:
+                task_id, field_sel = resolve_single_task_name(parts[0]), parts[1].strip()
+            detail = await client.get_task_config(task_id)
+            fields = [f for f in (detail.get("fields") or []) if isinstance(f, dict)]
+            field, err = resolve_config_field(fields, field_sel)
+            if err or field is None:
+                await bot.send(err)
+                return
+            if str(field.get("kind") or "") != "boolean":
+                label = str(field.get("label") or field.get("key") or "")
+                await bot.send(
+                    f"❌ 【{label}】不是布尔开关项，请使用：{cmd}修改配置 {detail.get('class_name') or task_id} {field_sel} <值>"
+                )
+                return
+            _, updated = await client.update_task_config(
+                str(detail.get("class_name") or task_id),
+                {str(field["key"]): enabled},
+            )
+            label = str(field.get("label") or field.get("key") or "")
+            tname = str(updated.get("name") or updated.get("class_name") or task_id)
+            await bot.send(
+                f"✅ 已为【{tname}】{verb}【{label}】。\n发送 {cmd}任务配置 {updated.get('class_name') or ''} 可查看最新配置。"
+            )
+            return
+
+        if action == "task_config_set":
+            if not is_bot_owner(user_pm) and not _BINDING_STORE.list_accounts(user_id)[0]:
+                await bot.send(f"❌ 请先发送 {cmd}登录 绑定账号后再修改任务配置。")
+                return
+            task_id, field_sel, raw_val = parse_modify_config_args(rest)
+            if not task_id or not field_sel:
+                await bot.send(
+                    f"用法：{cmd}修改配置 [任务名/序号] <项序号/项名> <新值>\n"
+                    f"例：{cmd}修改配置 1 关 / {cmd}修改配置 无音区 1 2 / {cmd}修改配置 刷第几个无音区=3"
+                )
+                return
+            detail = await client.get_task_config(task_id)
+            fields = [f for f in (detail.get("fields") or []) if isinstance(f, dict)]
+            field, err = resolve_config_field(fields, field_sel)
+            if err or field is None:
+                await bot.send(err)
+                return
+            parsed_val, val_err = parse_config_field_value(field, raw_val)
+            if val_err:
+                await bot.send(val_err)
+                return
+            _, updated = await client.update_task_config(
+                str(detail.get("class_name") or task_id),
+                {str(field["key"]): parsed_val},
+            )
+            updated_fields = [f for f in (updated.get("fields") or []) if isinstance(f, dict)]
+            new_field = next((f for f in updated_fields if f.get("key") == field.get("key")), field)
+            label = str(new_field.get("label") or field.get("key") or "")
+            shown_val = _display_field_value(new_field)
+            tname = str(updated.get("name") or updated.get("class_name") or task_id)
+            await bot.send(
+                f"✅ 已保存【{tname}】配置：\n• {label} = {shown_val}\n发送 {cmd}任务配置 {updated.get('class_name') or ''} 可查看完整配置。"
+            )
+            return
+
+        if action == "task_config_reset":
+            if not is_bot_owner(user_pm) and not _BINDING_STORE.list_accounts(user_id)[0]:
+                await bot.send(f"❌ 请先发送 {cmd}登录 绑定账号后再重置任务配置。")
+                return
+            task_id = resolve_single_task_name(rest) if rest.strip() else "DailyTask"
+            msg, updated = await client.reset_task_config(task_id)
+            tname = str(updated.get("name") or updated.get("class_name") or task_id)
+            await bot.send(f"🔄 {msg or f'已重置任务配置：{tname}'}。")
+            return
+
+        if action == "global_config":
+            configs = await client.list_global_configs()
+            if not configs:
+                await bot.send("📭 OK-WW 服务端暂未返回全局配置。")
+                return
+            await bot.send(format_global_configs_text(configs, cmd, filter_name=rest))
+            return
+
+        if action == "global_config_set":
+            if not is_bot_owner(user_pm) and not _BINDING_STORE.list_accounts(user_id)[0]:
+                await bot.send(f"❌ 请先发送 {cmd}登录 绑定账号后再修改全局配置。")
+                return
+            cleaned = rest.strip()
+            if "=" in cleaned:
+                left, raw_val = cleaned.split("=", 1)
+                left_parts = left.strip().split(maxsplit=1)
+                if len(left_parts) < 2:
+                    await bot.send(
+                        f"用法：{cmd}修改全局配置 <全局配置名> <项序号/项名> <新值>\n"
+                        f"例：{cmd}修改全局配置 月卡配置 1 关"
+                    )
+                    return
+                cfg_sel, field_sel = left_parts[0].strip(), left_parts[1].strip()
+                raw_val = raw_val.strip()
+            else:
+                parts = cleaned.split(maxsplit=2)
+                if len(parts) < 3:
+                    await bot.send(
+                        f"用法：{cmd}修改全局配置 <全局配置名> <项序号/项名> <新值>\n"
+                        f"例：{cmd}修改全局配置 月卡配置 1 关"
+                    )
+                    return
+                cfg_sel, field_sel, raw_val = parts[0].strip(), parts[1].strip(), parts[2].strip()
+
+            configs = await client.list_global_configs()
+            low = cfg_sel.lower()
+            target_cfg = next(
+                (
+                    c
+                    for c in configs
+                    if low == str(c.get("name") or "").lower()
+                    or low == str(c.get("key") or "").lower()
+                    or low in str(c.get("name") or "").lower()
+                    or low in str(c.get("key") or "").lower()
+                ),
+                None,
+            )
+            if target_cfg is None:
+                avail = " / ".join(str(c.get("name") or c.get("key") or "") for c in configs)
+                await bot.send(f"❌ 未找到全局配置「{cfg_sel}」，可用：{avail}")
+                return
+            fields = [f for f in (target_cfg.get("fields") or []) if isinstance(f, dict)]
+            field, err = resolve_config_field(fields, field_sel)
+            if err or field is None:
+                await bot.send(err)
+                return
+            parsed_val, val_err = parse_config_field_value(field, raw_val)
+            if val_err:
+                await bot.send(val_err)
+                return
+            _, updated = await client.update_global_config(
+                str(target_cfg.get("key") or cfg_sel),
+                {str(field["key"]): parsed_val},
+            )
+            updated_fields = [f for f in (updated.get("fields") or []) if isinstance(f, dict)]
+            new_field = next((f for f in updated_fields if f.get("key") == field.get("key")), field)
+            label = str(new_field.get("label") or field.get("key") or "")
+            cname = str(updated.get("name") or updated.get("key") or cfg_sel)
+            await bot.send(f"✅ 已保存全局配置【{cname}】：\n• {label} = {_display_field_value(new_field)}")
             return
 
         if action == "configs":

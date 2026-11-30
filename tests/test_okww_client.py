@@ -119,3 +119,69 @@ class OKWWClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(self.mod.OKWWMaintenanceError) as ctx:
             await client.start_browser(account_tag="okww_1_a")
         self.assertIn("停服更新至12:00", ctx.exception.detail)
+
+    async def test_structured_task_and_global_config_endpoints(self):
+        def handler(method, url, headers, body, params):
+            self.assertEqual(headers.get("Authorization"), "Bearer ww-secret")
+            if method == "GET" and url.endswith("/api/tasks/DailyTask/config"):
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": {
+                            "class_name": "DailyTask",
+                            "name": "📅 日常一条龙",
+                            "fields": [{"key": "Exit After Task", "label": "任务完成后退出", "kind": "boolean", "value": False}],
+                        },
+                    },
+                )
+            if method == "PUT" and url.endswith("/api/tasks/DailyTask/config"):
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "message": "已保存任务配置：📅 日常一条龙",
+                        "data": {
+                            "class_name": "DailyTask",
+                            "name": "📅 日常一条龙",
+                            "fields": [{"key": "Exit After Task", "label": "任务完成后退出", "kind": "boolean", "value": body["Exit After Task"]}],
+                        },
+                    },
+                )
+            if method == "POST" and url.endswith("/api/tasks/DailyTask/config/reset"):
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "message": "已重置任务配置：📅 日常一条龙",
+                        "data": {"class_name": "DailyTask", "name": "📅 日常一条龙", "fields": []},
+                    },
+                )
+            if method == "GET" and url.endswith("/api/global-configs"):
+                return _FakeResponse(
+                    200,
+                    {"success": True, "data": [{"key": "Monthly Card Config", "name": "月卡配置", "fields": []}]},
+                )
+            if method == "PUT" and "/api/global-configs/" in url:
+                return _FakeResponse(
+                    200,
+                    {"success": True, "message": "已保存全局配置：月卡配置", "data": {"key": "Monthly Card Config", "name": "月卡配置", "fields": []}},
+                )
+            return _FakeResponse(404, {"success": False})
+
+        client, _ = self._make_client(handler)
+        detail = await client.get_task_config("DailyTask")
+        self.assertEqual(detail["name"], "📅 日常一条龙")
+
+        msg, updated = await client.update_task_config("DailyTask", {"Exit After Task": True})
+        self.assertIn("已保存", msg)
+        self.assertTrue(updated["fields"][0]["value"])
+
+        reset_msg, _ = await client.reset_task_config("DailyTask")
+        self.assertIn("已重置", reset_msg)
+
+        g_list = await client.list_global_configs()
+        self.assertEqual(g_list[0]["name"], "月卡配置")
+
+        g_msg, _ = await client.update_global_config("Monthly Card Config", {"Check Monthly Card": False})
+        self.assertIn("已保存全局配置", g_msg)

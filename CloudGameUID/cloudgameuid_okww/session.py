@@ -71,8 +71,9 @@ def format_status_text(
     active_entry: CloudTaskEntry | None = None,
     pending_count: int = 0,
 ) -> str:
+    running_label = task_status.current_task_name or task_status.current_task or "准备中"
     task_state = (
-        f"运行中（{task_status.current_task or '准备中'}）"
+        f"运行中（{running_label}）"
         if task_status.is_running
         else _TASK_RESULT_LABELS.get(task_status.last_result, "空闲")
     )

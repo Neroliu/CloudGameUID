@@ -40,6 +40,7 @@ class OKWWMaintenanceError(OKWWClientError):
 class OKWWTaskStatus:
     running: bool = False
     current_task: str = ""
+    current_task_name: str = ""
     queue: list[str] = field(default_factory=list)
     last_result: str = ""  # success | error | login_required | maintenance | ""
     last_exit_code: int = EXIT_OK
@@ -62,6 +63,7 @@ class OKWWTaskStatus:
         return cls(
             running=bool(data.get("running", False)),
             current_task=str(data.get("current_task") or ""),
+            current_task_name=str(data.get("current_task_name") or ""),
             queue=queue,
             last_result=str(data.get("last_result") or ""),
             last_exit_code=exit_code,
@@ -506,3 +508,56 @@ class OKWWClient:
         if not isinstance(data, dict):
             raise OKWWClientError(f"配置 {config_name} 数据异常")
         return data
+
+    async def get_task_config(self, task_id: str) -> dict[str, Any]:
+        encoded = quote(str(task_id).strip(), safe="")
+        _, _, data = await self._request_envelope("GET", f"/api/tasks/{encoded}/config")
+        if not isinstance(data, dict):
+            raise OKWWClientError(f"任务配置 {task_id} 数据异常")
+        return data
+
+    async def update_task_config(
+        self,
+        task_id: str,
+        patch: dict[str, Any],
+    ) -> tuple[str, dict[str, Any]]:
+        encoded = quote(str(task_id).strip(), safe="")
+        _, message, data = await self._request_envelope(
+            "PUT",
+            f"/api/tasks/{encoded}/config",
+            json_body=patch,
+        )
+        if not isinstance(data, dict):
+            raise OKWWClientError(f"更新任务配置 {task_id} 返回异常")
+        return message, data
+
+    async def reset_task_config(self, task_id: str) -> tuple[str, dict[str, Any]]:
+        encoded = quote(str(task_id).strip(), safe="")
+        _, message, data = await self._request_envelope(
+            "POST",
+            f"/api/tasks/{encoded}/config/reset",
+        )
+        if not isinstance(data, dict):
+            raise OKWWClientError(f"重置任务配置 {task_id} 返回异常")
+        return message, data
+
+    async def list_global_configs(self) -> list[dict[str, Any]]:
+        _, _, data = await self._request_envelope("GET", "/api/global-configs")
+        if not isinstance(data, list):
+            return []
+        return [item for item in data if isinstance(item, dict)]
+
+    async def update_global_config(
+        self,
+        name: str,
+        patch: dict[str, Any],
+    ) -> tuple[str, dict[str, Any]]:
+        encoded = quote(str(name).strip(), safe="")
+        _, message, data = await self._request_envelope(
+            "PUT",
+            f"/api/global-configs/{encoded}",
+            json_body=patch,
+        )
+        if not isinstance(data, dict):
+            raise OKWWClientError(f"更新全局配置 {name} 返回异常")
+        return message, data

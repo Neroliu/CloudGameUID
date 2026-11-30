@@ -287,14 +287,63 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
             # Tasks list displays Chinese names from official mapping and server Chinese name/name_zh
             tasks_text = okww_init.format_tasks_list_text(
                 [
-                    {"kind": "onetime", "class_name": "DailyTask", "name": "DailyTask"},
-                    {"kind": "onetime", "class_name": "TacetTask", "name": "TacetTask"},
-                    {"kind": "onetime", "class_name": "FutureTask", "name": "未来新活动"},
-                    {"kind": "trigger", "class_name": "AutoCombatTask", "name": "⚔️ Auto Combat"},
+                    {"index": 1, "kind": "onetime", "class_name": "DailyTask", "name": "📅 日常一条龙", "config_count": 12},
+                    {"index": 2, "kind": "onetime", "class_name": "TacetTask", "name": "TacetTask", "config_count": 3},
+                    {"index": 3, "kind": "onetime", "class_name": "FutureTask", "name": "未来新活动", "config_count": 0},
+                    {"index": 1, "kind": "trigger", "class_name": "AutoCombatTask", "name": "⚔️ Auto Combat", "config_count": 2},
                 ],
                 "okww",
             )
-            self.assertIn("[单次] 日常一条龙 (DailyTask)", tasks_text)
-            self.assertIn("[单次] 无音区 (TacetTask)", tasks_text)
-            self.assertIn("[单次] 未来新活动 (FutureTask)", tasks_text)
-            self.assertIn("[触发] 自动战斗 (AutoCombatTask)", tasks_text)
+            self.assertIn("1. [单次] 📅 日常一条龙 (DailyTask) · 12项配置", tasks_text)
+            self.assertIn("2. [单次] 无音区 (TacetTask) · 3项配置", tasks_text)
+            self.assertIn("3. [单次] 未来新活动 (FutureTask)", tasks_text)
+            self.assertIn("• [触发] 自动战斗 (AutoCombatTask) · 2项配置", tasks_text)
+
+            # Task config & global config command parsing
+            self.assertEqual(okww_init.parse_okww_command("okww任务配置", "okww"), (True, "task_config", ""))
+            self.assertEqual(okww_init.parse_okww_command("okww任务配置无音区", "okww"), (True, "task_config", "无音区"))
+            self.assertEqual(okww_init.parse_okww_command("okww修改配置 1 关", "okww"), (True, "task_config_set", "1 关"))
+            self.assertEqual(okww_init.parse_okww_command("okww开启自动每日大号", "okww"), (True, "auto_daily_on", "大号"))
+            self.assertEqual(okww_init.parse_okww_command("okww开启1", "okww"), (True, "task_config_on", "1"))
+            self.assertEqual(okww_init.parse_okww_command("okww关闭任务完成后退出", "okww"), (True, "task_config_off", "任务完成后退出"))
+            self.assertEqual(okww_init.parse_okww_command("okww重置配置无音区", "okww"), (True, "task_config_reset", "无音区"))
+            self.assertEqual(okww_init.parse_okww_command("okww全局配置月卡配置", "okww"), (True, "global_config", "月卡配置"))
+            self.assertEqual(okww_init.parse_okww_command("okww修改全局配置 月卡配置 1 关", "okww"), (True, "global_config_set", "月卡配置 1 关"))
+
+            # Field formatting, lookup, and value parsing
+            sample_fields = [
+                {"key": "Exit After Task", "label": "任务完成后退出", "kind": "boolean", "value": False, "visible": True},
+                {"key": "Which Tacet", "label": "刷第几个无音区", "kind": "integer", "value": 1, "minimum": 1, "maximum": 10, "visible": True},
+                {
+                    "key": "Mode",
+                    "label": "体力使用方式",
+                    "kind": "select",
+                    "value": "Tacet",
+                    "options": [{"value": "Tacet", "label": "无音区"}, {"value": "Forgery", "label": "凝素领域"}],
+                    "visible": True,
+                },
+                {"key": "HiddenOpt", "label": "隐藏项", "kind": "boolean", "value": True, "visible": False},
+            ]
+            cfg_text = okww_init.format_task_config_detail_text(
+                {"class_name": "DailyTask", "name": "📅 日常一条龙", "fields": sample_fields},
+                "okww",
+            )
+            self.assertIn("1. ❌ 任务完成后退出", cfg_text)
+            self.assertIn("2. 🔢 刷第几个无音区：1（范围：1~10）", cfg_text)
+            self.assertIn("3. 🔽 体力使用方式：无音区（可选：无音区 / 凝素领域）", cfg_text)
+            self.assertIn("另有 1 项条件隐藏配置", cfg_text)
+
+            f1, err1 = okww_init.resolve_config_field(sample_fields, "2")
+            self.assertEqual(err1, "")
+            self.assertEqual(f1["key"], "Which Tacet")
+            val_int, verr = okww_init.parse_config_field_value(f1, "5")
+            self.assertEqual((val_int, verr), (5, ""))
+
+            f3, err3 = okww_init.resolve_config_field(sample_fields, "体力使用")
+            self.assertEqual(err3, "")
+            val_sel, serr = okww_init.parse_config_field_value(f3, "凝素领域")
+            self.assertEqual((val_sel, serr), ("Forgery", ""))
+
+            self.assertEqual(okww_init.parse_modify_config_args("2 5"), ("DailyTask", "2", "5"))
+            self.assertEqual(okww_init.parse_modify_config_args("无音区 1 3"), ("TacetTask", "1", "3"))
+            self.assertEqual(okww_init.parse_modify_config_args("无音区 刷第几个=2"), ("TacetTask", "刷第几个", "2"))
