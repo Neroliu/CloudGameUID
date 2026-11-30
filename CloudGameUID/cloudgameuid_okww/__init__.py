@@ -53,15 +53,54 @@ _SESSION_MANAGER = OKWWSessionManager(
 _AUTO_DAILY_SUB_PREFIX = "[云游戏OKWW自动每日]"
 _AUTO_DAILY_HOUR, _AUTO_DAILY_MINUTE = get_okww_auto_daily_time()
 
+TASK_DISPLAY_NAMES_ZH: dict[str, str] = {
+    "DailyTask": "日常一条龙",
+    "GalGameTask": "3.8 剧情活动 (GalGame)",
+    "RahaiBlocksTask": "拉海洛方块·逆转",
+    "FarmEchoTask": "刷4C(大世界/副本)",
+    "NightmareNestTask": "梦魇巢穴",
+    "TacetTask": "无音区",
+    "ForgeryTask": "凝素领域",
+    "SimulationTask": "模拟领域",
+    "CultivationTask": "刷共鸣者材料",
+    "MultiAccountDailyTask": "多账号一条龙",
+    "MultiAccountConfigTask": "多账号配置执行",
+    "MergeEchoTask": "融合已弃置声骸",
+    "EnhanceEchoTask": "批量强化声骸",
+    "ChangeEchoTask": "批量修改声骸主属性",
+    "GardenTask": "自动周常乐园",
+    "DiagnosisTask": "诊断问题",
+    "FarmMapTask": "星路大世界锄地",
+    "FiveToOneTask": "数据坞五合一",
+    "AutoCombatTask": "自动战斗",
+    "AutoPickTask": "自动拾取",
+    "AutoLoginTask": "自动登录游戏",
+    "AutoDialogTask": "任务跳过对话",
+    "SkipDialogTask": "任务跳过对话",
+    "FastTravelTask": "快速旅行",
+    "MouseResetTask": "防止鸣潮游戏移动鼠标",
+}
+
+TASK_KIND_LABELS_ZH: dict[str, str] = {
+    "onetime": "单次",
+    "trigger": "触发",
+}
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
 SINGLE_TASK_ALIASES: dict[str, str] = {
     "日常": "DailyTask",
     "每日": "DailyTask",
     "每日任务": "DailyTask",
+    "日常一条龙": "DailyTask",
     "daily": "DailyTask",
     "刷声骸": "FarmEchoTask",
+    "刷4c": "FarmEchoTask",
+    "刷4C": "FarmEchoTask",
     "声骸": "FarmEchoTask",
     "echo": "FarmEchoTask",
     "梦魇": "NightmareNestTask",
+    "梦魇巢穴": "NightmareNestTask",
     "梦魇残象": "NightmareNestTask",
     "无音区": "TacetTask",
     "tacet": "TacetTask",
@@ -73,13 +112,36 @@ SINGLE_TASK_ALIASES: dict[str, str] = {
     "sim": "SimulationTask",
     "养成": "CultivationTask",
     "培养": "CultivationTask",
+    "刷共鸣者材料": "CultivationTask",
+    "共鸣者材料": "CultivationTask",
+    "多账号一条龙": "MultiAccountDailyTask",
+    "多账号配置执行": "MultiAccountConfigTask",
     "合成声骸": "MergeEchoTask",
     "声骸合成": "MergeEchoTask",
+    "融合已弃置声骸": "MergeEchoTask",
+    "融合声骸": "MergeEchoTask",
     "强化声骸": "EnhanceEchoTask",
     "声骸强化": "EnhanceEchoTask",
+    "批量强化声骸": "EnhanceEchoTask",
     "换声骸": "ChangeEchoTask",
+    "批量修改声骸主属性": "ChangeEchoTask",
+    "修改声骸主属性": "ChangeEchoTask",
     "家园": "GardenTask",
+    "周常乐园": "GardenTask",
+    "自动周常乐园": "GardenTask",
     "剧情": "GalGameTask",
+    "拉海洛方块": "RahaiBlocksTask",
+    "拉海洛方块·逆转": "RahaiBlocksTask",
+    "数据坞五合一": "FiveToOneTask",
+    "自动战斗": "AutoCombatTask",
+    "自动拾取": "AutoPickTask",
+    "自动登录": "AutoLoginTask",
+    "自动登录游戏": "AutoLoginTask",
+    "跳过对话": "AutoDialogTask",
+    "任务跳过对话": "AutoDialogTask",
+    "快速旅行": "FastTravelTask",
+    "防止移动鼠标": "MouseResetTask",
+    "诊断问题": "DiagnosisTask",
 }
 
 _SUBCOMMAND_ALIASES: dict[str, str] = {
@@ -191,6 +253,49 @@ def parse_okww_command(raw_text: str, trigger: str) -> tuple[bool, str, str]:
 def resolve_single_task_name(raw_name: str) -> str:
     key = raw_name.strip()
     return SINGLE_TASK_ALIASES.get(key) or SINGLE_TASK_ALIASES.get(key.lower()) or key
+
+
+def get_task_display_name(item: dict[str, object] | str) -> tuple[str, str]:
+    """Return (zh_display_name, class_name) for an OK-WW task entry."""
+    if isinstance(item, str):
+        cls_name = item.strip()
+        return TASK_DISPLAY_NAMES_ZH.get(cls_name, cls_name), cls_name
+
+    cls_name = str(item.get("class_name") or item.get("name") or "Unknown").strip()
+    for field in ("name_zh", "display_name"):
+        val = str(item.get(field) or "").strip()
+        if val:
+            return val, cls_name
+
+    raw_name = str(item.get("name") or "").strip()
+    if raw_name and _CJK_RE.search(raw_name):
+        return raw_name, cls_name
+
+    zh_name = TASK_DISPLAY_NAMES_ZH.get(cls_name)
+    if zh_name:
+        return zh_name, cls_name
+    return raw_name or cls_name, cls_name
+
+
+def format_task_label(task_name: str) -> str:
+    zh, cls_name = get_task_display_name(task_name)
+    if zh and zh != cls_name:
+        return f"{zh}({cls_name})"
+    return cls_name
+
+
+def format_tasks_list_text(tasks: list[dict[str, object]], cmd: str) -> str:
+    lines = ["📋 OK-WW 服务端可用任务列表："]
+    for item in tasks:
+        zh_name, cls_name = get_task_display_name(item)
+        raw_kind = str(item.get("kind") or "onetime").strip().lower()
+        kind_label = TASK_KIND_LABELS_ZH.get(raw_kind, raw_kind)
+        if zh_name and zh_name != cls_name:
+            lines.append(f"• [{kind_label}] {zh_name} ({cls_name})")
+        else:
+            lines.append(f"• [{kind_label}] {cls_name}")
+    lines.append(f"💡 可直接使用中文名或类名：{cmd}单任务无音区 / {cmd}设置任务日常,无音区")
+    return "\n".join(lines)
 
 
 def parse_single_task_args(rest: str) -> tuple[str, str | None]:
@@ -446,7 +551,7 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
         if updated is None:
             await bot.send(f"❌ 未找到已绑定账号，请先发送 {cmd}登录 绑定账号。")
             return
-        shown = ", ".join(updated.tasks or get_okww_default_tasks())
+        shown = "、".join(format_task_label(t) for t in (updated.tasks or get_okww_default_tasks()))
         await bot.send(f"✅ 已设置账号【{updated.alias}】的日常运行任务为：{shown}")
         return
 
@@ -545,13 +650,7 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
             if not tasks:
                 await bot.send("📭 OK-WW 服务端暂未返回可用任务列表。")
                 return
-            lines = ["📋 OK-WW 服务端可用任务列表："]
-            for item in tasks:
-                cls_name = item.get("class_name") or item.get("name") or "Unknown"
-                kind = item.get("kind") or "onetime"
-                lines.append(f"• [{kind}] {cls_name}")
-            lines.append(f"💡 可使用 {cmd}单任务<任务名或别名> 或 {cmd}设置任务<任务1,任务2>。")
-            await bot.send("\n".join(lines))
+            await bot.send(format_tasks_list_text(tasks, cmd))
             return
 
         if action == "configs":

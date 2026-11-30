@@ -279,5 +279,22 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(okww_init.parse_okww_command("okww登录大号", "okww"), (True, "login", "大号"))
             self.assertEqual(okww_init.parse_okww_command("okww单任务无音区1", "okww"), (True, "single", "无音区1"))
             self.assertEqual(okww_init.parse_single_task_args("无音区1"), ("TacetTask", "1"))
+            self.assertEqual(okww_init.resolve_single_task_name("日常一条龙"), "DailyTask")
+            self.assertEqual(okww_init.resolve_single_task_name("刷共鸣者材料"), "CultivationTask")
             # Supports customized trigger in WebConsole (e.g. "ww")
             self.assertEqual(okww_init.parse_okww_command("ww运行", "ww"), (True, "run", ""))
+
+            # Tasks list displays Chinese names from official mapping and server Chinese name/name_zh
+            tasks_text = okww_init.format_tasks_list_text(
+                [
+                    {"kind": "onetime", "class_name": "DailyTask", "name": "DailyTask"},
+                    {"kind": "onetime", "class_name": "TacetTask", "name": "TacetTask"},
+                    {"kind": "onetime", "class_name": "FutureTask", "name": "未来新活动"},
+                    {"kind": "trigger", "class_name": "AutoCombatTask", "name": "⚔️ Auto Combat"},
+                ],
+                "okww",
+            )
+            self.assertIn("[单次] 日常一条龙 (DailyTask)", tasks_text)
+            self.assertIn("[单次] 无音区 (TacetTask)", tasks_text)
+            self.assertIn("[单次] 未来新活动 (FutureTask)", tasks_text)
+            self.assertIn("[触发] 自动战斗 (AutoCombatTask)", tasks_text)
