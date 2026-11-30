@@ -1,0 +1,114 @@
+import json
+import unittest
+
+from tests.support import load_modules, stub_module
+
+
+class _TimeoutError(Exception):
+    pass
+
+
+class _RequestError(Exception):
+    pass
+
+
+class _FakeResponse:
+    def __init__(self, status_code=200, json_data=None, content=b"", headers=None, text=""):
+        self.status_code = status_code
+        self._json_data = json_data
+        self.headers = headers or {}
+        if json_data is not None and not content:
+            self.content = json.dumps(json_data).encode("utf-8")
+            self.text = self.content.decode("utf-8")
+            self.headers.setdefault("content-type", "application/json")
+        else:
+            self.content = content
+            self.text = text or (content.decode("utf-8", errors="ignore") if content else "")
+
+    def json(self):
+        if self._json_data is not None:
+            return self._json_data
+        return json.loads(self.text)
+
+
+class SRAClientTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        httpx_stub = stub_module(
+            "httpx",
+            AsyncClient=object,
+            Response=_FakeResponse,
+            TimeoutException=_TimeoutError,
+            RequestError=_RequestError,
+        )
+        loaded = load_modules(
+            ["CloudGameUID/cloudgameuid_sra/client.py"],
+            {"httpx": httpx_stub},
+        )
+        self.mod = loaded["CloudGameUID/cloudgameuid_sra/client.py"]
+
+    def _make_client(self, handler, *, token="secret-token"):
+        recorded = []
+
+        class _FakeAsyncClient:
+            def __init__(self, timeout=15.0):
+                self.timeout = timeout
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def request(self, method, url, headers=None, json=None, params=None):
+                recorded.append((method, url, headers or {}, json, params))
+                return handler(method, url, headers or {}, json, params)
+
+        client = self.mod.SRAClient(
+            "http://127.0.0.1:5073/",
+            access_token=token,
+            timeout=10,
+            client_factory=_FakeAsyncClient,
+        )
+        return client, recorded
+
+    async def test_auth_and_locked_task_option(self):
+        def handler(method, url, headers, body, params):
+            if url.endswith("/api/auth"):
+                return _FakeResponse(200, {"success": True, "message": "ok"})
+            return _FakeResponse(404, {"success": False, "message": "not found"})
+
+        client, recorded = self._make_client(handler)
+        ok, _ = await client.check_auth()
+        self.assertTrue(ok)
+        self.assertEqual(recorded[0][3], {"token": "secret-token"})
+
+        with self.assertRaises(self.mod.SRAClientError):
+            await client.update_task_option("sra_1_a", "missionAccomplished", "exitGame", False)
+
+    async def test_ensure_qr_account_config_applies_defaults_and_locked_exit(self):
+        stored = {"Default": {"name": "Default", "version": 4}}
+
+        def handler(method, url, headers, body, params):
+            self.assertEqual(headers.get("X-Access-Token"), "secret-token")
+            if method == "GET" and url.endswith("/api/configs"):
+                return _FakeResponse(200, {"success": True, "data": list(stored.keys())})
+            if method == "POST" and "/api/configs/" in url:
+                name = url.rsplit("/", 1)[-1]
+                stored[name] = {"name": name}
+                return _FakeResponse(200, {"success": True})
+            if method == "GET" and "/api/configs/" in url:
+                name = url.rsplit("/", 1)[-1]
+                return _FakeResponse(200, {"success": True, "data": stored[name]})
+            if method == "PUT" and "/api/configs/" in url:
+                name = url.rsplit("/", 1)[-1]
+                stored[name] = body
+                return _FakeResponse(200, {"success": True})
+            return _FakeResponse(404, {"success": False})
+
+        client, _ = self._make_client(handler)
+        await client.ensure_qr_account_config("sra_1_a", relogin=True)
+        cfg = stored["sra_1_a"]
+        self.assertEqual(cfg["startGame"]["loginMethod"], 1)
+        self.assertTrue(cfg["startGame"]["relogin"])
+        self.assertTrue(cfg["trailblazePower"]["enabled"])
+        self.assertTrue(cfg["missionAccomplished"]["exitGame"])

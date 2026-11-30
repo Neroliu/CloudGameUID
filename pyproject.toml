@@ -1,0 +1,56 @@
+[tool.ruff]
+line-length = 108
+target-version = "py310"
+
+[tool.ruff.lint]
+select = [
+  "E",
+  "W",
+  "F",
+  "I",
+  "RUF",
+  "UP",
+  "PLW",
+  "PLR",
+  "PLE",
+  "PTH",
+  "PIE",
+  "C4",
+  "B",
+  "ASYNC",
+  "Q",
+]
+ignore = [
+  "PLR2004",
+  "E501",
+  "PLR0912",
+  "PLR0915",
+  "PLR0913",
+  "PLR0911",
+  "PLW0603",
+]
+
+[tool.ruff.lint.isort]
+case-sensitive = true
+force-sort-within-sections = true
+combine-as-imports = true
+order-by-type = true
+relative-imports-order = "closest-to-furthest"
+
+[project]
+name = "CloudGameUID"
+version = "0.1.0"
+description = "基于 gsuid_core 的云游戏统一自动化助手插件（支持 SRA / OK-WW 及可扩展多游戏共享队列）"
+authors = [
+  { name = "Nero", email = "14935608+Neroliu@users.noreply.github.com" },
+]
+dependencies = [
+  "httpx>=0.27.2",
+]
+requires-python = ">=3.10,<4.0"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+
+[build-system]
+requires = ["pdm-backend>=2.4.7,<3"]
+build-backend = "pdm.backend"

@@ -1,0 +1,221 @@
+import asyncio
+import tempfile
+from pathlib import Path
+import unittest
+
+from tests.support import load_modules, stub_module
+
+
+class _FakeSRAClient:
+    def __init__(self, status_cls, qr_cls):
+        self.status_cls = status_cls
+        self.qr_cls = qr_cls
+        self.status_seq = []
+        self.logs = []
+        self.qr_bytes = None
+        self.configs = ["Default", "sra_10001_大号"]
+        self.exit_called = 0
+        self.stop_called = 0
+        self.relogin_updates = []
+
+    async def list_configs(self):
+        return list(self.configs)
+
+    async def get_task_status(self):
+        if len(self.status_seq) > 1:
+            return self.status_seq.pop(0)
+        if self.status_seq:
+            return self.status_seq[0]
+        return self.status_cls(status="idle")
+
+    async def ensure_qr_account_config(self, config_name, template_name="Default", *, relogin):
+        self.relogin_updates.append((config_name, relogin))
+        if config_name not in self.configs:
+            self.configs.append(config_name)
+
+    async def set_config_relogin(self, config_name, relogin):
+        self.relogin_updates.append((config_name, relogin))
+
+    async def ensure_relogin_disabled_if_qr(self, config_name):
+        pass
+
+    async def run_task(self, config_name=None):
+        return True, "started"
+
+    async def run_single_task(self, task_name, config_name=None):
+        return True, "started"
+
+    async def stop_task(self):
+        self.stop_called += 1
+        return True, "stopped"
+
+    async def exit_game(self):
+        self.exit_called += 1
+        return True, "killed"
+
+    async def get_logs(self, count=20):
+        return list(self.logs)
+
+    async def get_cloudgame_qrcode(self):
+        if self.qr_bytes is None:
+            return None
+        return self.qr_cls(image_bytes=self.qr_bytes, sha256="hash-" + self.qr_bytes.decode())
+
+
+class SRASessionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        httpx_stub = stub_module(
+            "httpx",
+            AsyncClient=object,
+            Response=object,
+            TimeoutException=Exception,
+            RequestError=Exception,
+        )
+        loaded = load_modules(
+            [
+                "CloudGameUID/utils/sender.py",
+                "CloudGameUID/cloudgameuid_core/coordinator.py",
+                "CloudGameUID/cloudgameuid_sra/bindings.py",
+                "CloudGameUID/cloudgameuid_sra/client.py",
+                "CloudGameUID/cloudgameuid_sra/session.py",
+            ],
+            {"httpx": httpx_stub},
+        )
+        self.sender_mod = loaded["CloudGameUID/utils/sender.py"]
+        self.coord_mod = loaded["CloudGameUID/cloudgameuid_core/coordinator.py"]
+        self.bindings_mod = loaded["CloudGameUID/cloudgameuid_sra/bindings.py"]
+        self.client_mod = loaded["CloudGameUID/cloudgameuid_sra/client.py"]
+        self.session_mod = loaded["CloudGameUID/cloudgameuid_sra/session.py"]
+
+    async def test_daily_task_completion_mentions_user_and_exits_game(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = self.bindings_mod.SRABindingStore(Path(tmpdir) / "sra_bindings.json")
+            store.bind_account("10001", "大号", "sra_10001_大号", cookie_valid=True)
+            coord = self.coord_mod.CloudTaskCoordinator()
+            mgr = self.session_mod.SRASessionManager(store, coordinator=coord)
+
+            client = _FakeSRAClient(self.client_mod.SRATaskStatus, self.client_mod.SRAQRCode)
+            client.status_seq = [
+                self.client_mod.SRATaskStatus(status="idle"),
+                self.client_mod.SRATaskStatus(status="running", unit="TrailblazePowerTask"),
+                self.client_mod.SRATaskStatus(status="completed"),
+            ]
+            pushed = []
+
+            async def _send(p):
+                pushed.append(p)
+
+            sender = self.sender_mod.SessionSender(_send, user_id="10001", is_group=True)
+            reply = await mgr.start_task(
+                client,
+                user_id="10001",
+                user_pm=6,
+                selector=None,
+                template_config="Default",
+                send=sender,
+                cmd_prefix="sra",
+                poll_interval=0.01,
+                qr_poll_interval=0.01,
+            )
+            self.assertIn("已启动 SRA 每日任务", reply)
+            # Wait for completion
+            for _ in range(50):
+                if coord.active_entry is None:
+                    break
+                await asyncio.sleep(0.01)
+
+            self.assertIsNone(coord.active_entry)
+            self.assertEqual(client.exit_called, 1)
+            # Completion notification must @mention 10001 in group chat
+            self.assertTrue(
+                any(
+                    isinstance(msg, list)
+                    and msg[0] == {"type": "at", "data": "10001"}
+                    and "执行完成" in msg[1]["data"]
+                    for msg in pushed
+                )
+            )
+
+    async def test_sra_command_parsing_without_sr_prefix(self):
+        # Load parse_sra_command with minimal gsuid_core stubs
+        class _DummySV:
+            def __init__(self, *a, **kw):
+                pass
+
+            def on_regex(self, *a, **kw):
+                return lambda fn: fn
+
+        class _DummySched:
+            def scheduled_job(self, *a, **kw):
+                return lambda fn: fn
+
+        class _DummyCfgItem:
+            def __init__(self, data):
+                self.data = data
+
+        class _DummyStringConfig:
+            def __init__(self, name, path, default):
+                self._default = default
+
+            def get_config(self, key):
+                return _DummyCfgItem(self._default[key].data)
+
+        class _DummyCfgField:
+            def __init__(self, title, desc, data):
+                self.data = data
+
+        httpx_stub = stub_module(
+            "httpx",
+            AsyncClient=object,
+            Response=object,
+            TimeoutException=Exception,
+            RequestError=Exception,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stubs = {
+                "httpx": httpx_stub,
+                "gsuid_core.aps": stub_module("gsuid_core.aps", scheduler=_DummySched()),
+                "gsuid_core.bot": stub_module("gsuid_core.bot", Bot=object),
+                "gsuid_core.models": stub_module("gsuid_core.models", Event=object),
+                "gsuid_core.subscribe": stub_module(
+                    "gsuid_core.subscribe", Subscribe=object, gs_subscribe=object()
+                ),
+                "gsuid_core.sv": stub_module("gsuid_core.sv", SV=_DummySV),
+                "gsuid_core.data_store": stub_module(
+                    "gsuid_core.data_store", get_res_path=lambda: Path(tmpdir)
+                ),
+                "gsuid_core.utils.plugins_config.models": stub_module(
+                    "gsuid_core.utils.plugins_config.models",
+                    GSC=object,
+                    GsBoolConfig=_DummyCfgField,
+                    GsListStrConfig=_DummyCfgField,
+                    GsStrConfig=_DummyCfgField,
+                ),
+                "gsuid_core.utils.plugins_config.gs_config": stub_module(
+                    "gsuid_core.utils.plugins_config.gs_config",
+                    StringConfig=_DummyStringConfig,
+                ),
+            }
+            loaded = load_modules(
+                [
+                    "CloudGameUID/utils/resource/RESOURCE_PATH.py",
+                    "CloudGameUID/utils/sender.py",
+                    "CloudGameUID/cloudgameuid_config/config_default.py",
+                    "CloudGameUID/cloudgameuid_config/cg_config.py",
+                    "CloudGameUID/cloudgameuid_core/coordinator.py",
+                    "CloudGameUID/cloudgameuid_core/registry.py",
+                    "CloudGameUID/cloudgameuid_sra/bindings.py",
+                    "CloudGameUID/cloudgameuid_sra/client.py",
+                    "CloudGameUID/cloudgameuid_sra/session.py",
+                    "CloudGameUID/cloudgameuid_sra/__init__.py",
+                ],
+                stubs,
+            )
+            sra_init = loaded["CloudGameUID/cloudgameuid_sra/__init__.py"]
+            self.assertEqual(sra_init._cmd_prefix(), "sra")
+            self.assertEqual(sra_init.parse_sra_command("sra扫码登录大号", "sra"), (True, "qr_login", "大号"))
+            self.assertEqual(sra_init.parse_sra_command("sra运行", "sra"), (True, "run", ""))
+            self.assertEqual(sra_init.parse_sra_command("srsra运行", "sra"), (False, "", ""))
+            help_text = sra_init._format_help("sra")
+            self.assertIn("sra运行", help_text)
+            self.assertNotIn("srsra", help_text)

@@ -1,0 +1,215 @@
+import asyncio
+import tempfile
+from pathlib import Path
+import unittest
+
+from tests.support import load_modules, stub_module
+
+
+class _FakeOKWWClient:
+    def __init__(self, task_cls, cloud_cls):
+        self.task_cls = task_cls
+        self.cloud_cls = cloud_cls
+        self.task_seq = []
+        self.cloud_seq = []
+        self.stop_backend_called = 0
+        self.stop_browser_called = 0
+        self.started_tags = []
+        self.run_calls = []
+
+    async def check_health(self):
+        return {"status": "ok"}
+
+    async def get_task_status(self):
+        if len(self.task_seq) > 1:
+            return self.task_seq.pop(0)
+        if self.task_seq:
+            return self.task_seq[0]
+        return self.task_cls(running=False)
+
+    async def get_cloud_status(self, *, inspect=True):
+        if len(self.cloud_seq) > 1:
+            return self.cloud_seq.pop(0)
+        if self.cloud_seq:
+            return self.cloud_seq[0]
+        return self.cloud_cls(state="stopped", connected=False)
+
+    async def start_browser(self, *, account_tag=None):
+        self.started_tags.append(account_tag)
+        return await self.get_cloud_status(inspect=True)
+
+    async def stop_browser(self):
+        self.stop_browser_called += 1
+        return self.cloud_cls(state="stopped", connected=False)
+
+    async def stop_backend(self):
+        self.stop_backend_called += 1
+        return self.cloud_cls(state="stopped", connected=False)
+
+    async def run_tasks(self, tasks, *, account_tag=None, exit_browser_after=True, notify=False):
+        self.run_calls.append(("run", tasks, account_tag, exit_browser_after, notify))
+        return True, "started"
+
+    async def run_single_task(self, task_name, *, account_tag=None, exit_browser_after=True, notify=False):
+        self.run_calls.append(("single", [task_name], account_tag, exit_browser_after, notify))
+        return True, "started"
+
+    async def get_logs(self, limit=20):
+        return ["log line 1", "log line 2"]
+
+
+class OKWWSessionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        httpx_stub = stub_module(
+            "httpx",
+            AsyncClient=object,
+            Response=object,
+            TimeoutException=Exception,
+            RequestError=Exception,
+        )
+        loaded = load_modules(
+            [
+                "CloudGameUID/utils/sender.py",
+                "CloudGameUID/cloudgameuid_core/coordinator.py",
+                "CloudGameUID/cloudgameuid_okww/bindings.py",
+                "CloudGameUID/cloudgameuid_okww/client.py",
+                "CloudGameUID/cloudgameuid_okww/login_web.py",
+                "CloudGameUID/cloudgameuid_okww/session.py",
+            ],
+            {"httpx": httpx_stub},
+        )
+        self.sender_mod = loaded["CloudGameUID/utils/sender.py"]
+        self.coord_mod = loaded["CloudGameUID/cloudgameuid_core/coordinator.py"]
+        self.bindings_mod = loaded["CloudGameUID/cloudgameuid_okww/bindings.py"]
+        self.client_mod = loaded["CloudGameUID/cloudgameuid_okww/client.py"]
+        self.web_mod = loaded["CloudGameUID/cloudgameuid_okww/login_web.py"]
+        self.session_mod = loaded["CloudGameUID/cloudgameuid_okww/session.py"]
+
+    async def test_web_login_sends_merged_forward_and_completes_with_at(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = self.bindings_mod.OKWWBindingStore(Path(tmpdir) / "okww_bindings.json")
+            coord = self.coord_mod.CloudTaskCoordinator()
+            login_store = self.web_mod.OKWWLoginSessionStore()
+            mgr = self.session_mod.OKWWSessionManager(
+                store, coordinator=coord, login_store=login_store
+            )
+            client = _FakeOKWWClient(self.client_mod.OKWWTaskStatus, self.client_mod.OKWWCloudStatus)
+            client.cloud_seq = [
+                self.client_mod.OKWWCloudStatus(state="stopped", connected=False),  # profile switch check
+                self.client_mod.OKWWCloudStatus(state="need_login", connected=True),  # start_browser
+                self.client_mod.OKWWCloudStatus(state="logged_in_lobby", connected=True),  # poll sees logged in
+            ]
+
+            pushed = []
+
+            async def _send(p):
+                pushed.append(p)
+
+            sender = self.sender_mod.SessionSender(_send, user_id="20001", is_group=True)
+            reply = await mgr.start_web_login(
+                client,
+                user_id="20001",
+                user_pm=6,
+                requested_alias="鸣潮大号",
+                send=sender,
+                cmd_prefix="okww",
+                login_base_url="https://bot.example.com",
+                login_ttl=300,
+                forward=True,
+                is_group=True,
+                bot_id="onebot",
+                poll_interval=0.01,
+            )
+
+            # Returned reply is a merged forward node containing /okww/i/<token>
+            self.assertEqual(reply["type"], "node")
+            self.assertTrue(any("/okww/i/" in str(item) for item in reply["data"]))
+
+            for _ in range(50):
+                if coord.active_entry is None:
+                    break
+                await asyncio.sleep(0.01)
+
+            self.assertIsNone(coord.active_entry)
+            acc = store.get_active_account("20001")
+            self.assertIsNotNone(acc)
+            self.assertEqual(acc.alias, "鸣潮大号")
+            self.assertTrue(acc.session_valid)
+            # Success push @mentions 20001
+            self.assertTrue(
+                any(
+                    isinstance(m, list)
+                    and m[0] == {"type": "at", "data": "20001"}
+                    and "网页登录成功" in m[1]["data"]
+                    for m in pushed
+                )
+            )
+
+    async def test_daily_task_completion_mentions_user_and_login_required_invalidates(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = self.bindings_mod.OKWWBindingStore(Path(tmpdir) / "okww_bindings.json")
+            store.bind_account("20001", "大号", "okww_20001_大号", session_valid=True)
+            coord = self.coord_mod.CloudTaskCoordinator()
+            mgr = self.session_mod.OKWWSessionManager(store, coordinator=coord)
+
+            client = _FakeOKWWClient(self.client_mod.OKWWTaskStatus, self.client_mod.OKWWCloudStatus)
+            client.task_seq = [
+                self.client_mod.OKWWTaskStatus(running=False),
+                self.client_mod.OKWWTaskStatus(running=True, current_task="DailyTask"),
+                self.client_mod.OKWWTaskStatus(running=False, last_result="success", last_exit_code=0),
+            ]
+            pushed = []
+
+            async def _send(p):
+                pushed.append(p)
+
+            sender = self.sender_mod.SessionSender(_send, user_id="20001", is_group=True)
+            reply = await mgr.start_task(
+                client,
+                user_id="20001",
+                user_pm=6,
+                selector=None,
+                default_tasks=["DailyTask"],
+                send=sender,
+                cmd_prefix="okww",
+                poll_interval=0.01,
+            )
+            self.assertIn("已启动 OK-WW 每日任务", reply)
+            for _ in range(50):
+                if coord.active_entry is None:
+                    break
+                await asyncio.sleep(0.01)
+
+            self.assertTrue(
+                any(
+                    isinstance(m, list)
+                    and m[0] == {"type": "at", "data": "20001"}
+                    and "执行完成" in m[1]["data"]
+                    for m in pushed
+                )
+            )
+
+            # Now test login_required invalidates session_valid
+            pushed.clear()
+            client.task_seq = [
+                self.client_mod.OKWWTaskStatus(running=False),
+                self.client_mod.OKWWTaskStatus(
+                    running=False, last_result="login_required", last_exit_code=20
+                ),
+            ]
+            await mgr.start_task(
+                client,
+                user_id="20001",
+                user_pm=6,
+                selector=None,
+                default_tasks=["DailyTask"],
+                send=sender,
+                cmd_prefix="okww",
+                poll_interval=0.01,
+            )
+            for _ in range(50):
+                if coord.active_entry is None:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertFalse(store.get_active_account("20001").session_valid)
+            self.assertTrue(any("登录态已过期" in str(m) for m in pushed))

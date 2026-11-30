@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>CloudGameUID · 云·鸣潮安全登录</title>
+  <style>
+    :root {
+      --bg: #0f141d;
+      --panel: #171f2d;
+      --panel-2: #1f2a3d;
+      --border: #2c3952;
+      --text: #e6edf7;
+      --muted: #93a4bf;
+      --accent: #4c9aff;
+      --ok: #36c98e;
+      --warn: #f5b942;
+      --err: #f05a65;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 12px 16px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    header h1 {
+      margin: 0;
+      font-size: 16px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      display: inline-block;
+      padding: 2px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+    }
+    .pill.ok { color: var(--ok); border-color: var(--ok); }
+    .pill.warn { color: var(--warn); border-color: var(--warn); }
+    .pill.err { color: var(--err); border-color: var(--err); }
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1.5fr) minmax(300px, 1fr);
+      gap: 14px;
+      padding: 14px;
+      max-width: 1440px;
+      margin: 0 auto;
+    }
+    @media (max-width: 960px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .screen-wrap {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #05070b;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      user-select: none;
+      touch-action: none;
+    }
+    #screenImg {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      cursor: crosshair;
+      -webkit-user-drag: none;
+    }
+    .screen-hint {
+      position: absolute;
+      bottom: 8px;
+      left: 8px;
+      background: rgba(0, 0, 0, 0.72);
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      pointer-events: none;
+    }
+    input {
+      background: #0d131d;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 14px;
+      width: 100%;
+    }
+    button {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary {
+      background: var(--accent);
+      color: #071321;
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    button.success {
+      background: var(--ok);
+      color: #062115;
+      border-color: var(--ok);
+      font-weight: 600;
+    }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px; }
+    .banner {
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      line-height: 1.5;
+      display: none;
+    }
+    .banner.show { display: block; }
+    .banner.ok { background: rgba(54, 201, 142, 0.14); border: 1px solid var(--ok); color: #9cf2cd; }
+    .banner.warn { background: rgba(245, 185, 66, 0.14); border: 1px solid var(--warn); color: #ffe09a; }
+    .banner.err { background: rgba(240, 90, 101, 0.15); border: 1px solid var(--err); color: #ffb3b8; }
+    .tips {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.6;
+      background: #0d131d;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>
+      云·鸣潮一次性安全登录
+      <span class="pill">账号：__ALIAS__</span>
+      <span id="statePill" class="pill warn">检测中...</span>
+    </h1>
+    <div class="row">
+      <span id="ttlText" class="pill">剩余：--</span>
+    </div>
+  </header>
+
+  <div class="layout">
+    <div class="card">
+      <div id="statusBanner" class="banner"></div>
+
+      <div class="row" style="justify-content:space-between;">
+        <span style="font-weight:600;">实时云游戏画面（支持点击与按住拖拽滑块）</span>
+        <div class="row">
+          <button onclick="reloadPage()">刷新云游戏页</button>
+          <button onclick="refreshScreen()">立即刷新画面</button>
+        </div>
+      </div>
+
+      <div class="screen-wrap" id="screenWrap">
+        <img id="screenImg" alt="正在加载云游戏画面..." />
+        <div class="screen-hint">支持点击、按住拖动滑块验证、滚轮 | 1920×1080 坐标自动映射</div>
+      </div>
+
+      <div class="row">
+        <input id="remoteText" placeholder="如需手动向画面输入文本，可在此输入后点击发送" style="flex:1;min-width:160px;" />
+        <button onclick="sendText()">发送文本</button>
+        <button onclick="sendKey('Backspace')">退格</button>
+        <button onclick="sendKey('Enter')">回车</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:600;font-size:15px;">手机号验证码快捷登录</div>
+      <div>
+        <label for="phoneInput">手机号（仅用于本次网页登录，不会出现在群聊记录）</label>
+        <input id="phoneInput" type="tel" inputmode="numeric" placeholder="请输入手机号" />
+      </div>
+      <div class="row">
+        <button id="btnSendSms" class="primary" onclick="sendSms()" style="flex:1;">1. 填入手机号并获取验证码</button>
+      </div>
+      <div>
+        <label for="codeInput">短信验证码</label>
+        <input id="codeInput" type="text" inputmode="numeric" placeholder="请输入收到的短信验证码" />
+      </div>
+      <div class="row">
+        <button id="btnVerifySms" class="primary" onclick="verifySms()" style="flex:1;">2. 填入验证码并登录</button>
+      </div>
+      <div class="row">
+        <button id="btnCheckDone" class="success" onclick="checkStatus(true)" style="flex:1;">我已在画面完成登录 · 立即校验</button>
+      </div>
+
+      <div class="tips">
+        <strong>使用说明：</strong><br />
+        1. 点击「填入手机号并获取验证码」后，若左侧画面弹出<strong>滑块/图形安全验证</strong>，请直接在画面中按住拖动或点选完成。<br />
+        2. 收到短信后填写验证码点击登录；也可完全在左侧实时画面中手动操作完成登录。<br />
+        3. 登录成功后登录态将持久保存在云游戏服务端，本一次性链接会自动失效，Bot 会同步在 QQ 通知你。
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const AUTH_TOKEN = "__AUTH_TOKEN__";
+    const API_BASE = `/okww/api/${encodeURIComponent(AUTH_TOKEN)}`;
+    const EXPIRES_AT_MS = __EXPIRES_AT_MS__;
+
+    const screenImg = document.getElementById("screenImg");
+    const screenWrap = document.getElementById("screenWrap");
+    const statePill = document.getElementById("statePill");
+    const ttlText = document.getElementById("ttlText");
+    const statusBanner = document.getElementById("statusBanner");
+
+    let finished = false;
+    let fastUntil = 0;
+    let screenBusy = false;
+    let pointerDown = false;
+    let startPt = null;
+    let lastMoveAt = 0;
+
+    function showBanner(type, text) {
+      statusBanner.className = `banner show ${type}`;
+      statusBanner.textContent = text;
+    }
+
+    function setFinished(msg) {
+      finished = true;
+      statePill.className = "pill ok";
+      statePill.textContent = "登录成功";
+      showBanner("ok", msg || "✅ 登录成功！登录态已保存，本页面链接已失效，可关闭返回 QQ。");
+      document.getElementById("btnSendSms").disabled = true;
+      document.getElementById("btnVerifySms").disabled = true;
+      document.getElementById("btnCheckDone").disabled = true;
+    }
+
+    function setExpired(msg) {
+      finished = true;
+      statePill.className = "pill err";
+      statePill.textContent = "已失效";
+      showBanner("err", msg || "⚠️ 本次登录链接已过期或已取消，请返回 QQ 重新发送登录指令。");
+      document.getElementById("btnSendSms").disabled = true;
+      document.getElementById("btnVerifySms").disabled = true;
+      document.getElementById("btnCheckDone").disabled = true;
+    }
+
+    function updateCountdown() {
+      if (finished) return;
+      const remain = Math.max(0, Math.floor((EXPIRES_AT_MS - Date.now()) / 1000));
+      const m = Math.floor(remain / 60);
+      const s = remain % 60;
+      ttlText.textContent = `剩余：${m}分${String(s).padStart(2, "0")}秒`;
+      if (remain <= 0) {
+        setExpired();
+      }
+    }
+
+    async function apiJson(path, method = "GET", body = null) {
+      const opts = { method, headers: {} };
+      if (body !== null) {
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(body);
+      }
+      const resp = await fetch(`${API_BASE}${path}`, opts);
+      let data = {};
+      try { data = await resp.json(); } catch (_) {}
+      if (resp.status === 404 || resp.status === 410) {
+        setExpired(data.message);
+      }
+      return { status: resp.status, data };
+    }
+
+    async function refreshScreen() {
+      if (finished || screenBusy) return;
+      screenBusy = true;
+      try {
+        const resp = await fetch(`${API_BASE}/screen?t=${Date.now()}`, { cache: "no-store" });
+        if (resp.status === 404 || resp.status === 410) {
+          let err = {};
+          try { err = await resp.json(); } catch (_) {}
+          if (err.expired) setExpired(err.message);
+          return;
+        }
+        if (resp.ok) {
+          const blob = await resp.blob();
+          const prevUrl = screenImg.dataset.blobUrl;
+          const nextUrl = URL.createObjectURL(blob);
+          screenImg.src = nextUrl;
+          screenImg.dataset.blobUrl = nextUrl;
+          if (prevUrl) URL.revokeObjectURL(prevUrl);
+        }
+      } catch (_) {
+      } finally {
+        screenBusy = false;
+      }
+    }
+
+    async function checkStatus(manual = false) {
+      if (finished) return;
+      const { status, data } = await apiJson("/status");
+      if (status !== 200) return;
+      const st = data.state || "unknown";
+      statePill.textContent = st;
+      if (data.done || ["logged_in_lobby", "in_queue", "in_game"].includes(st)) {
+        setFinished(data.message || "✅ 云·鸣潮登录成功！登录态已保存，可关闭页面返回 QQ。");
+        return;
+      }
+      if (st === "maintenance") {
+        statePill.className = "pill err";
+        showBanner("err", `⚠️ 检测到云·鸣潮服务器维护中：${data.detail || "请稍后再试"}`);
+        return;
+      }
+      statePill.className = "pill warn";
+      if (manual) {
+        showBanner("warn", `当前页面状态为「${st}」，尚未检测到进入已登录大厅，请确认已在画面中完成登录。`);
+      }
+    }
+
+    async function sendSms() {
+      const phone = document.getElementById("phoneInput").value.trim();
+      if (!phone) {
+        showBanner("warn", "请先输入手机号。");
+        return;
+      }
+      fastUntil = Date.now() + 20000;
+      const btn = document.getElementById("btnSendSms");
+      btn.disabled = true;
+      try {
+        const { data } = await apiJson("/sms/send", "POST", { phone });
+        if (data.ok) {
+          if (data.captcha_required) {
+            showBanner("warn", "⚠️ 已触发图形/滑块安全验证，请直接在左侧实时画面中手动拖动/点选完成，再输入收到的短信验证码。");
+          } else {
+            showBanner("ok", data.message || "已点击获取验证码，请查收短信。");
+          }
+        } else {
+          showBanner("err", data.message || "获取验证码失败，可在左侧实时画面中手动点击。");
+        }
+        refreshScreen();
+      } finally {
+        if (!finished) btn.disabled = false;
+      }
+    }
+
+    async function verifySms() {
+      const code = document.getElementById("codeInput").value.trim();
+      if (!code) {
+        showBanner("warn", "请先输入短信验证码。");
+        return;
+      }
+      fastUntil = Date.now() + 15000;
+      const btn = document.getElementById("btnVerifySms");
+      btn.disabled = true;
+      try {
+        const { data } = await apiJson("/sms/verify", "POST", { code });
+        if (data.done || data.stage === "logged_in") {
+          setFinished(data.message || "✅ 手机号验证码登录成功，登录态已持久保存！");
+          return;
+        }
+        if (data.ok) {
+          showBanner("warn", data.message || "已提交验证码，正在检测登录状态...");
+        } else {
+          showBanner("err", data.message || "提交验证码失败，请在左侧画面确认。");
+        }
+        refreshScreen();
+        checkStatus(false);
+      } finally {
+        if (!finished) btn.disabled = false;
+      }
+    }
+
+    function mapCoords(clientX, clientY) {
+      const rect = screenImg.getBoundingClientRect();
+      const natW = screenImg.naturalWidth || 1920;
+      const natH = screenImg.naturalHeight || 1080;
+      const scale = Math.min(rect.width / natW, rect.height / natH);
+      const dispW = natW * scale;
+      const dispH = natH * scale;
+      const offX = rect.left + (rect.width - dispW) / 2;
+      const offY = rect.top + (rect.height - dispH) / 2;
+      const nx = Math.max(0, Math.min(1, (clientX - offX) / dispW));
+      const ny = Math.max(0, Math.min(1, (clientY - offY) / dispH));
+      return { x: Math.round(nx * 1920), y: Math.round(ny * 1080) };
+    }
+
+    async function opCall(method, params) {
+      fastUntil = Date.now() + 8000;
+      await apiJson("/operator", "POST", { method, params });
+    }
+
+    screenWrap.addEventListener("pointerdown", (e) => {
+      if (finished) return;
+      screenWrap.setPointerCapture(e.pointerId);
+      pointerDown = true;
+      startPt = mapCoords(e.clientX, e.clientY);
+      opCall("pointer", { action: "down", x: startPt.x, y: startPt.y, button: "left" });
+    });
+
+    screenWrap.addEventListener("pointermove", (e) => {
+      if (!pointerDown || finished) return;
+      const now = Date.now();
+      if (now - lastMoveAt < 50) return;
+      lastMoveAt = now;
+      const pt = mapCoords(e.clientX, e.clientY);
+      opCall("pointer", { action: "move", x: pt.x, y: pt.y, button: "left" });
+    });
+
+    screenWrap.addEventListener("pointerup", (e) => {
+      if (!pointerDown || finished) return;
+      pointerDown = false;
+      const pt = mapCoords(e.clientX, e.clientY);
+      opCall("pointer", { action: "up", x: pt.x, y: pt.y, button: "left" }).then(() => {
+        setTimeout(refreshScreen, 200);
+      });
+    });
+
+    screenWrap.addEventListener("wheel", (e) => {
+      if (finished) return;
+      e.preventDefault();
+      const pt = mapCoords(e.clientX, e.clientY);
+      opCall("wheel", { x: pt.x, y: pt.y, delta_y: e.deltaY, delta_x: e.deltaX });
+    }, { passive: false });
+
+    async function sendText() {
+      const inp = document.getElementById("remoteText");
+      const text = inp.value;
+      if (!text) return;
+      await opCall("type_text", { text });
+      inp.value = "";
+      setTimeout(refreshScreen, 250);
+    }
+
+    async function sendKey(key) {
+      await opCall("press_key", { key });
+      setTimeout(refreshScreen, 250);
+    }
+
+    async function reloadPage() {
+      await opCall("reload", {});
+      setTimeout(refreshScreen, 800);
+    }
+
+    async function screenLoop() {
+      if (!finished) {
+        await refreshScreen();
+      }
+      const delay = Date.now() < fastUntil ? 350 : 1500;
+      setTimeout(screenLoop, delay);
+    }
+
+    updateCountdown();
+    setInterval(updateCountdown, 1000);
+    setInterval(() => checkStatus(false), 3000);
+    checkStatus(false);
+    screenLoop();
+  </script>
+</body>
+</html>
