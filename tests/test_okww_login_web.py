@@ -232,3 +232,30 @@ class OKWWLoginWebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(m_code, 200)
         self.assertTrue(m_body["done"])
         self.assertTrue(sess.done)
+
+    def test_registered_fastapi_route_type_hints_resolve_in_module_globals(self):
+        import typing
+
+        registered = []
+
+        class _FakeApp:
+            def get(self, path):
+                def _dec(fn):
+                    registered.append(("GET", path, fn))
+                    return fn
+                return _dec
+
+            def post(self, path):
+                def _dec(fn):
+                    registered.append(("POST", path, fn))
+                    return fn
+                return _dec
+
+        ok = self.web_mod.register_okww_login_routes(_FakeApp())
+        self.assertTrue(ok)
+        self.assertGreaterEqual(len(registered), 12)
+        for method, path, fn in registered:
+            # FastAPI inspects route handlers with typing.get_type_hints(fn) using fn.__globals__.
+            # Local imports under `from __future__ import annotations` would raise NameError here!
+            hints = typing.get_type_hints(fn)
+            self.assertIn("auth_token", hints, f"{method} {path} missing auth_token hint")

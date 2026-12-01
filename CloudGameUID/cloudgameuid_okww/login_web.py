@@ -16,6 +16,15 @@ try:
 except Exception:  # pragma: no cover
     MessageSegment = None  # type: ignore[assignment]
 
+try:
+    from starlette.requests import Request
+    from starlette.responses import HTMLResponse, JSONResponse, Response
+except Exception:  # pragma: no cover
+    Request = Any  # type: ignore[misc, assignment]
+    HTMLResponse = Any  # type: ignore[misc, assignment]
+    JSONResponse = Any  # type: ignore[misc, assignment]
+    Response = Any  # type: ignore[misc, assignment]
+
 from .client import OKWWClient, OKWWClientError, OKWWLoginStatus, OKWWMaintenanceError
 
 _TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "okww_login.html"
@@ -567,9 +576,6 @@ def register_okww_login_routes(app: Any | None = None) -> bool:
             logger.debug(f"[OK-WW] 未检测到 gsuid_core.web_app，跳过路由挂载: {exc}")
             return False
 
-    from starlette.requests import Request  # noqa: PLC0415
-    from starlette.responses import HTMLResponse, JSONResponse, Response  # noqa: PLC0415
-
     controller = _DEFAULT_CONTROLLER
 
     @target_app.get("/okww/i/{auth_token}")
@@ -578,9 +584,9 @@ def register_okww_login_routes(app: Any | None = None) -> bool:
         return HTMLResponse(html_text, status_code=status)
 
     @target_app.get("/okww/api/{auth_token}/status")
-    async def _okww_login_status(auth_token: str, request: Request) -> JSONResponse:
-        manual = str(request.query_params.get("manual", "")).lower() in {"1", "true", "yes"}
-        status, body = await controller.get_status(auth_token, manual=manual)
+    async def _okww_login_status(auth_token: str, manual: str = "") -> JSONResponse:
+        is_manual = str(manual or "").lower() in {"1", "true", "yes"}
+        status, body = await controller.get_status(auth_token, manual=is_manual)
         return JSONResponse(body, status_code=status)
 
     @target_app.get("/okww/api/{auth_token}/screen")

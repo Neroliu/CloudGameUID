@@ -532,7 +532,8 @@
 
   <script>
     const AUTH_TOKEN = "__AUTH_TOKEN__";
-    const API_BASE = `/okww/api/${encodeURIComponent(AUTH_TOKEN)}`;
+    const PAGE_PREFIX = window.location.pathname.replace(/\/i\/[^/]+\/?$/, "") || "/okww";
+    const API_BASE = `${PAGE_PREFIX}/api/${encodeURIComponent(AUTH_TOKEN)}`;
     const EXPIRES_AT_MS = __EXPIRES_AT_MS__;
 
     const loginCard = document.getElementById("loginCard");
@@ -558,6 +559,7 @@
     const debugScreenImg = document.getElementById("debugScreenImg");
 
     let finished = false;
+    let statusBusy = false;
     let busySending = false;
     let busyLoggingIn = false;
     let smsCountdown = 0;
@@ -945,7 +947,7 @@
           }
         }
         if (!phoneRes.data || !phoneRes.data.ok) {
-          const err = (phoneRes.data && phoneRes.data.message) || "填入手机号失败，请重试";
+          const err = extractErrMsg(phoneRes.data, `填入手机号失败 (HTTP ${phoneRes.status})`);
           showNotice("err", err);
           showToast(err, true);
           return;
@@ -967,7 +969,7 @@
           showToast("验证码已发送");
           codeInput.focus();
         } else {
-          const err = data.error_message || data.message || "获取验证码失败，请稍后重试";
+          const err = data.error_message || extractErrMsg(data, `获取验证码失败 (HTTP ${sendRes.status})`);
           showNotice("err", err);
           showToast(err, true);
         }
@@ -1006,7 +1008,7 @@
         const inRes = await apiJson("/login/code/input", "POST", { code });
         if (finished) return;
         if (!inRes.data || !inRes.data.ok) {
-          const err = (inRes.data && inRes.data.message) || "填入验证码失败，请重试";
+          const err = extractErrMsg(inRes.data, `填入验证码失败 (HTTP ${inRes.status})`);
           showNotice("err", err);
           showToast(err, true);
           return;
@@ -1027,7 +1029,7 @@
           showToast("请完成人机安全验证");
           return;
         }
-        const err = data.error_message || data.message || "登录失败，请核对验证码后重试";
+        const err = data.error_message || extractErrMsg(data, `登录失败 (HTTP ${subRes.status})`);
         showNotice("err", err);
         showToast(err, true);
       } catch (_) {
@@ -1038,11 +1040,31 @@
       }
     }
 
+    function extractErrMsg(data, fallback) {
+      if (data && typeof data.message === "string" && data.message.trim()) return data.message.trim();
+      if (data && typeof data.detail === "string" && data.detail.trim()) return data.detail.trim();
+      if (data && Array.isArray(data.detail) && data.detail.length > 0) {
+        const first = data.detail[0];
+        if (first && first.msg) return String(first.msg);
+      }
+      return fallback;
+    }
+
     async function checkStatus(manual = false) {
       if (finished) return;
+      if (statusBusy && !manual) return;
+      statusBusy = true;
       try {
         const { status, data } = await apiJson(manual ? "/status?manual=1" : "/status");
-        if (status !== 200 || finished) return;
+        if (finished) return;
+        if (status !== 200) {
+          statePill.className = "pill err";
+          statePill.textContent = `连接异常 (${status})`;
+          const errMsg = extractErrMsg(data, `状态接口返回 HTTP ${status}`);
+          showNotice("err", `连接后端异常：${errMsg}`);
+          if (manual) showToast(errMsg, true);
+          return;
+        }
         const stage = data.stage || data.state || "need_login";
         statePill.textContent = STAGE_LABELS[stage] || stage;
         syncCaptchaState(data, { autoOpen: false });
@@ -1065,7 +1087,15 @@
             showToast(`当前状态：${STAGE_LABELS[stage] || stage}，尚未确认登录成功`, true);
           }
         }
-      } catch (_) {}
+      } catch (err) {
+        if (!finished) {
+          statePill.className = "pill err";
+          statePill.textContent = "网络异常";
+          if (manual) showToast("无法连接到登录服务，请检查网络", true);
+        }
+      } finally {
+        statusBusy = false;
+      }
     }
 
     // Optional troubleshooting drawer helpers
