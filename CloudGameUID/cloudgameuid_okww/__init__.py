@@ -36,7 +36,13 @@ from ..utils.sender import (
     make_subscribe_sender,
 )
 from .bindings import OKWWBindingStore, OKWWBoundAccount
-from .client import OKWWClient, OKWWClientError, OKWWMaintenanceError
+from .client import (
+    DAILY_TASK_ID,
+    LOCKED_TASK_FIELD_KEYS,
+    OKWWClient,
+    OKWWClientError,
+    OKWWMaintenanceError,
+)
 from .login_web import OKWW_LOGIN_STORE, register_okww_login_routes, resolve_login_base_url
 from .session import GAME_ID, GAME_LABEL, OKWWSessionManager, format_status_text
 
@@ -53,32 +59,17 @@ _SESSION_MANAGER = OKWWSessionManager(
 _AUTO_DAILY_SUB_PREFIX = "[云游戏OKWW自动每日]"
 _AUTO_DAILY_HOUR, _AUTO_DAILY_MINUTE = get_okww_auto_daily_time()
 
+ALLOWED_TASK_ORDER: tuple[str, ...] = (
+    "DailyTask",
+    "FarmEchoTask",
+    "CultivationTask",
+)
+ALLOWED_TASK_SET: frozenset[str] = frozenset(ALLOWED_TASK_ORDER)
+
 TASK_DISPLAY_NAMES_ZH: dict[str, str] = {
-    "DailyTask": "日常一条龙",
-    "GalGameTask": "3.8 剧情活动 (GalGame)",
-    "RahaiBlocksTask": "拉海洛方块·逆转",
-    "FarmEchoTask": "刷4C(大世界/副本)",
-    "NightmareNestTask": "梦魇巢穴",
-    "TacetTask": "无音区",
-    "ForgeryTask": "凝素领域",
-    "SimulationTask": "模拟领域",
+    "DailyTask": "每日任务",
+    "FarmEchoTask": "副本/大世界刷4C",
     "CultivationTask": "刷共鸣者材料",
-    "MultiAccountDailyTask": "多账号一条龙",
-    "MultiAccountConfigTask": "多账号配置执行",
-    "MergeEchoTask": "融合已弃置声骸",
-    "EnhanceEchoTask": "批量强化声骸",
-    "ChangeEchoTask": "批量修改声骸主属性",
-    "GardenTask": "自动周常乐园",
-    "DiagnosisTask": "诊断问题",
-    "FarmMapTask": "星路大世界锄地",
-    "FiveToOneTask": "数据坞五合一",
-    "AutoCombatTask": "自动战斗",
-    "AutoPickTask": "自动拾取",
-    "AutoLoginTask": "自动登录游戏",
-    "AutoDialogTask": "任务跳过对话",
-    "SkipDialogTask": "任务跳过对话",
-    "FastTravelTask": "快速旅行",
-    "MouseResetTask": "防止鸣潮游戏移动鼠标",
 }
 
 TASK_KIND_LABELS_ZH: dict[str, str] = {
@@ -94,54 +85,30 @@ SINGLE_TASK_ALIASES: dict[str, str] = {
     "每日任务": "DailyTask",
     "日常一条龙": "DailyTask",
     "daily": "DailyTask",
+    "dailytask": "DailyTask",
     "刷声骸": "FarmEchoTask",
     "刷4c": "FarmEchoTask",
     "刷4C": "FarmEchoTask",
+    "副本/大世界刷4c": "FarmEchoTask",
+    "副本/大世界刷4C": "FarmEchoTask",
+    "副本/大世界刷4c声骸": "FarmEchoTask",
+    "副本/大世界刷4C声骸": "FarmEchoTask",
+    "大世界刷4c": "FarmEchoTask",
+    "大世界刷4C": "FarmEchoTask",
+    "副本刷4c": "FarmEchoTask",
+    "副本刷4C": "FarmEchoTask",
+    "4c": "FarmEchoTask",
+    "4C": "FarmEchoTask",
     "声骸": "FarmEchoTask",
     "echo": "FarmEchoTask",
-    "梦魇": "NightmareNestTask",
-    "梦魇巢穴": "NightmareNestTask",
-    "梦魇残象": "NightmareNestTask",
-    "无音区": "TacetTask",
-    "tacet": "TacetTask",
-    "凝素": "ForgeryTask",
-    "凝素领域": "ForgeryTask",
-    "forgery": "ForgeryTask",
-    "模拟": "SimulationTask",
-    "模拟领域": "SimulationTask",
-    "sim": "SimulationTask",
+    "farmechotask": "FarmEchoTask",
     "养成": "CultivationTask",
     "培养": "CultivationTask",
     "刷共鸣者材料": "CultivationTask",
     "共鸣者材料": "CultivationTask",
-    "多账号一条龙": "MultiAccountDailyTask",
-    "多账号配置执行": "MultiAccountConfigTask",
-    "合成声骸": "MergeEchoTask",
-    "声骸合成": "MergeEchoTask",
-    "融合已弃置声骸": "MergeEchoTask",
-    "融合声骸": "MergeEchoTask",
-    "强化声骸": "EnhanceEchoTask",
-    "声骸强化": "EnhanceEchoTask",
-    "批量强化声骸": "EnhanceEchoTask",
-    "换声骸": "ChangeEchoTask",
-    "批量修改声骸主属性": "ChangeEchoTask",
-    "修改声骸主属性": "ChangeEchoTask",
-    "家园": "GardenTask",
-    "周常乐园": "GardenTask",
-    "自动周常乐园": "GardenTask",
-    "剧情": "GalGameTask",
-    "拉海洛方块": "RahaiBlocksTask",
-    "拉海洛方块·逆转": "RahaiBlocksTask",
-    "数据坞五合一": "FiveToOneTask",
-    "自动战斗": "AutoCombatTask",
-    "自动拾取": "AutoPickTask",
-    "自动登录": "AutoLoginTask",
-    "自动登录游戏": "AutoLoginTask",
-    "跳过对话": "AutoDialogTask",
-    "任务跳过对话": "AutoDialogTask",
-    "快速旅行": "FastTravelTask",
-    "防止移动鼠标": "MouseResetTask",
-    "诊断问题": "DiagnosisTask",
+    "材料": "CultivationTask",
+    "cultivation": "CultivationTask",
+    "cultivationtask": "CultivationTask",
 }
 
 _SUBCOMMAND_ALIASES: dict[str, str] = {
@@ -176,9 +143,6 @@ _SUBCOMMAND_ALIASES: dict[str, str] = {
     "任务配置": "task_config",
     "每日配置": "task_config",
     "任务开关": "task_config",
-    "修改全局配置": "global_config_set",
-    "改全局配置": "global_config_set",
-    "全局配置": "global_config",
     "修改配置": "task_config_set",
     "修改任务配置": "task_config_set",
     "改配置": "task_config_set",
@@ -268,7 +232,54 @@ def parse_okww_command(raw_text: str, trigger: str) -> tuple[bool, str, str]:
 
 def resolve_single_task_name(raw_name: str) -> str:
     key = raw_name.strip()
-    return SINGLE_TASK_ALIASES.get(key) or SINGLE_TASK_ALIASES.get(key.lower()) or key
+    if key in SINGLE_TASK_ALIASES:
+        return SINGLE_TASK_ALIASES[key]
+    low = key.lower()
+    if low in SINGLE_TASK_ALIASES:
+        return SINGLE_TASK_ALIASES[low]
+    for cls_name in ALLOWED_TASK_ORDER:
+        if cls_name.lower() == low:
+            return cls_name
+    return key
+
+
+def resolve_allowed_task_name(raw_name: str, *, allow_index: bool = True) -> str | None:
+    key = raw_name.strip()
+    if not key:
+        return None
+    if allow_index and key.isdigit():
+        idx = int(key) - 1
+        if 0 <= idx < len(ALLOWED_TASK_ORDER):
+            return ALLOWED_TASK_ORDER[idx]
+        return None
+    resolved = resolve_single_task_name(key)
+    return resolved if resolved in ALLOWED_TASK_SET else None
+
+
+def _allowed_tasks_hint() -> str:
+    return " / ".join(
+        f"{idx}. {TASK_DISPLAY_NAMES_ZH.get(cls_name, cls_name)}({cls_name})"
+        for idx, cls_name in enumerate(ALLOWED_TASK_ORDER, start=1)
+    )
+
+
+def filter_allowed_tasks(tasks: list[dict[str, object]]) -> list[dict[str, object]]:
+    by_cls: dict[str, dict[str, object]] = {}
+    for item in tasks:
+        if not isinstance(item, dict):
+            continue
+        cls_name = str(item.get("class_name") or item.get("name") or "").strip()
+        if cls_name in ALLOWED_TASK_SET and cls_name not in by_cls:
+            by_cls[cls_name] = dict(item)
+    filtered: list[dict[str, object]] = []
+    for idx, cls_name in enumerate(ALLOWED_TASK_ORDER, start=1):
+        entry = by_cls.get(cls_name)
+        if entry is None:
+            continue
+        entry["index"] = idx
+        entry["kind"] = "onetime"
+        filtered.append(entry)
+    return filtered
 
 
 def get_task_display_name(item: dict[str, object] | str) -> tuple[str, str]:
@@ -301,13 +312,19 @@ def format_task_label(task_name: str) -> str:
 
 
 def format_tasks_list_text(tasks: list[dict[str, object]], cmd: str) -> str:
-    lines = ["📋 OK-WW 服务端可用任务列表："]
-    for item in tasks:
+    allowed = filter_allowed_tasks(tasks)
+    if not allowed:
+        allowed = [
+            {"index": idx, "kind": "onetime", "class_name": cls_name, "name": TASK_DISPLAY_NAMES_ZH[cls_name]}
+            for idx, cls_name in enumerate(ALLOWED_TASK_ORDER, start=1)
+        ]
+    lines = ["📋 OK-WW 可用任务列表："]
+    for item in allowed:
         zh_name, cls_name = get_task_display_name(item)
         raw_kind = str(item.get("kind") or "onetime").strip().lower()
         kind_label = TASK_KIND_LABELS_ZH.get(raw_kind, raw_kind)
         idx = item.get("index")
-        prefix = f"{idx}. " if raw_kind == "onetime" and isinstance(idx, int) else "• "
+        prefix = f"{idx}. " if isinstance(idx, int) else "• "
         cfg_count = item.get("config_count")
         cfg_tag = f" · {cfg_count}项配置" if isinstance(cfg_count, int) and cfg_count > 0 else ""
         if zh_name and zh_name != cls_name:
@@ -315,7 +332,7 @@ def format_tasks_list_text(tasks: list[dict[str, object]], cmd: str) -> str:
         else:
             lines.append(f"{prefix}[{kind_label}] {cls_name}{cfg_tag}")
     lines.append(
-        f"💡 查看配置：{cmd}任务配置[任务名/序号] | 执行：{cmd}单任务<任务名> | 设置日常：{cmd}设置任务日常,无音区"
+        f"💡 查看配置：{cmd}任务配置[任务名/序号] | 执行：{cmd}单任务<任务名> | 设置日常：{cmd}设置任务每日,刷4C"
     )
     return "\n".join(lines)
 
@@ -374,9 +391,13 @@ def format_task_config_detail_text(
         return "\n".join(lines)
 
     for idx, field in enumerate(shown_fields, start=1):
-        label = str(field.get("label") or field.get("key") or "")
+        field_key = str(field.get("key") or "")
+        label = str(field.get("label") or field_key or "")
         kind = str(field.get("kind") or "text")
         hidden_tag = " [隐藏]" if not field.get("visible", True) else ""
+        if field_key in LOCKED_TASK_FIELD_KEYS:
+            lines.append(f"{idx}. 🔒✅ {label}（默认勾选，不可更改）{hidden_tag}")
+            continue
         if kind == "boolean":
             icon = "✅" if bool(field.get("value")) else "❌"
             lines.append(f"{idx}. {icon} {label}{hidden_tag}")
@@ -413,46 +434,8 @@ def format_task_config_detail_text(
     short_target = cls_name if cls_name and cls_name != "DailyTask" else ""
     prefix_arg = f"{short_target} " if short_target else ""
     lines.append(
-        f"💡 修改：{cmd}修改配置 {prefix_arg}<序号/项名> <值> | 布尔开关：{cmd}开启/{cmd}关闭 {prefix_arg}<序号/项名> | 重置：{cmd}重置配置 {short_target or '日常'}"
+        f"💡 修改：{cmd}修改配置 {prefix_arg}<序号/项名> <值> | 布尔开关：{cmd}开启/{cmd}关闭 {prefix_arg}<序号/项名> | 重置：{cmd}重置配置 {short_target or '每日'}"
     )
-    return "\n".join(lines)
-
-
-def format_global_configs_text(
-    configs: list[dict[str, object]],
-    cmd: str,
-    *,
-    filter_name: str = "",
-) -> str:
-    query = filter_name.strip().lower()
-    matched = configs
-    if query:
-        matched = [
-            c
-            for c in configs
-            if query in str(c.get("name") or "").lower() or query in str(c.get("key") or "").lower()
-        ]
-        if not matched:
-            avail = " / ".join(str(c.get("name") or c.get("key") or "") for c in configs)
-            return f"❌ 未找到全局配置「{filter_name}」，可用配置：{avail}"
-
-    lines = ["🌐 OK-WW 全局配置："]
-    for cfg in matched:
-        cname = str(cfg.get("name") or cfg.get("key") or "")
-        ckey = str(cfg.get("key") or "")
-        header = f"【{cname}】({ckey})" if ckey and ckey != cname else f"【{cname}】"
-        lines.append(header)
-        raw_fields = cfg.get("fields")
-        fields = [f for f in raw_fields if isinstance(f, dict)] if isinstance(raw_fields, list) else []
-        for idx, field in enumerate(fields, start=1):
-            label = str(field.get("label") or field.get("key") or "")
-            kind = str(field.get("kind") or "text")
-            if kind == "boolean":
-                icon = "✅" if bool(field.get("value")) else "❌"
-                lines.append(f"  {idx}. {icon} {label}")
-            else:
-                lines.append(f"  {idx}. {label}：{_display_field_value(field)}")
-    lines.append(f"💡 修改示例：{cmd}修改全局配置 月卡配置 1 关 / {cmd}修改全局配置 月卡配置 月卡弹窗时间 4")
     return "\n".join(lines)
 
 
@@ -664,19 +647,19 @@ def _format_help(cmd: str) -> str:
             f"• {cmd}用户列表[全部]：查看已绑定账号、登录态、任务与自动每日状态（主人可查全部）",
             f"• {cmd}切换<序号/别名> / {cmd}解绑<序号/别名>：切换当前账号或解除绑定",
             f"• {cmd}运行[序号/别名]：执行每日任务，完成后自动 @ 推送结果",
-            f"• {cmd}单任务<任务名>[序号/别名]：执行单个任务（例：{cmd}单任务无音区 / {cmd}单任务DailyTask）",
-            f"• {cmd}任务列表：查看 OK-WW 服务端可用任务列表（含中文名与配置项数量）",
-            f"• {cmd}任务配置[任务名/序号]：查看任务中文配置项与当前值（默认日常一条龙）",
-            f"• {cmd}修改配置 [任务] <序号/项名> <值>：修改任务配置项（例：{cmd}修改配置 2 3 / {cmd}修改配置 无音区 1 2）",
-            f"• {cmd}开启[任务] <序号/项名> / {cmd}关闭[任务] <序号/项名>：快捷开关任务布尔选项（默认日常一条龙）",
-            f"• {cmd}重置配置[任务名/序号]：将指定任务配置恢复默认值",
-            f"• {cmd}全局配置[名] / {cmd}修改全局配置 <名> <序号/项名> <值>：查看/修改游戏快捷键、角色、月卡配置",
+            f"• {cmd}单任务<任务名>[序号/别名]：执行单个任务（开放：每日任务 / 副本/大世界刷4C / 刷共鸣者材料）",
+            f"• {cmd}任务列表：查看当前开放的任务列表（每日任务 / 副本/大世界刷4C / 刷共鸣者材料）",
+            f"• {cmd}任务配置[任务名/序号]：查看任务中文配置项与当前值（默认每日任务；任务完成后退出已锁定开启）",
+            f"• {cmd}修改配置 [任务] <序号/项名> <值>：修改任务配置项（例：{cmd}修改配置 2 3 / {cmd}修改配置 刷4C 1 2）",
+            f"• {cmd}开启[任务] <序号/项名> / {cmd}关闭[任务] <序号/项名>：快捷开关任务布尔选项（默认每日任务）",
+            f"• {cmd}重置配置[任务名/序号]：将指定任务配置恢复默认值（每日任务默认附加自动刷所有梦魇巢穴）",
             f"• {cmd}设置任务<任务1,任务2>[ 别名]：自定义账号日常运行任务（传 默认 恢复全局配置）",
             f"• {cmd}开启自动每日[序号/别名]：开启每天 {hour:02d}:{minute:02d} 按共享队列自动每日",
             f"• {cmd}关闭自动每日[序号/别名] / {cmd}自动每日列表：关闭或查看自动每日队列",
             f"• {cmd}状态 / {cmd}停止 / {cmd}取消排队：查看状态、停止任务或取消排队（主人可跨游戏强停任意任务）",
-            f"• {cmd}进入游戏 / {cmd}重启浏览器 / {cmd}关闭浏览器：云游戏浏览器控制",
-            f"• {cmd}截图 / {cmd}日志[条数] / {cmd}配置[名] / {cmd}测试：实时画面、日志、配置或连通性测试",
+            f"• {cmd}测试：检测 OK-WW 服务端连通性",
+            f"• [仅主人] {cmd}进入游戏 / {cmd}重启浏览器 / {cmd}关闭浏览器 / {cmd}截图：云游戏浏览器控制",
+            f"• [仅主人] {cmd}日志[条数] / {cmd}配置[名]：查看服务端日志与原生配置",
         ]
     )
 
@@ -857,7 +840,8 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
         if not rest:
             await bot.send(
                 f"用法：{cmd}设置任务<任务1,任务2>[ 序号/别名]\n"
-                f"例：{cmd}设置任务日常,无音区 或 {cmd}设置任务默认"
+                f"例：{cmd}设置任务每日,刷4C 或 {cmd}设置任务默认\n"
+                f"当前开放任务：{_allowed_tasks_hint()}"
             )
             return
         parts = rest.split(maxsplit=1)
@@ -867,7 +851,16 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
             parsed_tasks: list[str] = []
         else:
             items = [item.strip() for item in re.split(r"[,，、/+]+", raw_tasks) if item.strip()]
-            parsed_tasks = [resolve_single_task_name(item) for item in items]
+            parsed_tasks = []
+            for item in items:
+                resolved = resolve_allowed_task_name(item, allow_index=True)
+                if resolved is None:
+                    await bot.send(
+                        f"❌ 不支持的任务「{item}」。\n当前仅开放以下 3 个任务：{_allowed_tasks_hint()}"
+                    )
+                    return
+                if resolved not in parsed_tasks:
+                    parsed_tasks.append(resolved)
         updated = _BINDING_STORE.set_tasks(user_id, selector, parsed_tasks)
         if updated is None:
             await bot.send(f"❌ 未找到已绑定账号，请先发送 {cmd}登录 绑定账号。")
@@ -981,8 +974,16 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
                 show_all = True
                 tokens = tokens[:-1]
             raw_task = " ".join(tokens).strip()
-            task_id = resolve_single_task_name(raw_task) if raw_task else "DailyTask"
-            detail = await client.get_task_config(task_id)
+            if raw_task:
+                task_id = resolve_allowed_task_name(raw_task, allow_index=True)
+                if task_id is None:
+                    await bot.send(
+                        f"❌ 当前仅开放以下 3 个任务的配置：{_allowed_tasks_hint()}"
+                    )
+                    return
+            else:
+                task_id = DAILY_TASK_ID
+            detail = await client.ensure_task_config_policy(task_id)
             await bot.send(format_task_config_detail_text(detail, cmd, show_all=show_all))
             return
 
@@ -995,31 +996,40 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
             parts = rest.split(maxsplit=1)
             if not parts or not parts[0].strip():
                 await bot.send(
-                    f"用法：{cmd}{verb}<序号/项名> 或 {cmd}{verb} <任务名> <序号/项名>\n"
-                    f"例：{cmd}{verb}1 / {cmd}{verb}任务完成后退出 / {cmd}{verb} 梦魇巢穴 1"
+                    f"用法：{cmd}{verb}<序号/项名> 或 {cmd}{verb} <任务名/序号> <序号/项名>\n"
+                    f"例：{cmd}{verb}5 / {cmd}{verb} 刷4C 7 / {cmd}{verb} 刷共鸣者材料 1"
                 )
                 return
             if len(parts) == 1:
-                task_id, field_sel = "DailyTask", parts[0].strip()
+                task_id, field_sel = DAILY_TASK_ID, parts[0].strip()
             else:
-                task_id, field_sel = resolve_single_task_name(parts[0]), parts[1].strip()
-            detail = await client.get_task_config(task_id)
+                resolved_task = resolve_allowed_task_name(parts[0], allow_index=True)
+                if resolved_task is None:
+                    await bot.send(
+                        f"❌ 不支持的任务「{parts[0]}」。\n当前仅开放以下 3 个任务：{_allowed_tasks_hint()}"
+                    )
+                    return
+                task_id, field_sel = resolved_task, parts[1].strip()
+            detail = await client.ensure_task_config_policy(task_id)
             fields = [f for f in (detail.get("fields") or []) if isinstance(f, dict)]
             field, err = resolve_config_field(fields, field_sel)
             if err or field is None:
                 await bot.send(err)
                 return
+            field_key = str(field.get("key") or "")
+            label = str(field.get("label") or field_key or "")
+            if field_key in LOCKED_TASK_FIELD_KEYS:
+                await bot.send(f"🔒 【{label}】已锁定为默认勾选，不可更改。")
+                return
             if str(field.get("kind") or "") != "boolean":
-                label = str(field.get("label") or field.get("key") or "")
                 await bot.send(
                     f"❌ 【{label}】不是布尔开关项，请使用：{cmd}修改配置 {detail.get('class_name') or task_id} {field_sel} <值>"
                 )
                 return
             _, updated = await client.update_task_config(
                 str(detail.get("class_name") or task_id),
-                {str(field["key"]): enabled},
+                {field_key: enabled},
             )
-            label = str(field.get("label") or field.get("key") or "")
             tname = str(updated.get("name") or updated.get("class_name") or task_id)
             await bot.send(
                 f"✅ 已为【{tname}】{verb}【{label}】。\n发送 {cmd}任务配置 {updated.get('class_name') or ''} 可查看最新配置。"
@@ -1030,18 +1040,29 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
             if not is_bot_owner(user_pm) and not _BINDING_STORE.list_accounts(user_id)[0]:
                 await bot.send(f"❌ 请先发送 {cmd}登录 绑定账号后再修改任务配置。")
                 return
-            task_id, field_sel, raw_val = parse_modify_config_args(rest)
-            if not task_id or not field_sel:
+            raw_task_id, field_sel, raw_val = parse_modify_config_args(rest)
+            if not raw_task_id or not field_sel:
                 await bot.send(
                     f"用法：{cmd}修改配置 [任务名/序号] <项序号/项名> <新值>\n"
-                    f"例：{cmd}修改配置 1 关 / {cmd}修改配置 无音区 1 2 / {cmd}修改配置 刷第几个无音区=3"
+                    f"例：{cmd}修改配置 2 3 / {cmd}修改配置 刷4C 4 10 / {cmd}修改配置 刷第几个无音区=3"
                 )
                 return
-            detail = await client.get_task_config(task_id)
+            task_id = resolve_allowed_task_name(raw_task_id, allow_index=True)
+            if task_id is None:
+                await bot.send(
+                    f"❌ 不支持的任务「{raw_task_id}」。\n当前仅开放以下 3 个任务：{_allowed_tasks_hint()}"
+                )
+                return
+            detail = await client.ensure_task_config_policy(task_id)
             fields = [f for f in (detail.get("fields") or []) if isinstance(f, dict)]
             field, err = resolve_config_field(fields, field_sel)
             if err or field is None:
                 await bot.send(err)
+                return
+            field_key = str(field.get("key") or "")
+            if field_key in LOCKED_TASK_FIELD_KEYS:
+                label = str(field.get("label") or field_key or "")
+                await bot.send(f"🔒 【{label}】已锁定为默认勾选，不可更改。")
                 return
             parsed_val, val_err = parse_config_field_value(field, raw_val)
             if val_err:
@@ -1049,7 +1070,7 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
                 return
             _, updated = await client.update_task_config(
                 str(detail.get("class_name") or task_id),
-                {str(field["key"]): parsed_val},
+                {field_key: parsed_val},
             )
             updated_fields = [f for f in (updated.get("fields") or []) if isinstance(f, dict)]
             new_field = next((f for f in updated_fields if f.get("key") == field.get("key")), field)
@@ -1065,94 +1086,26 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
             if not is_bot_owner(user_pm) and not _BINDING_STORE.list_accounts(user_id)[0]:
                 await bot.send(f"❌ 请先发送 {cmd}登录 绑定账号后再重置任务配置。")
                 return
-            task_id = resolve_single_task_name(rest) if rest.strip() else "DailyTask"
+            if rest.strip():
+                task_id = resolve_allowed_task_name(rest.strip(), allow_index=True)
+                if task_id is None:
+                    await bot.send(
+                        f"❌ 不支持的任务「{rest.strip()}」。\n当前仅开放以下 3 个任务：{_allowed_tasks_hint()}"
+                    )
+                    return
+            else:
+                task_id = DAILY_TASK_ID
             msg, updated = await client.reset_task_config(task_id)
             tname = str(updated.get("name") or updated.get("class_name") or task_id)
-            await bot.send(f"🔄 {msg or f'已重置任务配置：{tname}'}。")
-            return
-
-        if action == "global_config":
-            configs = await client.list_global_configs()
-            if not configs:
-                await bot.send("📭 OK-WW 服务端暂未返回全局配置。")
-                return
-            await bot.send(format_global_configs_text(configs, cmd, filter_name=rest))
-            return
-
-        if action == "global_config_set":
-            if not is_bot_owner(user_pm) and not _BINDING_STORE.list_accounts(user_id)[0]:
-                await bot.send(f"❌ 请先发送 {cmd}登录 绑定账号后再修改全局配置。")
-                return
-            cleaned = rest.strip()
-            if "=" in cleaned:
-                left, raw_val = cleaned.split("=", 1)
-                left_parts = left.strip().split(maxsplit=1)
-                if len(left_parts) < 2:
-                    await bot.send(
-                        f"用法：{cmd}修改全局配置 <全局配置名> <项序号/项名> <新值>\n"
-                        f"例：{cmd}修改全局配置 月卡配置 1 关"
-                    )
-                    return
-                cfg_sel, field_sel = left_parts[0].strip(), left_parts[1].strip()
-                raw_val = raw_val.strip()
-            else:
-                parts = cleaned.split(maxsplit=2)
-                if len(parts) < 3:
-                    await bot.send(
-                        f"用法：{cmd}修改全局配置 <全局配置名> <项序号/项名> <新值>\n"
-                        f"例：{cmd}修改全局配置 月卡配置 1 关"
-                    )
-                    return
-                cfg_sel, field_sel, raw_val = parts[0].strip(), parts[1].strip(), parts[2].strip()
-
-            configs = await client.list_global_configs()
-            low = cfg_sel.lower()
-            target_cfg = next(
-                (
-                    c
-                    for c in configs
-                    if low == str(c.get("name") or "").lower()
-                    or low == str(c.get("key") or "").lower()
-                    or low in str(c.get("name") or "").lower()
-                    or low in str(c.get("key") or "").lower()
-                ),
-                None,
-            )
-            if target_cfg is None:
-                avail = " / ".join(str(c.get("name") or c.get("key") or "") for c in configs)
-                await bot.send(f"❌ 未找到全局配置「{cfg_sel}」，可用：{avail}")
-                return
-            fields = [f for f in (target_cfg.get("fields") or []) if isinstance(f, dict)]
-            field, err = resolve_config_field(fields, field_sel)
-            if err or field is None:
-                await bot.send(err)
-                return
-            parsed_val, val_err = parse_config_field_value(field, raw_val)
-            if val_err:
-                await bot.send(val_err)
-                return
-            _, updated = await client.update_global_config(
-                str(target_cfg.get("key") or cfg_sel),
-                {str(field["key"]): parsed_val},
-            )
-            updated_fields = [f for f in (updated.get("fields") or []) if isinstance(f, dict)]
-            new_field = next((f for f in updated_fields if f.get("key") == field.get("key")), field)
-            label = str(new_field.get("label") or field.get("key") or "")
-            cname = str(updated.get("name") or updated.get("key") or cfg_sel)
-            await bot.send(f"✅ 已保存全局配置【{cname}】：\n• {label} = {_display_field_value(new_field)}")
+            extra = "（已保持默认附加自动刷所有梦魇巢穴、任务完成后退出已锁定开启）" if task_id == DAILY_TASK_ID else "（任务完成后退出已锁定开启）"
+            await bot.send(f"🔄 {msg or f'已重置任务配置：{tname}'}{extra}。")
             return
 
         if action == "configs":
-            allowed, deny_msg, _ = await _SESSION_MANAGER.check_readonly_access(
-                client, user_id, user_pm
-            )
-            if not allowed:
-                await bot.send(deny_msg)
+            if not is_bot_owner(user_pm):
+                await bot.send("❌ 仅 Bot 主人可使用 OK-WW 配置指令。")
                 return
             if rest:
-                if not is_bot_owner(user_pm):
-                    await bot.send("❌ 仅 Bot 主人可查看 OK-WW 原生配置详情。")
-                    return
                 cfg = await client.get_config(rest.strip())
                 preview = json.dumps(cfg, ensure_ascii=False, indent=2)
                 if len(preview) > 1500:
@@ -1198,22 +1151,16 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
             return
 
         if action == "screenshot":
-            allowed, deny_msg, _ = await _SESSION_MANAGER.check_readonly_access(
-                client, user_id, user_pm
-            )
-            if not allowed:
-                await bot.send(deny_msg)
+            if not is_bot_owner(user_pm):
+                await bot.send("❌ 仅 Bot 主人可使用 OK-WW 浏览器截图指令。")
                 return
             image_bytes = await client.get_screenshot()
             await bot.send(image_bytes)
             return
 
         if action == "logs":
-            allowed, deny_msg, _ = await _SESSION_MANAGER.check_readonly_access(
-                client, user_id, user_pm
-            )
-            if not allowed:
-                await bot.send(deny_msg)
+            if not is_bot_owner(user_pm):
+                await bot.send("❌ 仅 Bot 主人可查看 OK-WW 服务端日志。")
                 return
             limit = 15
             if rest:
@@ -1230,17 +1177,11 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
             return
 
         if action == "enter_game":
-            allowed, deny_msg, _ = await _SESSION_MANAGER.check_readonly_access(
-                client, user_id, user_pm
-            )
-            if not allowed:
-                await bot.send(deny_msg)
+            if not is_bot_owner(user_pm):
+                await bot.send("❌ 仅 Bot 主人可使用 OK-WW 浏览器控制指令。")
                 return
             acc = _BINDING_STORE.resolve_account(user_id, rest or None)
-            tag = acc.account_tag if acc else ("default" if is_bot_owner(user_pm) else None)
-            if not tag:
-                await bot.send(f"❌ 你还没有绑定账号，请先发送 {cmd}登录。")
-                return
+            tag = acc.account_tag if acc else "default"
             await bot.send("☁️ 正在尝试点击进入云·鸣潮游戏（如遇排队请稍候）...")
             ok, msg, data = await client.enter_game(account_tag=tag, timeout=90.0)
             state = data.get("state") or ""
@@ -1305,11 +1246,17 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
             return
 
         if action == "single":
-            task_name, selector = parse_single_task_args(rest)
-            if not task_name:
+            raw_task_name, selector = parse_single_task_args(rest)
+            if not raw_task_name:
                 await bot.send(
-                    f"用法：{cmd}单任务<任务名>[序号/别名]（例：{cmd}单任务无音区 / {cmd}单任务DailyTask）\n"
-                    f"支持别名：日常 / 刷声骸 / 无音区 / 凝素 / 模拟 / 梦魇 / 养成 / 合成声骸 / 强化声骸，或发送 {cmd}任务列表 查看。"
+                    f"用法：{cmd}单任务<任务名>[序号/别名]（例：{cmd}单任务刷4C / {cmd}单任务DailyTask）\n"
+                    f"当前仅开放以下 3 个任务：{_allowed_tasks_hint()}"
+                )
+                return
+            task_name = resolve_allowed_task_name(raw_task_name, allow_index=True)
+            if task_name is None:
+                await bot.send(
+                    f"❌ 不支持的单任务「{raw_task_name}」。\n当前仅开放以下 3 个任务：{_allowed_tasks_hint()}"
                 )
                 return
             reply = await _SESSION_MANAGER.start_task(

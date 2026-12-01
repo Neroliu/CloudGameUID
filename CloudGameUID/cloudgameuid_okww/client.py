@@ -11,6 +11,14 @@ EXIT_OK = 0
 EXIT_MAINTENANCE = 10
 EXIT_LOGIN_REQUIRED = 20
 
+LOCKED_EXIT_AFTER_TASK_KEY = "Exit After Task"
+DAILY_TASK_ID = "DailyTask"
+DAILY_ADDITIONAL_TASKS_KEY = "Additional Tasks to Run After Daily Task"
+DAILY_AUTO_FARM_NIGHTMARE_NEST = "Auto Farm all Nightmare Nest"
+_UPSTREAM_DAILY_ADDITIONAL_TASKS_DEFAULT = ["Check Weekly Garden"]
+DEFAULT_DAILY_ADDITIONAL_TASKS: list[str] = [DAILY_AUTO_FARM_NIGHTMARE_NEST]
+LOCKED_TASK_FIELD_KEYS: frozenset[str] = frozenset({LOCKED_EXIT_AFTER_TASK_KEY})
+
 
 class OKWWClientError(Exception):
     """Error raised when communicating with OK-WW Headless Cloud server."""
@@ -771,6 +779,8 @@ class OKWWClient:
         task_id: str,
         patch: dict[str, Any],
     ) -> tuple[str, dict[str, Any]]:
+        if LOCKED_EXIT_AFTER_TASK_KEY in patch and not bool(patch[LOCKED_EXIT_AFTER_TASK_KEY]):
+            raise OKWWClientError("【任务完成后退出】已锁定为默认开启，不可更改")
         encoded = quote(str(task_id).strip(), safe="")
         _, message, data = await self._request_envelope(
             "PUT",
@@ -789,7 +799,51 @@ class OKWWClient:
         )
         if not isinstance(data, dict):
             raise OKWWClientError(f"重置任务配置 {task_id} 返回异常")
-        return message, data
+        cls_name = str(data.get("class_name") or task_id).strip()
+        enforced = await self.ensure_task_config_policy(
+            cls_name,
+            detail=data,
+            force_daily_defaults=(cls_name == DAILY_TASK_ID),
+        )
+        return message, enforced
+
+    async def ensure_task_config_policy(
+        self,
+        task_id: str,
+        *,
+        detail: dict[str, Any] | None = None,
+        force_daily_defaults: bool = False,
+    ) -> dict[str, Any]:
+        """Enforce CloudGameUID OK-WW task policy:
+        - `Exit After Task` is always enabled and locked on tasks that expose it.
+        - `DailyTask` defaults `Additional Tasks to Run After Daily Task` to
+          `["Auto Farm all Nightmare Nest"]` on initial setup or reset.
+        """
+        current = detail if isinstance(detail, dict) else await self.get_task_config(task_id)
+        cls_name = str(current.get("class_name") or task_id).strip()
+        raw_fields = current.get("fields")
+        fields = [f for f in raw_fields if isinstance(f, dict)] if isinstance(raw_fields, list) else []
+        by_key = {str(f.get("key") or ""): f for f in fields}
+
+        patch: dict[str, Any] = {}
+        exit_field = by_key.get(LOCKED_EXIT_AFTER_TASK_KEY)
+        exit_was_disabled = exit_field is not None and not bool(exit_field.get("value"))
+        if exit_was_disabled:
+            patch[LOCKED_EXIT_AFTER_TASK_KEY] = True
+
+        if cls_name == DAILY_TASK_ID and DAILY_ADDITIONAL_TASKS_KEY in by_key:
+            add_field = by_key[DAILY_ADDITIONAL_TASKS_KEY]
+            cur_add = add_field.get("value")
+            if force_daily_defaults or (
+                exit_was_disabled and cur_add == _UPSTREAM_DAILY_ADDITIONAL_TASKS_DEFAULT
+            ):
+                patch[DAILY_ADDITIONAL_TASKS_KEY] = list(DEFAULT_DAILY_ADDITIONAL_TASKS)
+
+        if not patch:
+            return current
+
+        _, updated = await self.update_task_config(cls_name, patch)
+        return updated
 
     async def list_global_configs(self) -> list[dict[str, Any]]:
         _, _, data = await self._request_envelope("GET", "/api/global-configs")

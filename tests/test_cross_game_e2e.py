@@ -277,42 +277,47 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cg_init.parse_cg_command("云游戏帮助", "cg"), (True, "help", ""))
 
             self.assertEqual(okww_init.parse_okww_command("okww登录大号", "okww"), (True, "login", "大号"))
-            self.assertEqual(okww_init.parse_okww_command("okww单任务无音区1", "okww"), (True, "single", "无音区1"))
-            self.assertEqual(okww_init.parse_single_task_args("无音区1"), ("TacetTask", "1"))
-            self.assertEqual(okww_init.resolve_single_task_name("日常一条龙"), "DailyTask")
-            self.assertEqual(okww_init.resolve_single_task_name("刷共鸣者材料"), "CultivationTask")
+            self.assertEqual(okww_init.parse_okww_command("okww单任务刷4C1", "okww"), (True, "single", "刷4C1"))
+            self.assertEqual(okww_init.parse_single_task_args("刷4C1"), ("FarmEchoTask", "1"))
+            self.assertEqual(okww_init.resolve_allowed_task_name("每日任务"), "DailyTask")
+            self.assertEqual(okww_init.resolve_allowed_task_name("副本/大世界刷4C"), "FarmEchoTask")
+            self.assertEqual(okww_init.resolve_allowed_task_name("刷共鸣者材料"), "CultivationTask")
+            self.assertEqual(okww_init.resolve_allowed_task_name("2"), "FarmEchoTask")
+            self.assertIsNone(okww_init.resolve_allowed_task_name("无音区"))
             # Supports customized trigger in WebConsole (e.g. "ww")
             self.assertEqual(okww_init.parse_okww_command("ww运行", "ww"), (True, "run", ""))
 
-            # Tasks list displays Chinese names from official mapping and server Chinese name/name_zh
+            # Tasks list only exposes the 3 allowed tasks (DailyTask / FarmEchoTask / CultivationTask)
             tasks_text = okww_init.format_tasks_list_text(
                 [
-                    {"index": 1, "kind": "onetime", "class_name": "DailyTask", "name": "📅 日常一条龙", "config_count": 12},
-                    {"index": 2, "kind": "onetime", "class_name": "TacetTask", "name": "TacetTask", "config_count": 3},
-                    {"index": 3, "kind": "onetime", "class_name": "FutureTask", "name": "未来新活动", "config_count": 0},
+                    {"index": 1, "kind": "onetime", "class_name": "DailyTask", "name": "📅 每日任务", "config_count": 8},
+                    {"index": 2, "kind": "onetime", "class_name": "TacetTask", "name": "无音区", "config_count": 3},
+                    {"index": 3, "kind": "onetime", "class_name": "FarmEchoTask", "name": "🌀 副本/大世界刷4C声骸", "config_count": 12},
+                    {"index": 4, "kind": "onetime", "class_name": "CultivationTask", "name": "刷共鸣者材料", "config_count": 2},
                     {"index": 1, "kind": "trigger", "class_name": "AutoCombatTask", "name": "⚔️ Auto Combat", "config_count": 2},
                 ],
                 "okww",
             )
-            self.assertIn("1. [单次] 📅 日常一条龙 (DailyTask) · 12项配置", tasks_text)
-            self.assertIn("2. [单次] 无音区 (TacetTask) · 3项配置", tasks_text)
-            self.assertIn("3. [单次] 未来新活动 (FutureTask)", tasks_text)
-            self.assertIn("• [触发] 自动战斗 (AutoCombatTask) · 2项配置", tasks_text)
+            self.assertIn("1. [单次] 📅 每日任务 (DailyTask) · 8项配置", tasks_text)
+            self.assertIn("2. [单次] 🌀 副本/大世界刷4C声骸 (FarmEchoTask) · 12项配置", tasks_text)
+            self.assertIn("3. [单次] 刷共鸣者材料 (CultivationTask) · 2项配置", tasks_text)
+            self.assertNotIn("TacetTask", tasks_text)
+            self.assertNotIn("AutoCombatTask", tasks_text)
 
-            # Task config & global config command parsing
+            # Global config commands are removed; task config commands remain
             self.assertEqual(okww_init.parse_okww_command("okww任务配置", "okww"), (True, "task_config", ""))
-            self.assertEqual(okww_init.parse_okww_command("okww任务配置无音区", "okww"), (True, "task_config", "无音区"))
+            self.assertEqual(okww_init.parse_okww_command("okww任务配置刷4C", "okww"), (True, "task_config", "刷4C"))
             self.assertEqual(okww_init.parse_okww_command("okww修改配置 1 关", "okww"), (True, "task_config_set", "1 关"))
             self.assertEqual(okww_init.parse_okww_command("okww开启自动每日大号", "okww"), (True, "auto_daily_on", "大号"))
             self.assertEqual(okww_init.parse_okww_command("okww开启1", "okww"), (True, "task_config_on", "1"))
             self.assertEqual(okww_init.parse_okww_command("okww关闭任务完成后退出", "okww"), (True, "task_config_off", "任务完成后退出"))
-            self.assertEqual(okww_init.parse_okww_command("okww重置配置无音区", "okww"), (True, "task_config_reset", "无音区"))
-            self.assertEqual(okww_init.parse_okww_command("okww全局配置月卡配置", "okww"), (True, "global_config", "月卡配置"))
-            self.assertEqual(okww_init.parse_okww_command("okww修改全局配置 月卡配置 1 关", "okww"), (True, "global_config_set", "月卡配置 1 关"))
+            self.assertEqual(okww_init.parse_okww_command("okww重置配置每日", "okww"), (True, "task_config_reset", "每日"))
+            self.assertEqual(okww_init.parse_okww_command("okww全局配置", "okww"), (True, "unknown", "全局配置"))
+            self.assertEqual(okww_init.parse_okww_command("okww修改全局配置 月卡配置 1 关", "okww"), (True, "unknown", "修改全局配置 月卡配置 1 关"))
 
-            # Field formatting, lookup, and value parsing
+            # Locked Exit After Task rendering & owner-only command enforcement
             sample_fields = [
-                {"key": "Exit After Task", "label": "任务完成后退出", "kind": "boolean", "value": False, "visible": True},
+                {"key": "Exit After Task", "label": "任务完成后退出", "kind": "boolean", "value": True, "visible": True},
                 {"key": "Which Tacet", "label": "刷第几个无音区", "kind": "integer", "value": 1, "minimum": 1, "maximum": 10, "visible": True},
                 {
                     "key": "Mode",
@@ -325,10 +330,10 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
                 {"key": "HiddenOpt", "label": "隐藏项", "kind": "boolean", "value": True, "visible": False},
             ]
             cfg_text = okww_init.format_task_config_detail_text(
-                {"class_name": "DailyTask", "name": "📅 日常一条龙", "fields": sample_fields},
+                {"class_name": "DailyTask", "name": "📅 每日任务", "fields": sample_fields},
                 "okww",
             )
-            self.assertIn("1. ❌ 任务完成后退出", cfg_text)
+            self.assertIn("1. 🔒✅ 任务完成后退出（默认勾选，不可更改）", cfg_text)
             self.assertIn("2. 🔢 刷第几个无音区：1（范围：1~10）", cfg_text)
             self.assertIn("3. 🔽 体力使用方式：无音区（可选：无音区 / 凝素领域）", cfg_text)
             self.assertIn("另有 1 项条件隐藏配置", cfg_text)
@@ -345,5 +350,58 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((val_sel, serr), ("Forgery", ""))
 
             self.assertEqual(okww_init.parse_modify_config_args("2 5"), ("DailyTask", "2", "5"))
-            self.assertEqual(okww_init.parse_modify_config_args("无音区 1 3"), ("TacetTask", "1", "3"))
-            self.assertEqual(okww_init.parse_modify_config_args("无音区 刷第几个=2"), ("TacetTask", "刷第几个", "2"))
+            self.assertEqual(okww_init.parse_modify_config_args("刷4C 1 3"), ("FarmEchoTask", "1", "3"))
+            self.assertEqual(okww_init.parse_modify_config_args("刷4C 刷多少次=2"), ("FarmEchoTask", "刷多少次", "2"))
+
+            # Verify owner-only gating on browser control, logs, and raw configs + locked Exit After Task
+            sent_messages = []
+
+            class _FakeBot:
+                async def send(self, msg):
+                    sent_messages.append(msg)
+
+            class _FakeEvent:
+                def __init__(self, user_id="20001", user_pm=6):
+                    self.user_id = user_id
+                    self.user_pm = user_pm
+                    self.bot_id = "onebot"
+                    self.group_id = "9001"
+                    self.user_type = "group"
+
+            class _DummyClient:
+                async def ensure_task_config_policy(self, task_id):
+                    return {
+                        "class_name": task_id,
+                        "name": "📅 每日任务",
+                        "fields": sample_fields,
+                    }
+
+                async def update_task_config(self, task_id, patch):
+                    raise AssertionError(f"Should not update locked option: {patch}")
+
+            okww_init._build_client = lambda: _DummyClient()
+            okww_init._BINDING_STORE.bind_account("20001", "大号", "okww_20001_大号", session_valid=True)
+
+            fake_bot = _FakeBot()
+            normal_ev = _FakeEvent(user_id="20001", user_pm=6)
+
+            for restricted_action in ("enter_game", "restart_browser", "stop_browser", "screenshot", "logs", "configs"):
+                sent_messages.clear()
+                await okww_init.handle_okww_command(fake_bot, normal_ev, restricted_action, "")
+                self.assertEqual(len(sent_messages), 1, f"{restricted_action} should reply once")
+                self.assertIn("仅 Bot 主人", sent_messages[0], f"{restricted_action} must be owner-only")
+
+            # Locked Exit After Task cannot be disabled via okww关闭 or okww修改配置
+            sent_messages.clear()
+            await okww_init.handle_okww_command(fake_bot, normal_ev, "task_config_off", "任务完成后退出")
+            self.assertIn("不可更改", sent_messages[0])
+
+            sent_messages.clear()
+            await okww_init.handle_okww_command(fake_bot, normal_ev, "task_config_set", "任务完成后退出 关")
+            self.assertIn("不可更改", sent_messages[0])
+
+            # Disallowed task rejected in task_config / single / set_tasks
+            for act, arg in (("task_config", "无音区"), ("single", "无音区"), ("set_tasks", "日常,无音区")):
+                sent_messages.clear()
+                await okww_init.handle_okww_command(fake_bot, normal_ev, act, arg)
+                self.assertIn("仅开放以下 3 个任务", sent_messages[0], f"{act} should reject non-allowed task")

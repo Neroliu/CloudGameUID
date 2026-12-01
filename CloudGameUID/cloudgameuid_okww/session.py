@@ -163,6 +163,21 @@ class OKWWSessionManager:
             if st.connected:
                 await client.stop_browser()
 
+    async def _ensure_tasks_policy_safely(self, client: OKWWClient, tasks: list[str]) -> None:
+        ensure_fn = getattr(client, "ensure_task_config_policy", None)
+        if not callable(ensure_fn):
+            return
+        seen: set[str] = set()
+        for task_id in tasks:
+            tid = str(task_id or "").strip()
+            if not tid or tid in seen:
+                continue
+            seen.add(tid)
+            try:
+                await ensure_fn(tid)
+            except OKWWClientError as exc:
+                logger.debug(f"[OK-WW] 同步任务策略配置({tid})跳过: {exc.message}")
+
     async def _probe_strict_login(self, client: OKWWClient) -> OKWWLoginStatus:
         """Query strict /api/cloudgame/login/status (falls back to /api/cloudgame/status only on 404)."""
         try:
@@ -606,6 +621,7 @@ class OKWWSessionManager:
                     return
 
             await self._close_browser_for_profile_switch(client)
+            await self._ensure_tasks_policy_safely(client, tasks_to_run)
             try:
                 if single_task_name:
                     ok, msg = await client.run_single_task(
@@ -711,6 +727,7 @@ class OKWWSessionManager:
                         return
 
                     await self._close_browser_for_profile_switch(client)
+                    await self._ensure_tasks_policy_safely(client, _tasks)
                     try:
                         ok, start_msg = await client.run_tasks(
                             _tasks,
