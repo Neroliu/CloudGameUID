@@ -281,26 +281,31 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(okww_init.parse_single_task_args("刷4C1"), ("FarmEchoTask", "1"))
             self.assertEqual(okww_init.resolve_allowed_task_name("每日任务"), "DailyTask")
             self.assertEqual(okww_init.resolve_allowed_task_name("副本/大世界刷4C"), "FarmEchoTask")
+            self.assertEqual(okww_init.resolve_allowed_task_name("噩梦巢穴"), "NightmareNestTask")
             self.assertEqual(okww_init.resolve_allowed_task_name("刷共鸣者材料"), "CultivationTask")
             self.assertEqual(okww_init.resolve_allowed_task_name("2"), "FarmEchoTask")
+            self.assertEqual(okww_init.resolve_allowed_task_name("3"), "NightmareNestTask")
+            self.assertEqual(okww_init.resolve_allowed_task_name("4"), "CultivationTask")
             self.assertIsNone(okww_init.resolve_allowed_task_name("无音区"))
             # Supports customized trigger in WebConsole (e.g. "ww")
             self.assertEqual(okww_init.parse_okww_command("ww运行", "ww"), (True, "run", ""))
 
-            # Tasks list only exposes the 3 allowed tasks (DailyTask / FarmEchoTask / CultivationTask)
+            # Tasks list only exposes the 4 allowed tasks (DailyTask / FarmEchoTask / NightmareNestTask / CultivationTask)
             tasks_text = okww_init.format_tasks_list_text(
                 [
                     {"index": 1, "kind": "onetime", "class_name": "DailyTask", "name": "📅 每日任务", "config_count": 8},
                     {"index": 2, "kind": "onetime", "class_name": "TacetTask", "name": "无音区", "config_count": 3},
                     {"index": 3, "kind": "onetime", "class_name": "FarmEchoTask", "name": "🌀 副本/大世界刷4C声骸", "config_count": 12},
-                    {"index": 4, "kind": "onetime", "class_name": "CultivationTask", "name": "刷共鸣者材料", "config_count": 2},
+                    {"index": 4, "kind": "onetime", "class_name": "NightmareNestTask", "name": "🌙 噩梦巢穴任务", "config_count": 2},
+                    {"index": 5, "kind": "onetime", "class_name": "CultivationTask", "name": "刷共鸣者材料", "config_count": 2},
                     {"index": 1, "kind": "trigger", "class_name": "AutoCombatTask", "name": "⚔️ Auto Combat", "config_count": 2},
                 ],
                 "okww",
             )
             self.assertIn("1. [单次] 📅 每日任务 (DailyTask) · 8项配置", tasks_text)
             self.assertIn("2. [单次] 🌀 副本/大世界刷4C声骸 (FarmEchoTask) · 12项配置", tasks_text)
-            self.assertIn("3. [单次] 刷共鸣者材料 (CultivationTask) · 2项配置", tasks_text)
+            self.assertIn("3. [单次] 🌙 噩梦巢穴任务 (NightmareNestTask) · 2项配置", tasks_text)
+            self.assertIn("4. [单次] 刷共鸣者材料 (CultivationTask) · 2项配置", tasks_text)
             self.assertNotIn("TacetTask", tasks_text)
             self.assertNotIn("AutoCombatTask", tasks_text)
 
@@ -404,4 +409,4 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
             for act, arg in (("task_config", "无音区"), ("single", "无音区"), ("set_tasks", "日常,无音区")):
                 sent_messages.clear()
                 await okww_init.handle_okww_command(fake_bot, normal_ev, act, arg)
-                self.assertIn("仅开放以下 3 个任务", sent_messages[0], f"{act} should reject non-allowed task")
+                self.assertIn("仅开放以下 4 个任务", sent_messages[0], f"{act} should reject non-allowed task")

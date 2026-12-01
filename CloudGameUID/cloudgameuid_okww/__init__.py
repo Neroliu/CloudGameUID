@@ -62,6 +62,7 @@ _AUTO_DAILY_HOUR, _AUTO_DAILY_MINUTE = get_okww_auto_daily_time()
 ALLOWED_TASK_ORDER: tuple[str, ...] = (
     "DailyTask",
     "FarmEchoTask",
+    "NightmareNestTask",
     "CultivationTask",
 )
 ALLOWED_TASK_SET: frozenset[str] = frozenset(ALLOWED_TASK_ORDER)
@@ -69,6 +70,7 @@ ALLOWED_TASK_SET: frozenset[str] = frozenset(ALLOWED_TASK_ORDER)
 TASK_DISPLAY_NAMES_ZH: dict[str, str] = {
     "DailyTask": "每日任务",
     "FarmEchoTask": "副本/大世界刷4C",
+    "NightmareNestTask": "噩梦巢穴任务",
     "CultivationTask": "刷共鸣者材料",
 }
 
@@ -102,6 +104,15 @@ SINGLE_TASK_ALIASES: dict[str, str] = {
     "声骸": "FarmEchoTask",
     "echo": "FarmEchoTask",
     "farmechotask": "FarmEchoTask",
+    "噩梦": "NightmareNestTask",
+    "噩梦巢穴": "NightmareNestTask",
+    "噩梦巢穴任务": "NightmareNestTask",
+    "梦魇": "NightmareNestTask",
+    "梦魇巢穴": "NightmareNestTask",
+    "梦魇巢穴任务": "NightmareNestTask",
+    "梦魇残象": "NightmareNestTask",
+    "nightmare": "NightmareNestTask",
+    "nightmarenesttask": "NightmareNestTask",
     "养成": "CultivationTask",
     "培养": "CultivationTask",
     "刷共鸣者材料": "CultivationTask",
@@ -647,8 +658,8 @@ def _format_help(cmd: str) -> str:
             f"• {cmd}用户列表[全部]：查看已绑定账号、登录态、任务与自动每日状态（主人可查全部）",
             f"• {cmd}切换<序号/别名> / {cmd}解绑<序号/别名>：切换当前账号或解除绑定",
             f"• {cmd}运行[序号/别名]：执行每日任务，完成后自动 @ 推送结果",
-            f"• {cmd}单任务<任务名>[序号/别名]：执行单个任务（开放：每日任务 / 副本/大世界刷4C / 刷共鸣者材料）",
-            f"• {cmd}任务列表：查看当前开放的任务列表（每日任务 / 副本/大世界刷4C / 刷共鸣者材料）",
+            f"• {cmd}单任务<任务名>[序号/别名]：执行单个任务（开放：每日任务 / 副本/大世界刷4C / 噩梦巢穴任务 / 刷共鸣者材料）",
+            f"• {cmd}任务列表：查看当前开放的任务列表（每日任务 / 副本/大世界刷4C / 噩梦巢穴任务 / 刷共鸣者材料）",
             f"• {cmd}任务配置[任务名/序号]：查看任务中文配置项与当前值（默认每日任务；任务完成后退出已锁定开启）",
             f"• {cmd}修改配置 [任务] <序号/项名> <值>：修改任务配置项（例：{cmd}修改配置 2 3 / {cmd}修改配置 刷4C 1 2）",
             f"• {cmd}开启[任务] <序号/项名> / {cmd}关闭[任务] <序号/项名>：快捷开关任务布尔选项（默认每日任务）",
@@ -856,7 +867,7 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
                 resolved = resolve_allowed_task_name(item, allow_index=True)
                 if resolved is None:
                     await bot.send(
-                        f"❌ 不支持的任务「{item}」。\n当前仅开放以下 3 个任务：{_allowed_tasks_hint()}"
+                        f"❌ 不支持的任务「{item}」。\n当前仅开放以下 4 个任务：{_allowed_tasks_hint()}"
                     )
                     return
                 if resolved not in parsed_tasks:
@@ -978,7 +989,7 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
                 task_id = resolve_allowed_task_name(raw_task, allow_index=True)
                 if task_id is None:
                     await bot.send(
-                        f"❌ 当前仅开放以下 3 个任务的配置：{_allowed_tasks_hint()}"
+                        f"❌ 当前仅开放以下 4 个任务的配置：{_allowed_tasks_hint()}"
                     )
                     return
             else:
@@ -1006,7 +1017,7 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
                 resolved_task = resolve_allowed_task_name(parts[0], allow_index=True)
                 if resolved_task is None:
                     await bot.send(
-                        f"❌ 不支持的任务「{parts[0]}」。\n当前仅开放以下 3 个任务：{_allowed_tasks_hint()}"
+                        f"❌ 不支持的任务「{parts[0]}」。\n当前仅开放以下 4 个任务：{_allowed_tasks_hint()}"
                     )
                     return
                 task_id, field_sel = resolved_task, parts[1].strip()
@@ -1050,7 +1061,7 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
             task_id = resolve_allowed_task_name(raw_task_id, allow_index=True)
             if task_id is None:
                 await bot.send(
-                    f"❌ 不支持的任务「{raw_task_id}」。\n当前仅开放以下 3 个任务：{_allowed_tasks_hint()}"
+                    f"❌ 不支持的任务「{raw_task_id}」。\n当前仅开放以下 4 个任务：{_allowed_tasks_hint()}"
                 )
                 return
             detail = await client.ensure_task_config_policy(task_id)
@@ -1090,7 +1101,7 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
                 task_id = resolve_allowed_task_name(rest.strip(), allow_index=True)
                 if task_id is None:
                     await bot.send(
-                        f"❌ 不支持的任务「{rest.strip()}」。\n当前仅开放以下 3 个任务：{_allowed_tasks_hint()}"
+                        f"❌ 不支持的任务「{rest.strip()}」。\n当前仅开放以下 4 个任务：{_allowed_tasks_hint()}"
                     )
                     return
             else:
@@ -1250,13 +1261,13 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
             if not raw_task_name:
                 await bot.send(
                     f"用法：{cmd}单任务<任务名>[序号/别名]（例：{cmd}单任务刷4C / {cmd}单任务DailyTask）\n"
-                    f"当前仅开放以下 3 个任务：{_allowed_tasks_hint()}"
+                    f"当前仅开放以下 4 个任务：{_allowed_tasks_hint()}"
                 )
                 return
             task_name = resolve_allowed_task_name(raw_task_name, allow_index=True)
             if task_name is None:
                 await bot.send(
-                    f"❌ 不支持的单任务「{raw_task_name}」。\n当前仅开放以下 3 个任务：{_allowed_tasks_hint()}"
+                    f"❌ 不支持的单任务「{raw_task_name}」。\n当前仅开放以下 4 个任务：{_allowed_tasks_hint()}"
                 )
                 return
             reply = await _SESSION_MANAGER.start_task(
