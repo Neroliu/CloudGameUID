@@ -384,17 +384,46 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
                 async def update_task_config(self, task_id, patch):
                     raise AssertionError(f"Should not update locked option: {patch}")
 
+                async def get_screenshot(self):
+                    return b"\xff\xd8SHOT"
+
             okww_init._build_client = lambda: _DummyClient()
             okww_init._BINDING_STORE.bind_account("20001", "大号", "okww_20001_大号", session_valid=True)
 
             fake_bot = _FakeBot()
             normal_ev = _FakeEvent(user_id="20001", user_pm=6)
+            other_ev = _FakeEvent(user_id="20002", user_pm=6)
 
-            for restricted_action in ("enter_game", "restart_browser", "stop_browser", "screenshot", "logs", "configs"):
+            for restricted_action in ("enter_game", "restart_browser", "stop_browser", "logs", "configs"):
                 sent_messages.clear()
                 await okww_init.handle_okww_command(fake_bot, normal_ev, restricted_action, "")
                 self.assertEqual(len(sent_messages), 1, f"{restricted_action} should reply once")
                 self.assertIn("仅 Bot 主人", sent_messages[0], f"{restricted_action} must be owner-only")
+
+            # Screenshot: denied when idle, allowed for the user currently running a task, denied for others
+            sent_messages.clear()
+            await okww_init.handle_okww_command(fake_bot, normal_ev, "screenshot", "")
+            self.assertIn("仅 Bot 主人或当前正在执行任务的用户", sent_messages[0])
+
+            okww_session_mod = loaded["CloudGameUID/cloudgameuid_okww/session.py"]
+            okww_init._SESSION_MANAGER._active = okww_session_mod.OKWWActiveSession(
+                session_type="task",
+                user_id="20001",
+                alias="大号",
+                account_tag="okww_20001_大号",
+                send=None,
+                cmd_prefix="okww",
+            )
+            try:
+                sent_messages.clear()
+                await okww_init.handle_okww_command(fake_bot, normal_ev, "screenshot", "")
+                self.assertEqual(sent_messages, [b"\xff\xd8SHOT"])
+
+                sent_messages.clear()
+                await okww_init.handle_okww_command(fake_bot, other_ev, "screenshot", "")
+                self.assertIn("仅 Bot 主人或当前正在执行任务的用户", sent_messages[0])
+            finally:
+                okww_init._SESSION_MANAGER._active = None
 
             # Locked Exit After Task cannot be disabled via okww关闭 or okww修改配置
             sent_messages.clear()

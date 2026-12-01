@@ -668,8 +668,9 @@ def _format_help(cmd: str) -> str:
             f"• {cmd}开启自动每日[序号/别名]：开启每天 {hour:02d}:{minute:02d} 按共享队列自动每日",
             f"• {cmd}关闭自动每日[序号/别名] / {cmd}自动每日列表：关闭或查看自动每日队列",
             f"• {cmd}状态 / {cmd}停止 / {cmd}取消排队：查看状态、停止任务或取消排队（主人可跨游戏强停任意任务）",
+            f"• {cmd}截图：查看当前实时画面（仅主人或当前正在执行任务的用户可用）",
             f"• {cmd}测试：检测 OK-WW 服务端连通性",
-            f"• [仅主人] {cmd}进入游戏 / {cmd}重启浏览器 / {cmd}关闭浏览器 / {cmd}截图：云游戏浏览器控制",
+            f"• [仅主人] {cmd}进入游戏 / {cmd}重启浏览器 / {cmd}关闭浏览器：云游戏浏览器控制",
             f"• [仅主人] {cmd}日志[条数] / {cmd}配置[名]：查看服务端日志与原生配置",
         ]
     )
@@ -1162,8 +1163,20 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
             return
 
         if action == "screenshot":
-            if not is_bot_owner(user_pm):
-                await bot.send("❌ 仅 Bot 主人可使用 OK-WW 浏览器截图指令。")
+            active_sess = _SESSION_MANAGER.active_session
+            active_entry = GLOBAL_COORDINATOR.active_entry
+            is_running_owner = (
+                active_sess is not None
+                and active_sess.user_id == user_id
+                and active_sess.session_type in {"task", "single"}
+            ) or (
+                active_entry is not None
+                and active_entry.game_id == GAME_ID
+                and active_entry.user_id == user_id
+                and active_entry.session_type in {"task", "single"}
+            )
+            if not is_bot_owner(user_pm) and not is_running_owner:
+                await bot.send("❌ 仅 Bot 主人或当前正在执行任务的用户可使用 OK-WW 截图指令。")
                 return
             image_bytes = await client.get_screenshot()
             await bot.send(image_bytes)
