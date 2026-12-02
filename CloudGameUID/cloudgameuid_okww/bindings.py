@@ -84,7 +84,20 @@ class OKWWBindingStore:
             payload["tag_seq"] = 0
         if not isinstance(payload.get("retired_tags"), list):
             payload["retired_tags"] = []
+        if not isinstance(payload.get("daily_additional_customized"), bool):
+            payload["daily_additional_customized"] = False
         return payload
+
+    def is_daily_additional_customized(self) -> bool:
+        with self._lock:
+            payload = self._read_raw()
+            return bool(payload.get("daily_additional_customized", False))
+
+    def set_daily_additional_customized(self, customized: bool) -> None:
+        with self._lock:
+            payload = self._read_raw()
+            payload["daily_additional_customized"] = bool(customized)
+            self._write_raw(payload)
 
     def _write_raw(self, payload: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

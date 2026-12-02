@@ -395,6 +395,26 @@ async def _resolve_auto_daily_sender(_user_id: str, account: BoundAccount) -> Se
     return None
 
 
+_SRA_AUTO_DAILY_JOB_ID = "cloudgameuid_sra_auto_daily"
+_SCHEDULED_SRA_TIME: tuple[int, int] = (_AUTO_DAILY_HOUR, _AUTO_DAILY_MINUTE)
+
+
+def sync_sra_auto_daily_schedule() -> tuple[int, int]:
+    """Keep APScheduler trigger aligned with SRAAutoDailyTime in WebConsole config."""
+    global _SCHEDULED_SRA_TIME
+    hour, minute = get_sra_auto_daily_time()
+    if (hour, minute) != _SCHEDULED_SRA_TIME:
+        reschedule = getattr(scheduler, "reschedule_job", None)
+        if callable(reschedule):
+            with suppress(Exception):
+                reschedule(_SRA_AUTO_DAILY_JOB_ID, trigger="cron", hour=hour, minute=minute)
+                logger.info(
+                    f"[SRA] 已同步更新自动每日定时计划为每天 {hour:02d}:{minute:02d}"
+                )
+        _SCHEDULED_SRA_TIME = (hour, minute)
+    return hour, minute
+
+
 async def run_scheduled_auto_daily() -> list[str]:
     logger.info("[SRA] 开始将定时自动每日账号推入全局共享队列")
     try:
@@ -402,7 +422,7 @@ async def run_scheduled_auto_daily() -> list[str]:
     except SRAClientError as exc:
         logger.warning(f"[SRA] 跳过定时自动每日: {exc.message}")
         return [f"❌ {exc.message}"]
-    return await _SESSION_MANAGER.enqueue_auto_daily_queue(
+    summaries = await _SESSION_MANAGER.enqueue_auto_daily_queue(
         client,
         template_config=get_sra_template_config(),
         cmd_prefix=_cmd_prefix(),
@@ -411,10 +431,19 @@ async def run_scheduled_auto_daily() -> list[str]:
         send_resolver=_resolve_auto_daily_sender,
         task_timeout=get_sra_task_timeout_seconds(),
     )
+    logger.info("[SRA] 定时自动每日入队结果: " + " | ".join(summaries))
+    return summaries
 
 
-@scheduler.scheduled_job("cron", hour=_AUTO_DAILY_HOUR, minute=_AUTO_DAILY_MINUTE)
-async def sra_auto_daily_job() -> None:
+@scheduler.scheduled_job(
+    "cron",
+    hour=_AUTO_DAILY_HOUR,
+    minute=_AUTO_DAILY_MINUTE,
+    id=_SRA_AUTO_DAILY_JOB_ID,
+    name="cloudgameuid_sra_auto_daily_job",
+    misfire_grace_time=300,
+)
+async def cloudgameuid_sra_auto_daily_job() -> None:
     await run_scheduled_auto_daily()
 
 
@@ -614,8 +643,8 @@ async def handle_sra_command(bot: Bot, ev: Event, action: str, rest: str) -> Non
         return
 
     if action == "auto_daily_list":
+        hour, minute = sync_sra_auto_daily_schedule()
         queue = _BINDING_STORE.list_auto_daily_queue(only_valid_cookie=False)
-        hour, minute = get_sra_auto_daily_time()
         if not queue:
             await bot.send(f"📭 当前 SRA 自动每日队列为空（每天 {hour:02d}:{minute:02d} 入队执行）。")
             return
@@ -657,7 +686,7 @@ async def handle_sra_command(bot: Bot, ev: Event, action: str, rest: str) -> Non
             target, _ = _BINDING_STORE.set_auto_daily(user_id, account.alias, enabled=True)
             assert target is not None
             await _register_auto_daily_subscribe(ev, target)
-            hour, minute = get_sra_auto_daily_time()
+            hour, minute = sync_sra_auto_daily_schedule()
             pos = next(
                 (
                     i

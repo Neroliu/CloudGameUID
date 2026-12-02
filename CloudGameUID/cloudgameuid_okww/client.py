@@ -813,11 +813,13 @@ class OKWWClient:
         *,
         detail: dict[str, Any] | None = None,
         force_daily_defaults: bool = False,
+        allow_default_additional_upgrade: bool = True,
     ) -> dict[str, Any]:
         """Enforce CloudGameUID OK-WW task policy:
         - `Exit After Task` is always enabled and locked on tasks that expose it.
         - `DailyTask` defaults `Additional Tasks to Run After Daily Task` to
-          `["Auto Farm all Nightmare Nest"]` on initial setup or reset.
+          `["Auto Farm all Nightmare Nest"]` unless explicitly customized via Bot
+          (or forced on reset).
         """
         current = detail if isinstance(detail, dict) else await self.get_task_config(task_id)
         cls_name = str(current.get("class_name") or task_id).strip()
@@ -834,8 +836,12 @@ class OKWWClient:
         if cls_name == DAILY_TASK_ID and DAILY_ADDITIONAL_TASKS_KEY in by_key:
             add_field = by_key[DAILY_ADDITIONAL_TASKS_KEY]
             cur_add = add_field.get("value")
-            if force_daily_defaults or (
-                exit_was_disabled and cur_add == _UPSTREAM_DAILY_ADDITIONAL_TASKS_DEFAULT
+            cur_list = list(cur_add) if isinstance(cur_add, list) else []
+            if force_daily_defaults:
+                if cur_list != DEFAULT_DAILY_ADDITIONAL_TASKS:
+                    patch[DAILY_ADDITIONAL_TASKS_KEY] = list(DEFAULT_DAILY_ADDITIONAL_TASKS)
+            elif allow_default_additional_upgrade and (
+                not cur_list or cur_list == _UPSTREAM_DAILY_ADDITIONAL_TASKS_DEFAULT
             ):
                 patch[DAILY_ADDITIONAL_TASKS_KEY] = list(DEFAULT_DAILY_ADDITIONAL_TASKS)
 

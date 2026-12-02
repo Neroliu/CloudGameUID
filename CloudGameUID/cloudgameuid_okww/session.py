@@ -167,6 +167,9 @@ class OKWWSessionManager:
         ensure_fn = getattr(client, "ensure_task_config_policy", None)
         if not callable(ensure_fn):
             return
+        customized = bool(
+            getattr(self.bindings, "is_daily_additional_customized", lambda: False)()
+        )
         seen: set[str] = set()
         for task_id in tasks:
             tid = str(task_id or "").strip()
@@ -174,9 +177,26 @@ class OKWWSessionManager:
                 continue
             seen.add(tid)
             try:
-                await ensure_fn(tid)
+                try:
+                    detail = await ensure_fn(
+                        tid,
+                        allow_default_additional_upgrade=not customized,
+                    )
+                except TypeError:
+                    detail = await ensure_fn(tid)
+                if tid == "DailyTask" and isinstance(detail, dict):
+                    fields = {
+                        str(f.get("key") or ""): f.get("value")
+                        for f in (detail.get("fields") or [])
+                        if isinstance(f, dict)
+                    }
+                    logger.info(
+                        f"[OK-WW] 任务策略同步完成(DailyTask): "
+                        f"exit_after={fields.get('Exit After Task')}, "
+                        f"additional={fields.get('Additional Tasks to Run After Daily Task')}"
+                    )
             except OKWWClientError as exc:
-                logger.debug(f"[OK-WW] 同步任务策略配置({tid})跳过: {exc.message}")
+                logger.warning(f"[OK-WW] 同步任务策略配置({tid})失败: {exc.message}")
 
     async def _probe_strict_login(self, client: OKWWClient) -> OKWWLoginStatus:
         """Query strict /api/cloudgame/login/status (falls back to /api/cloudgame/status only on 404)."""

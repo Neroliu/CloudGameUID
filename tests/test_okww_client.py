@@ -236,6 +236,46 @@ class OKWWClientTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(reset_data["fields"][1]["value"])
 
+        # Even if Exit After Task was ALREADY True while Additional Tasks was still upstream default,
+        # ensure_task_config_policy upgrades Additional Tasks to Auto Farm all Nightmare Nest unless customized
+        put_patches.clear()
+        already_exit_true_detail = {
+            "class_name": "DailyTask",
+            "name": "📅 每日任务",
+            "fields": [
+                {
+                    "key": "Additional Tasks to Run After Daily Task",
+                    "label": "每日任务后运行的附加任务",
+                    "kind": "multi_selection",
+                    "value": ["Check Weekly Garden"],
+                },
+                {
+                    "key": "Exit After Task",
+                    "label": "任务完成后退出",
+                    "kind": "boolean",
+                    "value": True,
+                },
+            ],
+        }
+        await client.ensure_task_config_policy(
+            "DailyTask",
+            detail=already_exit_true_detail,
+            allow_default_additional_upgrade=True,
+        )
+        self.assertEqual(
+            put_patches,
+            [{"Additional Tasks to Run After Daily Task": ["Auto Farm all Nightmare Nest"]}],
+        )
+
+        # Once explicitly customized via Bot, upstream/custom choice is preserved
+        put_patches.clear()
+        await client.ensure_task_config_policy(
+            "DailyTask",
+            detail=already_exit_true_detail,
+            allow_default_additional_upgrade=False,
+        )
+        self.assertEqual(put_patches, [])
+
     async def test_stepwise_login_apis_and_strict_logged_in_verdict(self):
         # Strict cloud status must NOT false-positive when logged_in is explicitly False
         st_false = self.mod.OKWWCloudStatus.from_payload(

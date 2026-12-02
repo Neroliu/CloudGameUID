@@ -37,6 +37,7 @@ from ..utils.sender import (
 )
 from .bindings import OKWWBindingStore, OKWWBoundAccount
 from .client import (
+    DAILY_ADDITIONAL_TASKS_KEY,
     DAILY_TASK_ID,
     LOCKED_TASK_FIELD_KEYS,
     OKWWClient,
@@ -721,6 +722,26 @@ async def _resolve_auto_daily_sender(_user_id: str, account: OKWWBoundAccount) -
     return None
 
 
+_OKWW_AUTO_DAILY_JOB_ID = "cloudgameuid_okww_auto_daily"
+_SCHEDULED_OKWW_TIME: tuple[int, int] = (_AUTO_DAILY_HOUR, _AUTO_DAILY_MINUTE)
+
+
+def sync_okww_auto_daily_schedule() -> tuple[int, int]:
+    """Keep APScheduler trigger aligned with OKWWAutoDailyTime in WebConsole config."""
+    global _SCHEDULED_OKWW_TIME
+    hour, minute = get_okww_auto_daily_time()
+    if (hour, minute) != _SCHEDULED_OKWW_TIME:
+        reschedule = getattr(scheduler, "reschedule_job", None)
+        if callable(reschedule):
+            with suppress(Exception):
+                reschedule(_OKWW_AUTO_DAILY_JOB_ID, trigger="cron", hour=hour, minute=minute)
+                logger.info(
+                    f"[OK-WW] 已同步更新自动每日定时计划为每天 {hour:02d}:{minute:02d}"
+                )
+        _SCHEDULED_OKWW_TIME = (hour, minute)
+    return hour, minute
+
+
 async def run_scheduled_auto_daily() -> list[str]:
     logger.info("[OK-WW] 开始将定时自动每日账号推入全局共享队列")
     try:
@@ -728,7 +749,7 @@ async def run_scheduled_auto_daily() -> list[str]:
     except OKWWClientError as exc:
         logger.warning(f"[OK-WW] 跳过定时自动每日: {exc.message}")
         return [f"❌ {exc.message}"]
-    return await _SESSION_MANAGER.enqueue_auto_daily_queue(
+    summaries = await _SESSION_MANAGER.enqueue_auto_daily_queue(
         client,
         default_tasks=get_okww_default_tasks(),
         cmd_prefix=_cmd_prefix(),
@@ -736,10 +757,19 @@ async def run_scheduled_auto_daily() -> list[str]:
         send_resolver=_resolve_auto_daily_sender,
         task_timeout=get_okww_task_timeout_seconds(),
     )
+    logger.info("[OK-WW] 定时自动每日入队结果: " + " | ".join(summaries))
+    return summaries
 
 
-@scheduler.scheduled_job("cron", hour=_AUTO_DAILY_HOUR, minute=_AUTO_DAILY_MINUTE)
-async def okww_auto_daily_job() -> None:
+@scheduler.scheduled_job(
+    "cron",
+    hour=_AUTO_DAILY_HOUR,
+    minute=_AUTO_DAILY_MINUTE,
+    id=_OKWW_AUTO_DAILY_JOB_ID,
+    name="cloudgameuid_okww_auto_daily_job",
+    misfire_grace_time=300,
+)
+async def cloudgameuid_okww_auto_daily_job() -> None:
     await run_scheduled_auto_daily()
 
 
@@ -891,8 +921,8 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
         return
 
     if action == "auto_daily_list":
+        hour, minute = sync_okww_auto_daily_schedule()
         queue = _BINDING_STORE.list_auto_daily_queue(only_valid_session=False)
-        hour, minute = get_okww_auto_daily_time()
         if not queue:
             await bot.send(f"📭 当前 OK-WW 自动每日队列为空（每天 {hour:02d}:{minute:02d} 入队执行）。")
             return
@@ -927,7 +957,7 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
             target, _ = _BINDING_STORE.set_auto_daily(user_id, account.alias, enabled=True)
             assert target is not None
             await _register_auto_daily_subscribe(ev, target)
-            hour, minute = get_okww_auto_daily_time()
+            hour, minute = sync_okww_auto_daily_schedule()
             pos = next(
                 (
                     i
@@ -995,7 +1025,13 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
                     return
             else:
                 task_id = DAILY_TASK_ID
-            detail = await client.ensure_task_config_policy(task_id)
+            try:
+                detail = await client.ensure_task_config_policy(
+                    task_id,
+                    allow_default_additional_upgrade=not _BINDING_STORE.is_daily_additional_customized(),
+                )
+            except TypeError:
+                detail = await client.ensure_task_config_policy(task_id)
             await bot.send(format_task_config_detail_text(detail, cmd, show_all=show_all))
             return
 
@@ -1084,6 +1120,10 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
                 str(detail.get("class_name") or task_id),
                 {field_key: parsed_val},
             )
+            if (str(detail.get("class_name") or task_id) == DAILY_TASK_ID) and (
+                field_key == DAILY_ADDITIONAL_TASKS_KEY
+            ):
+                _BINDING_STORE.set_daily_additional_customized(True)
             updated_fields = [f for f in (updated.get("fields") or []) if isinstance(f, dict)]
             new_field = next((f for f in updated_fields if f.get("key") == field.get("key")), field)
             label = str(new_field.get("label") or field.get("key") or "")
@@ -1108,6 +1148,8 @@ async def handle_okww_command(bot: Bot, ev: Event, action: str, rest: str) -> No
             else:
                 task_id = DAILY_TASK_ID
             msg, updated = await client.reset_task_config(task_id)
+            if task_id == DAILY_TASK_ID:
+                _BINDING_STORE.set_daily_additional_customized(False)
             tname = str(updated.get("name") or updated.get("class_name") or task_id)
             extra = "（已保持默认附加自动刷所有梦魇巢穴、任务完成后退出已锁定开启）" if task_id == DAILY_TASK_ID else "（任务完成后退出已锁定开启）"
             await bot.send(f"🔄 {msg or f'已重置任务配置：{tname}'}{extra}。")

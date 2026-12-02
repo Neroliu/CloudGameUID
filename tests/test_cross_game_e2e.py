@@ -205,9 +205,15 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
             def on_regex(self, *a, **kw):
                 return lambda fn: fn
 
+        scheduled_jobs = []
+
         class _DummySched:
             def scheduled_job(self, *a, **kw):
-                return lambda fn: fn
+                def _dec(fn):
+                    scheduled_jobs.append((fn.__name__, kw))
+                    return fn
+
+                return _dec
 
         class _DummyCfgField:
             def __init__(self, title, desc, data):
@@ -266,11 +272,23 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
                     "CloudGameUID/cloudgameuid_okww/login_web.py",
                     "CloudGameUID/cloudgameuid_okww/session.py",
                     "CloudGameUID/cloudgameuid_okww/__init__.py",
+                    "CloudGameUID/cloudgameuid_sra/bindings.py",
+                    "CloudGameUID/cloudgameuid_sra/client.py",
+                    "CloudGameUID/cloudgameuid_sra/session.py",
+                    "CloudGameUID/cloudgameuid_sra/__init__.py",
                 ],
                 stubs,
             )
             cg_init = loaded["CloudGameUID/cloudgameuid_core/__init__.py"]
             okww_init = loaded["CloudGameUID/cloudgameuid_okww/__init__.py"]
+
+            # Verify cron job names/IDs are unique and never collide with StarRailUID's `sra_auto_daily_job`
+            job_names = {name for name, _ in scheduled_jobs}
+            job_ids = {kw.get("id") for _, kw in scheduled_jobs}
+            self.assertIn("cloudgameuid_okww_auto_daily_job", job_names)
+            self.assertIn("cloudgameuid_sra_auto_daily_job", job_names)
+            self.assertNotIn("sra_auto_daily_job", job_names)
+            self.assertEqual(job_ids, {"cloudgameuid_okww_auto_daily", "cloudgameuid_sra_auto_daily"})
 
             self.assertEqual(cg_init.parse_cg_command("cg队列", "cg"), (True, "queue", ""))
             self.assertEqual(cg_init.parse_cg_command("cg强停", "cg"), (True, "stop", ""))
