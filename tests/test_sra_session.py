@@ -54,7 +54,7 @@ class _FakeSRAClient:
         return True, "killed"
 
     async def get_logs(self, count=20):
-        return list(self.logs)
+        return list(self.logs[-count:]) if count > 0 else list(self.logs)
 
     async def get_cloudgame_qrcode(self):
         if self.qr_bytes is None:
@@ -219,3 +219,152 @@ class SRASessionTests(unittest.IsolatedAsyncioTestCase):
             help_text = sra_init._format_help("sra")
             self.assertIn("sra运行", help_text)
             self.assertNotIn("srsra", help_text)
+
+    async def test_extract_new_logs_and_no_false_login_expiry_with_stale_qr(self):
+        # Exact reproduction of the 08:40:26 incident: baseline has 20 lines, latest has 25 lines
+        # with only 3 new lines appended (so baseline sits at latest[2:22], NOT a prefix of latest!)
+        history = [f"00:38:{i:02d} | INFO | line-{i}" for i in range(30)]
+        history[20] = "00:38:04 | INFO | 打开二维码登录界面..."
+        history[21] = "00:38:05 | INFO | 请在 180 秒内使用米游社 App 扫描二维码登录"
+        baseline_20 = history[-20:]
+        latest_25 = (history + ["08:40:26 | INFO | TaskManager thread started", "08:40:26 | INFO | 当前配置：sra_1_a", "08:40:31 | INFO | 使用扫码登录云游戏"])[-25:]
+        extracted = self.session_mod.extract_new_logs(baseline_20, latest_25)
+        self.assertEqual(
+            extracted,
+            [
+                "08:40:26 | INFO | TaskManager thread started",
+                "08:40:26 | INFO | 当前配置：sra_1_a",
+                "08:40:31 | INFO | 使用扫码登录云游戏",
+            ],
+        )
+
+        # End-to-end session test: stale QR PNG + stale QR logs MUST NOT trigger false expiry
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = self.bindings_mod.SRABindingStore(Path(tmpdir) / "sra_bindings.json")
+            store.bind_account("340370108", "账号1", "sra_340370108_账号1", cookie_valid=True)
+            coord = self.coord_mod.CloudTaskCoordinator()
+            mgr = self.session_mod.SRASessionManager(store, coordinator=coord)
+
+            client = _FakeSRAClient(self.client_mod.SRATaskStatus, self.client_mod.SRAQRCode)
+            client.qr_bytes = b"STALE-QR-003805"
+            client.logs = list(history)
+            poll_step = 0
+
+            async def _status_with_progress():
+                nonlocal poll_step
+                poll_step += 1
+                if poll_step == 1:
+                    return self.client_mod.SRATaskStatus(status="idle")
+                if poll_step == 2:
+                    client.logs.extend([
+                        "08:40:26 | INFO | TaskManager thread started",
+                        "08:40:26 | INFO | 当前配置：sra_340370108_账号1",
+                        "08:40:31 | INFO | 使用扫码登录云游戏",
+                    ])
+                    return self.client_mod.SRATaskStatus(status="running", unit="StartGameTask")
+                if poll_step == 3:
+                    client.logs.extend([
+                        "08:40:56 | INFO | 已恢复账号 sra_340370108_账号1 的登录态（17 个 Cookie）",
+                        "08:40:58 | INFO | 检测到已登录状态",
+                        "08:41:30 | INFO | 已保存账号 sra_340370108_账号1 的登录态",
+                        "08:41:30 | INFO | 登录成功",
+                    ])
+                    return self.client_mod.SRATaskStatus(status="running", unit="TrailblazePowerTask")
+                return self.client_mod.SRATaskStatus(status="completed")
+
+            client.get_task_status = _status_with_progress
+            pushed = []
+
+            async def _send(p):
+                pushed.append(p)
+
+            sender = self.sender_mod.SessionSender(_send, user_id="340370108", is_group=True)
+            reply = await mgr.start_task(
+                client,
+                user_id="340370108",
+                user_pm=6,
+                selector=None,
+                template_config="Default",
+                send=sender,
+                cmd_prefix="sra",
+                poll_interval=0.01,
+                qr_poll_interval=0.01,
+            )
+            self.assertIn("已启动 SRA 每日任务", reply)
+            for _ in range(80):
+                if coord.active_entry is None:
+                    break
+                await asyncio.sleep(0.01)
+
+            # Zero false expiry alerts and zero stale QR images sent
+            self.assertFalse(any(p == b"STALE-QR-003805" for p in pushed))
+            self.assertFalse(
+                any(
+                    isinstance(p, list) and len(p) > 1 and "已失效" in str(p[1].get("data", ""))
+                    for p in pushed
+                )
+            )
+            self.assertTrue(
+                any(
+                    isinstance(p, list) and len(p) > 1 and "执行完成" in str(p[1].get("data", ""))
+                    for p in pushed
+                )
+            )
+
+    async def test_real_cookie_expiry_still_pushes_new_renewal_qr(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = self.bindings_mod.SRABindingStore(Path(tmpdir) / "sra_bindings.json")
+            store.bind_account("340370108", "账号1", "sra_340370108_账号1", cookie_valid=True)
+            coord = self.coord_mod.CloudTaskCoordinator()
+            mgr = self.session_mod.SRASessionManager(store, coordinator=coord)
+
+            client = _FakeSRAClient(self.client_mod.SRATaskStatus, self.client_mod.SRAQRCode)
+            client.qr_bytes = b"OLD-QR"
+            client.logs = ["00:01:00 | INFO | prev task done"]
+            poll_step = 0
+
+            async def _status_with_expiry():
+                nonlocal poll_step
+                poll_step += 1
+                if poll_step == 1:
+                    return self.client_mod.SRATaskStatus(status="idle")
+                if poll_step == 2:
+                    client.logs.extend([
+                        "08:40:26 | INFO | 启动游戏任务开始",
+                        "08:40:35 | INFO | 打开二维码登录界面...",
+                        "08:40:36 | INFO | 请在 180 秒内使用米游社 App 扫描二维码登录",
+                    ])
+                    client.qr_bytes = b"FRESH-RENEWAL-QR"
+                    return self.client_mod.SRATaskStatus(status="running", unit="StartGameTask")
+                return self.client_mod.SRATaskStatus(status="completed")
+
+            client.get_task_status = _status_with_expiry
+            pushed = []
+
+            async def _send(p):
+                pushed.append(p)
+
+            sender = self.sender_mod.SessionSender(_send, user_id="340370108", is_group=True)
+            await mgr.start_task(
+                client,
+                user_id="340370108",
+                user_pm=6,
+                selector=None,
+                template_config="Default",
+                send=sender,
+                cmd_prefix="sra",
+                poll_interval=0.01,
+                qr_poll_interval=0.01,
+            )
+            for _ in range(80):
+                if coord.active_entry is None:
+                    break
+                await asyncio.sleep(0.01)
+
+            self.assertIn(b"FRESH-RENEWAL-QR", pushed)
+            self.assertTrue(
+                any(
+                    isinstance(p, list) and len(p) > 1 and "登录态已失效" in str(p[1].get("data", ""))
+                    for p in pushed
+                )
+            )

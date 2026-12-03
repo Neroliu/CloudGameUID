@@ -30,7 +30,7 @@ _QR_TRIGGER_KEYWORDS = (
     "二维码已更新",
 )
 _QR_SCANNED_KEYWORDS = ("扫码登录成功",)
-_COOKIE_SAVED_KEYWORDS = ("已保存账号", "检测到已登录状态")
+_COOKIE_SAVED_KEYWORDS = ("已保存账号", "检测到已登录状态", "登录成功")
 _COOKIE_MISSING_KEYWORDS = ("尚未保存登录态",)
 _LOGIN_FAILURE_KEYWORDS = (
     "登录失败",
@@ -63,7 +63,15 @@ def extract_new_logs(baseline: list[str], latest: list[str]) -> list[str]:
         return []
     if not baseline:
         return latest
-    max_overlap = min(len(baseline), len(latest))
+    base_len = len(baseline)
+    latest_len = len(latest)
+    # Handle when `latest` fetched a larger window than `baseline` and still contains
+    # the entire `baseline` slice (e.g. only 0..N new lines appended since baseline).
+    if latest_len >= base_len:
+        for start in range(latest_len - base_len, -1, -1):
+            if latest[start : start + base_len] == baseline:
+                return latest[start + base_len :]
+    max_overlap = min(base_len, latest_len)
     for overlap in range(max_overlap, 0, -1):
         if baseline[-overlap:] == latest[:overlap]:
             return latest[overlap:]
@@ -197,7 +205,7 @@ class SRASessionManager:
         except SRAClientError:
             pass
         try:
-            logs = await client.get_logs(20)
+            logs = await client.get_logs(25)
         except SRAClientError:
             pass
         return qr_hash, logs
@@ -871,10 +879,18 @@ class SRASessionManager:
                 logger_tag="SRA",
             )
 
+        if session.cookie_saved:
+            return
+
         qr_logged = any(
             any(keyword in line for keyword in _QR_TRIGGER_KEYWORDS)
             for line in new_logs
         )
+
+        # For cookie-reuse sessions (task / single / login), NEVER claim login expired or push
+        # a renewal QR unless SRA actually logged opening a QR screen in THIS session's new logs.
+        if session.session_type != "qr_login" and not qr_logged and not session.qr_notified:
+            return
 
         qr: SRAQRCode | None = None
         try:
@@ -886,7 +902,11 @@ class SRASessionManager:
             return
         if qr.sha256 == session.last_sent_qr_hash:
             return
-        if qr.sha256 == session.baseline_qr_hash and not qr_logged:
+        if session.session_type != "qr_login":
+            # Never resend a stale QR PNG left on disk from an earlier session
+            if session.baseline_qr_hash is not None and qr.sha256 == session.baseline_qr_hash:
+                return
+        elif qr.sha256 == session.baseline_qr_hash and not qr_logged:
             return
 
         is_refresh = session.qr_notified
