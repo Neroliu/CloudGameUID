@@ -1,9 +1,11 @@
+from __future__ import annotations
+
 import math
 
 from gsuid_core.utils.plugins_config.gs_config import StringConfig
 
-from ..utils.resource.RESOURCE_PATH import CONFIG_PATH
 from .config_default import CONFIG_DEFAULT
+from ..utils.resource.RESOURCE_PATH import CONFIG_PATH
 
 cgconfig = StringConfig(
     "CloudGameUID",
@@ -13,11 +15,14 @@ cgconfig = StringConfig(
 
 
 def _get_positive_float(key: str, default: float, minimum: float) -> float:
-    raw = str(cgconfig.get_config(key).data).strip()
-    try:
+    raw = cgconfig.get_config(key).data
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         value = float(raw)
-    except ValueError:
-        return default
+    else:
+        try:
+            value = float(str(raw).strip())
+        except ValueError:
+            return default
     if not math.isfinite(value):
         return default
     return max(minimum, value)
@@ -25,7 +30,7 @@ def _get_positive_float(key: str, default: float, minimum: float) -> float:
 
 def _get_time_pair(key: str, default_hour: int, default_minute: int) -> tuple[int, int]:
     raw = cgconfig.get_config(key).data
-    if isinstance(raw, list) and len(raw) >= 2:
+    if isinstance(raw, (list, tuple)) and len(raw) >= 2:
         try:
             hour = int(str(raw[0]).strip())
             minute = int(str(raw[1]).strip())
@@ -113,12 +118,8 @@ def get_okww_login_qr() -> bool:
     return bool(cgconfig.get_config("OKWWLoginQR").data)
 
 
-def get_okww_tencent_word() -> bool:
-    return bool(cgconfig.get_config("OKWWTencentWord").data)
-
-
 def get_okww_login_ttl() -> float:
-    return _get_positive_float("OKWWLoginTTL", 300.0, 60.0)
+    return min(1800.0, _get_positive_float("OKWWLoginTTL", 300.0, 60.0))
 
 
 def get_okww_default_tasks() -> list[str]:

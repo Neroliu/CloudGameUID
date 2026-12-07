@@ -1,6 +1,6 @@
 import asyncio
-import tempfile
 from pathlib import Path
+import tempfile
 import unittest
 
 from tests.support import load_modules, stub_module
@@ -128,8 +128,9 @@ class OKWWSessionTests(unittest.IsolatedAsyncioTestCase):
             async def _send(p):
                 pushed.append(p)
 
-            sender = self.sender_mod.SessionSender(_send, user_id="20001", is_group=True)
-            reply = await mgr.start_web_login(
+            sender = self.sender_mod.SessionSender(_send, user_id="20001", is_group=False)
+            # Group chat login must be rejected
+            group_reply = await mgr.start_web_login(
                 client,
                 user_id="20001",
                 user_pm=6,
@@ -143,11 +144,44 @@ class OKWWSessionTests(unittest.IsolatedAsyncioTestCase):
                 bot_id="onebot",
                 poll_interval=0.01,
             )
+            self.assertIn("私聊", str(group_reply))
 
-            # Returned reply is a merged forward node containing /okww/i/<token>, and login_open was called
+            # Empty login_base_url must be rejected (no plaintext HTTP fallback)
+            empty_url_reply = await mgr.start_web_login(
+                client,
+                user_id="20001",
+                user_pm=6,
+                requested_alias="鸣潮大号",
+                send=sender,
+                cmd_prefix="okww",
+                login_base_url="",
+                login_ttl=300,
+                forward=True,
+                is_group=False,
+                bot_id="onebot",
+                poll_interval=0.01,
+            )
+            self.assertIn("OKWWLoginUrl", str(empty_url_reply))
+
+            reply = await mgr.start_web_login(
+                client,
+                user_id="20001",
+                user_pm=6,
+                requested_alias="鸣潮大号",
+                send=sender,
+                cmd_prefix="okww",
+                login_base_url="https://bot.example.com",
+                login_ttl=300,
+                forward=True,
+                is_group=False,
+                bot_id="qqguild",
+                poll_interval=0.01,
+            )
+
+            # Returned reply is a merged forward node containing /api/cloudgameuid/okww/i/<token>, and login_open was called
             self.assertEqual(client.login_open_called, 1)
             self.assertEqual(reply["type"], "node")
-            self.assertTrue(any("/okww/i/" in str(item) for item in reply["data"]))
+            self.assertTrue(any("/api/cloudgameuid/okww/i/" in str(item) for item in reply["data"]))
 
             for _ in range(50):
                 if coord.active_entry is None:
@@ -159,15 +193,8 @@ class OKWWSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(acc)
             self.assertEqual(acc.alias, "鸣潮大号")
             self.assertTrue(acc.session_valid)
-            # Success push @mentions 20001
-            self.assertTrue(
-                any(
-                    isinstance(m, list)
-                    and m[0] == {"type": "at", "data": "20001"}
-                    and "网页登录成功" in m[1]["data"]
-                    for m in pushed
-                )
-            )
+            # Success push delivered to private chat
+            self.assertTrue(any("网页登录成功" in str(m) for m in pushed))
 
     async def test_daily_task_completion_mentions_user_and_login_required_invalidates(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -274,7 +301,7 @@ class OKWWSessionTests(unittest.IsolatedAsyncioTestCase):
             async def _send(p):
                 pushed.append(p)
 
-            sender = self.sender_mod.SessionSender(_send, user_id="20001", is_group=True)
+            sender = self.sender_mod.SessionSender(_send, user_id="20001", is_group=False)
             reply = await mgr.start_web_login(
                 client,
                 user_id="20001",
@@ -285,8 +312,8 @@ class OKWWSessionTests(unittest.IsolatedAsyncioTestCase):
                 login_base_url="https://bot.example.com",
                 login_ttl=300,
                 forward=True,
-                is_group=True,
-                bot_id="onebot",
+                is_group=False,
+                bot_id="qqguild",
                 poll_interval=0.01,
             )
 
@@ -294,7 +321,7 @@ class OKWWSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(client.started_tags[-1], "okww_20001_账号1")
             # 2. Must send merged-forward web login link (not auto-succeed!)
             self.assertEqual(reply["type"], "node")
-            self.assertTrue(any("/okww/i/" in str(item) for item in reply["data"]))
+            self.assertTrue(any("/api/cloudgameuid/okww/i/" in str(item) for item in reply["data"]))
 
             # 3. Wait a couple polls: MUST NOT falsely auto-succeed on stale initial logged_in=True
             await asyncio.sleep(0.05)

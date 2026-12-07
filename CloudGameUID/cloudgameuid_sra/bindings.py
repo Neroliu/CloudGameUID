@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import datetime
 import json
@@ -64,18 +65,34 @@ class SRABindingStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = threading.RLock()
+        self._cache: dict[str, Any] | None = None
+        self._cache_mtime_ns: int | None = None
+
+    @staticmethod
+    def _empty_payload() -> dict[str, Any]:
+        return {"users": {}, "queue_seq": 0}
 
     def _read_raw(self) -> dict[str, Any]:
         if not self.path.is_file():
-            return {"users": {}, "queue_seq": 0}
+            self._cache = self._empty_payload()
+            self._cache_mtime_ns = None
+            return deepcopy(self._cache)
+        try:
+            mtime_ns = self.path.stat().st_mtime_ns
+        except OSError:
+            return self._empty_payload()
+        if self._cache is not None and self._cache_mtime_ns == mtime_ns:
+            return deepcopy(self._cache)
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return {"users": {}, "queue_seq": 0}
+            return self._empty_payload()
         if not isinstance(payload, dict) or not isinstance(payload.get("users"), dict):
-            return {"users": {}, "queue_seq": 0}
+            return self._empty_payload()
         if not isinstance(payload.get("queue_seq"), int):
             payload["queue_seq"] = 0
+        self._cache = deepcopy(payload)
+        self._cache_mtime_ns = mtime_ns
         return payload
 
     def _write_raw(self, payload: dict[str, Any]) -> None:
@@ -86,6 +103,11 @@ class SRABindingStore:
             encoding="utf-8",
         )
         tmp_path.replace(self.path)
+        self._cache = deepcopy(payload)
+        try:
+            self._cache_mtime_ns = self.path.stat().st_mtime_ns
+        except OSError:
+            self._cache_mtime_ns = None
 
     def _parse_user_entry(self, entry: Any) -> tuple[list[BoundAccount], str]:
         if not isinstance(entry, dict):

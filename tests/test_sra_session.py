@@ -1,6 +1,6 @@
 import asyncio
-import tempfile
 from pathlib import Path
+import tempfile
 import unittest
 
 from tests.support import load_modules, stub_module
@@ -138,11 +138,15 @@ class SRASessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_sra_command_parsing_without_sr_prefix(self):
         # Load parse_sra_command with minimal gsuid_core stubs
-        class _DummySV:
-            def __init__(self, *a, **kw):
-                pass
+        registered_svs = []
 
-            def on_regex(self, *a, **kw):
+        class _DummySV:
+            def __init__(self, name="", *a, **kw):
+                self.name = name
+                self.kw = kw
+
+            def on_regex(self, pattern, *a, **kw):
+                registered_svs.append((self.name, self.kw, pattern))
                 return lambda fn: fn
 
         class _DummySched:
@@ -161,8 +165,9 @@ class SRASessionTests(unittest.IsolatedAsyncioTestCase):
                 return _DummyCfgItem(self._default[key].data)
 
         class _DummyCfgField:
-            def __init__(self, title, desc, data):
+            def __init__(self, title, desc, data, **kw):
                 self.data = data
+                self.kw = kw
 
         httpx_stub = stub_module(
             "httpx",
@@ -172,24 +177,38 @@ class SRASessionTests(unittest.IsolatedAsyncioTestCase):
             RequestError=Exception,
         )
         with tempfile.TemporaryDirectory() as tmpdir:
+            def _fake_get_res_path(sub=None):
+                base = Path(tmpdir)
+                return base / sub if isinstance(sub, str) else base
+
+            deleted_subs = []
+
+            class _FakeSubscribe:
+                @staticmethod
+                async def delete_row(**kw):
+                    deleted_subs.append(kw)
+
             stubs = {
                 "httpx": httpx_stub,
                 "gsuid_core.aps": stub_module("gsuid_core.aps", scheduler=_DummySched()),
                 "gsuid_core.bot": stub_module("gsuid_core.bot", Bot=object),
                 "gsuid_core.models": stub_module("gsuid_core.models", Event=object),
                 "gsuid_core.subscribe": stub_module(
-                    "gsuid_core.subscribe", Subscribe=object, gs_subscribe=object()
+                    "gsuid_core.subscribe", Subscribe=_FakeSubscribe, gs_subscribe=object()
                 ),
                 "gsuid_core.sv": stub_module("gsuid_core.sv", SV=_DummySV),
                 "gsuid_core.data_store": stub_module(
-                    "gsuid_core.data_store", get_res_path=lambda: Path(tmpdir)
+                    "gsuid_core.data_store", get_res_path=_fake_get_res_path
                 ),
                 "gsuid_core.utils.plugins_config.models": stub_module(
                     "gsuid_core.utils.plugins_config.models",
                     GSC=object,
                     GsBoolConfig=_DummyCfgField,
+                    GsFloatConfig=_DummyCfgField,
+                    GsIntConfig=_DummyCfgField,
                     GsListStrConfig=_DummyCfgField,
                     GsStrConfig=_DummyCfgField,
+                    GsTimeRConfig=_DummyCfgField,
                 ),
                 "gsuid_core.utils.plugins_config.gs_config": stub_module(
                     "gsuid_core.utils.plugins_config.gs_config",
@@ -216,9 +235,82 @@ class SRASessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sra_init.parse_sra_command("sra扫码登录大号", "sra"), (True, "qr_login", "大号"))
             self.assertEqual(sra_init.parse_sra_command("sra运行", "sra"), (True, "run", ""))
             self.assertEqual(sra_init.parse_sra_command("srsra运行", "sra"), (False, "", ""))
+            self.assertEqual(sra_init.parse_sra_command("sra好用吗", "sra"), (False, "", ""))
             help_text = sra_init._format_help("sra")
             self.assertIn("sra运行", help_text)
             self.assertNotIn("srsra", help_text)
+
+            # Verify no catch-all regex and natural chat does not match any registered trigger
+            import re
+
+            for _, _, pattern in registered_svs:
+                self.assertNotIn(r"^(?P<raw>[\s\S]+)$", pattern)
+                self.assertIsNone(re.search(pattern, "你好世界"))
+                self.assertIsNone(re.search(pattern, "sra好用吗"))
+
+            # Verify owner-only gating for logs, configs, test; screenshot gating; single-task whitelist;
+            # QQ masking in auto_daily_list; subscribe cleanup on owner deleting other user's config.
+            sent = []
+
+            class _FakeBot:
+                async def send(self, msg):
+                    sent.append(msg)
+
+            class _FakeEvent:
+                def __init__(self, user_id="100000002", user_pm=6):
+                    self.user_id = user_id
+                    self.user_pm = user_pm
+                    self.bot_id = "onebot"
+                    self.group_id = "9001"
+                    self.user_type = "group"
+
+            class _DummyClient:
+                base_url = "http://127.0.0.1:5073"
+
+                async def list_configs(self):
+                    return ["Default", "sra_100000001_账号1"]
+
+                async def delete_config(self, name):
+                    return True
+
+                async def get_screenshot(self):
+                    return b"\x89PNGSHOT"
+
+            sra_init._build_client = _DummyClient
+            sra_init._BINDING_STORE.bind_account("100000001", "账号1", "sra_100000001_账号1", cookie_valid=True)
+            sra_init._BINDING_STORE.set_auto_daily("100000001", "账号1", enabled=True)
+
+            bot = _FakeBot()
+            normal_ev = _FakeEvent(user_id="100000002", user_pm=6)
+            owner_ev = _FakeEvent(user_id="999999", user_pm=0)
+
+            for restricted in ("logs", "configs", "test", "auto_daily_now"):
+                sent.clear()
+                await sra_init.handle_sra_command(bot, normal_ev, restricted, "")
+                self.assertIn("仅 Bot 主人", sent[0], f"{restricted} must be owner-only")
+
+            # Screenshot denied when idle for normal user
+            sent.clear()
+            await sra_init.handle_sra_command(bot, normal_ev, "screenshot", "")
+            self.assertIn("仅 Bot 主人或当前正在执行任务的用户", sent[0])
+
+            # Single task rejects non-whitelist name
+            sent.clear()
+            await sra_init.handle_sra_command(bot, normal_ev, "single", "ArbitraryEvilTask")
+            self.assertIn("不支持的 SRA 单任务", sent[0])
+
+            # auto_daily_list masks other user's QQ for non-owner
+            sent.clear()
+            await sra_init.handle_sra_command(bot, normal_ev, "auto_daily_list", "")
+            self.assertNotIn("100000001", sent[0])
+            self.assertIn("10***01", sent[0])
+
+            # Owner deleting another user's config also deletes their Subscribe record
+            sent.clear()
+            await sra_init.handle_sra_command(bot, owner_ev, "delete_config", "sra_100000001_账号1")
+            self.assertEqual(len(deleted_subs), 1)
+            self.assertEqual(deleted_subs[0]["user_id"], "100000001")
+            self.assertEqual(deleted_subs[0]["uid"], "sra_100000001_账号1")
 
     async def test_extract_new_logs_and_no_false_login_expiry_with_stale_qr(self):
         # Exact reproduction of the 08:40:26 incident: baseline has 20 lines, latest has 25 lines
@@ -227,7 +319,7 @@ class SRASessionTests(unittest.IsolatedAsyncioTestCase):
         history[20] = "00:38:04 | INFO | 打开二维码登录界面..."
         history[21] = "00:38:05 | INFO | 请在 180 秒内使用米游社 App 扫描二维码登录"
         baseline_20 = history[-20:]
-        latest_25 = (history + ["08:40:26 | INFO | TaskManager thread started", "08:40:26 | INFO | 当前配置：sra_1_a", "08:40:31 | INFO | 使用扫码登录云游戏"])[-25:]
+        latest_25 = ([*history, "08:40:26 | INFO | TaskManager thread started", "08:40:26 | INFO | 当前配置：sra_1_a", "08:40:31 | INFO | 使用扫码登录云游戏"])[-25:]
         extracted = self.session_mod.extract_new_logs(baseline_20, latest_25)
         self.assertEqual(
             extracted,
@@ -241,7 +333,7 @@ class SRASessionTests(unittest.IsolatedAsyncioTestCase):
         # End-to-end session test: stale QR PNG + stale QR logs MUST NOT trigger false expiry
         with tempfile.TemporaryDirectory() as tmpdir:
             store = self.bindings_mod.SRABindingStore(Path(tmpdir) / "sra_bindings.json")
-            store.bind_account("340370108", "账号1", "sra_340370108_账号1", cookie_valid=True)
+            store.bind_account("100000001", "账号1", "sra_100000001_账号1", cookie_valid=True)
             coord = self.coord_mod.CloudTaskCoordinator()
             mgr = self.session_mod.SRASessionManager(store, coordinator=coord)
 
@@ -258,15 +350,15 @@ class SRASessionTests(unittest.IsolatedAsyncioTestCase):
                 if poll_step == 2:
                     client.logs.extend([
                         "08:40:26 | INFO | TaskManager thread started",
-                        "08:40:26 | INFO | 当前配置：sra_340370108_账号1",
+                        "08:40:26 | INFO | 当前配置：sra_100000001_账号1",
                         "08:40:31 | INFO | 使用扫码登录云游戏",
                     ])
                     return self.client_mod.SRATaskStatus(status="running", unit="StartGameTask")
                 if poll_step == 3:
                     client.logs.extend([
-                        "08:40:56 | INFO | 已恢复账号 sra_340370108_账号1 的登录态（17 个 Cookie）",
+                        "08:40:56 | INFO | 已恢复账号 sra_100000001_账号1 的登录态（17 个 Cookie）",
                         "08:40:58 | INFO | 检测到已登录状态",
-                        "08:41:30 | INFO | 已保存账号 sra_340370108_账号1 的登录态",
+                        "08:41:30 | INFO | 已保存账号 sra_100000001_账号1 的登录态",
                         "08:41:30 | INFO | 登录成功",
                     ])
                     return self.client_mod.SRATaskStatus(status="running", unit="TrailblazePowerTask")
@@ -278,10 +370,10 @@ class SRASessionTests(unittest.IsolatedAsyncioTestCase):
             async def _send(p):
                 pushed.append(p)
 
-            sender = self.sender_mod.SessionSender(_send, user_id="340370108", is_group=True)
+            sender = self.sender_mod.SessionSender(_send, user_id="100000001", is_group=True)
             reply = await mgr.start_task(
                 client,
-                user_id="340370108",
+                user_id="100000001",
                 user_pm=6,
                 selector=None,
                 template_config="Default",
@@ -314,7 +406,7 @@ class SRASessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_cookie_expiry_still_pushes_new_renewal_qr(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             store = self.bindings_mod.SRABindingStore(Path(tmpdir) / "sra_bindings.json")
-            store.bind_account("340370108", "账号1", "sra_340370108_账号1", cookie_valid=True)
+            store.bind_account("100000001", "账号1", "sra_100000001_账号1", cookie_valid=True)
             coord = self.coord_mod.CloudTaskCoordinator()
             mgr = self.session_mod.SRASessionManager(store, coordinator=coord)
 
@@ -344,10 +436,10 @@ class SRASessionTests(unittest.IsolatedAsyncioTestCase):
             async def _send(p):
                 pushed.append(p)
 
-            sender = self.sender_mod.SessionSender(_send, user_id="340370108", is_group=True)
+            sender = self.sender_mod.SessionSender(_send, user_id="100000001", is_group=True)
             await mgr.start_task(
                 client,
-                user_id="340370108",
+                user_id="100000001",
                 user_pm=6,
                 selector=None,
                 template_config="Default",

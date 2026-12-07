@@ -1,11 +1,36 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
+import math
 from typing import Any
 from urllib.parse import quote
 
 import httpx
+
+_SHARED_OKWW_CLIENTS: dict[str, httpx.AsyncClient] = {}
+_MAX_SHARED_CLIENTS = 4
+
+
+def _get_shared_okww_client(base_url: str, timeout: float) -> httpx.AsyncClient:
+    client = _SHARED_OKWW_CLIENTS.get(base_url)
+    if client is None or getattr(client, "is_closed", False):
+        if len(_SHARED_OKWW_CLIENTS) >= _MAX_SHARED_CLIENTS:
+            oldest_key = next(iter(_SHARED_OKWW_CLIENTS))
+            _SHARED_OKWW_CLIENTS.pop(oldest_key, None)
+        client = httpx.AsyncClient(timeout=timeout)
+        _SHARED_OKWW_CLIENTS[base_url] = client
+    return client
+
+
+async def close_okww_http_clients() -> None:
+    """Close all pooled OK-WW httpx.AsyncClient instances on shutdown/reload."""
+    clients = list(_SHARED_OKWW_CLIENTS.values())
+    _SHARED_OKWW_CLIENTS.clear()
+    for client in clients:
+        with suppress(Exception):
+            await client.aclose()
 
 EXIT_OK = 0
 EXIT_MAINTENANCE = 10
@@ -222,7 +247,7 @@ class OKWWClient:
         self.base_url = normalize_base_url(base_url)
         self.access_token = access_token.strip()
         self.timeout = max(5.0, float(timeout))
-        self._client_factory = client_factory or httpx.AsyncClient
+        self._client_factory = client_factory
 
     def _headers(self, *, include_auth: bool = True) -> dict[str, str]:
         headers: dict[str, str] = {}
@@ -243,13 +268,24 @@ class OKWWClient:
         url = f"{self.base_url}{path}"
         req_timeout = max(5.0, float(timeout)) if timeout is not None else self.timeout
         try:
-            async with self._client_factory(timeout=req_timeout) as client:
+            if self._client_factory is not None:
+                async with self._client_factory(timeout=req_timeout) as client:
+                    response = await client.request(
+                        method,
+                        url,
+                        headers=self._headers(include_auth=include_auth),
+                        json=json_body,
+                        params=params,
+                    )
+            else:
+                client = _get_shared_okww_client(self.base_url, self.timeout)
                 response = await client.request(
                     method,
                     url,
                     headers=self._headers(include_auth=include_auth),
                     json=json_body,
                     params=params,
+                    timeout=req_timeout,
                 )
         except httpx.TimeoutException as exc:
             raise OKWWClientError("请求 OK-WW 服务端超时，请检查服务是否在线") from exc
@@ -592,16 +628,23 @@ class OKWWClient:
         *,
         wait_after: float = 1.5,
     ) -> tuple[bool, str, dict[str, Any]]:
+        try:
+            wait_val = float(wait_after)
+        except (TypeError, ValueError):
+            wait_val = 1.5
+        if not math.isfinite(wait_val):
+            wait_val = 1.5
+        wait_val = max(0.0, min(10.0, wait_val))
         return await self._request_login_step(
             "POST",
             "/api/cloudgame/login/captcha/interact",
             json_body={
                 "action": action,
                 "params": params or {},
-                "wait_after": float(wait_after),
+                "wait_after": wait_val,
             },
             fallback_error="人机验证交互失败",
-            timeout=max(self.timeout, float(wait_after) + 15.0),
+            timeout=max(self.timeout, wait_val + 15.0),
         )
 
     async def login_input_code(self, code: str) -> tuple[bool, str, dict[str, Any]]:

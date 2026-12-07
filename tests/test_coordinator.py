@@ -254,3 +254,56 @@ class CoordinatorAndSenderTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(sra_pending.done_event.wait(), timeout=2.0)
         self.assertEqual(okww_pending.stop_reason, "maintenance_skip")
         self.assertTrue(skipped_msgs)
+
+    async def test_format_queue_text_masks_other_users_and_shutdown_cancels_tasks(self):
+        coord = self.coord_mod.CloudTaskCoordinator()
+        aborted = []
+
+        async def exec_wait(ctx):
+            async def _abort(reason):
+                aborted.append(reason)
+
+            ctx.set_abort(_abort)
+            await ctx.report_started("running")
+            await ctx.cancel_event.wait()
+
+        e1 = self.coord_mod.CloudTaskEntry(
+            game_id="sra",
+            game_label="星铁 SRA",
+            session_type="task",
+            session_label="每日任务",
+            user_id="123456789",
+            alias="大号",
+            account_key="sra_1",
+            execute=exec_wait,
+        )
+        e2 = self.coord_mod.CloudTaskEntry(
+            game_id="okww",
+            game_label="鸣潮 OK-WW",
+            session_type="task",
+            session_label="每日任务",
+            user_id="987654321",
+            alias="鸣潮号",
+            account_key="okww_1",
+            execute=exec_wait,
+        )
+        await coord.enqueue(e1)
+        await coord.enqueue(e2)
+
+        # Non-owner viewing queue sees own QQ unmasked, other QQ masked
+        user1_view = coord.format_queue_text(viewer_user_id="123456789", is_owner=False)
+        self.assertIn("123456789", user1_view)
+        self.assertNotIn("987654321", user1_view)
+        self.assertIn("98***21", user1_view)
+
+        # Owner sees all full QQs
+        owner_view = coord.format_queue_text(viewer_user_id="99999", is_owner=True)
+        self.assertIn("123456789", owner_view)
+        self.assertIn("987654321", owner_view)
+
+        # Graceful shutdown cancels active and pending tasks
+        await coord.shutdown()
+        self.assertEqual(aborted, ["shutdown"])
+        self.assertIsNone(coord.active_entry)
+        self.assertEqual(coord.pending_entries, [])
+        self.assertEqual(e2.stop_reason, "shutdown")

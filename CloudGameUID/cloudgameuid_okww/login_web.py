@@ -1,37 +1,94 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 import html
+import json
+import math
 from pathlib import Path
 import secrets
 import threading
 import time
-from typing import Any
-from urllib.parse import quote
+from typing import TYPE_CHECKING, Any
 
 from gsuid_core.logger import logger
 
 try:
     from gsuid_core.segment import MessageSegment
-except Exception:  # pragma: no cover
+except ImportError:  # pragma: no cover
     MessageSegment = None  # type: ignore[assignment]
 
-try:
+if TYPE_CHECKING:
     from starlette.requests import Request
     from starlette.responses import HTMLResponse, JSONResponse, Response
-except Exception:  # pragma: no cover
-    Request = Any  # type: ignore[misc, assignment]
-    HTMLResponse = Any  # type: ignore[misc, assignment]
-    JSONResponse = Any  # type: ignore[misc, assignment]
-    Response = Any  # type: ignore[misc, assignment]
+else:
+    try:
+        from starlette.requests import Request
+        from starlette.responses import HTMLResponse, JSONResponse, Response
+    except ImportError:  # pragma: no cover
+
+        class Request:
+            async def json(self) -> Any:
+                return {}
+
+        class Response:
+            def __init__(
+                self,
+                content: bytes | str = b"",
+                status_code: int = 200,
+                media_type: str | None = None,
+                headers: dict[str, str] | None = None,
+            ) -> None:
+                self.content = content
+                self.status_code = status_code
+                self.media_type = media_type
+                self.headers = headers or {}
+
+        class HTMLResponse(Response):
+            pass
+
+        class JSONResponse(Response):
+            pass
 
 from .client import OKWWClient, OKWWClientError, OKWWLoginStatus, OKWWMaintenanceError
+from ..utils.sender import sanitize_token
 
 _TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "okww_login.html"
 
-ALLOWED_LOGIN_OPERATORS: frozenset[str] = frozenset(
-    {"click", "pointer", "drag", "wheel", "press_key", "type_text", "reload"}
-)
+OKWW_WEB_ROUTE_PREFIX = "/api/cloudgameuid/okww"
+
+# Generic browser remote control is disabled on the user-facing login page;
+# captcha solving exclusively uses the dedicated /login/captcha/interact endpoint.
+ALLOWED_LOGIN_OPERATORS: frozenset[str] = frozenset()
+
+_MIN_WAIT_AFTER = 0.0
+_MAX_WAIT_AFTER = 10.0
+
+
+def _clamp_wait_after(raw: Any, default: float = 1.5) -> tuple[float, bool]:
+    if raw is None or raw == "":
+        return default, True
+    if isinstance(raw, bool):
+        return default, False
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default, False
+    if not math.isfinite(value):
+        return default, False
+    return max(_MIN_WAIT_AFTER, min(_MAX_WAIT_AFTER, value)), True
+
+
+def _json_error_bytes(message: str, *, expired: bool = False) -> bytes:
+    payload: dict[str, Any] = {"ok": False, "message": message}
+    if expired:
+        payload["expired"] = True
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+@lru_cache(maxsize=1)
+def _load_login_template() -> str:
+    return _TEMPLATE_PATH.read_text(encoding="utf-8")
 
 
 @dataclass(slots=True)
@@ -46,6 +103,9 @@ class OKWWLoginSession:
     done: bool = False
     saw_not_logged_in: bool = True
     maintenance_detail: str = ""
+    sms_send_count: int = 0
+    last_sms_sent_at: float = 0.0
+    verify_fail_count: int = 0
 
     @property
     def is_expired(self) -> bool:
@@ -53,10 +113,11 @@ class OKWWLoginSession:
 
 
 class OKWWLoginSessionStore:
-    """Thread-safe in-memory store for short-lived one-time OK-WW web login tokens."""
+    """Thread-safe bounded in-memory store for short-lived one-time OK-WW web login tokens."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, maxsize: int = 64) -> None:
         self._lock = threading.RLock()
+        self._maxsize = max(1, int(maxsize))
         self._sessions: dict[str, OKWWLoginSession] = {}
 
     def create(
@@ -70,19 +131,33 @@ class OKWWLoginSessionStore:
         initial_logged_in: bool = False,
     ) -> OKWWLoginSession:
         now = time.time()
-        token = secrets.token_urlsafe(12)
+        uid = str(user_id)
+        token = secrets.token_urlsafe(24)
         session = OKWWLoginSession(
             token=token,
-            user_id=str(user_id),
+            user_id=uid,
             alias=alias,
             account_tag=account_tag,
             client=client,
             created_at=now,
-            expires_at=now + max(30.0, float(ttl_seconds)),
+            expires_at=now + max(30.0, min(1800.0, float(ttl_seconds))),
             saw_not_logged_in=not initial_logged_in,
         )
         with self._lock:
             self._cleanup_locked(now)
+            # Evict any previous pending session belonging to the same user
+            stale_user_tokens = [
+                tok for tok, sess in self._sessions.items() if sess.user_id == uid
+            ]
+            for tok in stale_user_tokens:
+                self._sessions.pop(tok, None)
+            # Enforce bounded capacity by evicting oldest entries first
+            while len(self._sessions) >= self._maxsize:
+                oldest_tok = min(
+                    self._sessions,
+                    key=lambda tok: self._sessions[tok].created_at,
+                )
+                self._sessions.pop(oldest_tok, None)
             self._sessions[token] = session
         return session
 
@@ -91,14 +166,15 @@ class OKWWLoginSessionStore:
         with self._lock:
             self._cleanup_locked(now)
             session = self._sessions.get(token)
-            if session is None or session.is_expired:
+            if session is None or session.done or session.is_expired:
                 self._sessions.pop(token, None)
                 return None
             return session
 
     def mark_done(self, token: str) -> OKWWLoginSession | None:
+        """Mark session completed and immediately revoke token from active lookup."""
         with self._lock:
-            session = self._sessions.get(token)
+            session = self._sessions.pop(token, None)
             if session is not None:
                 session.done = True
             return session
@@ -107,8 +183,16 @@ class OKWWLoginSessionStore:
         with self._lock:
             return self._sessions.pop(token, None)
 
+    def clear(self) -> None:
+        with self._lock:
+            self._sessions.clear()
+
     def _cleanup_locked(self, now: float) -> None:
-        expired = [tok for tok, sess in self._sessions.items() if now >= sess.expires_at]
+        expired = [
+            tok
+            for tok, sess in self._sessions.items()
+            if sess.done or now >= sess.expires_at
+        ]
         for tok in expired:
             self._sessions.pop(tok, None)
 
@@ -117,9 +201,10 @@ OKWW_LOGIN_STORE = OKWWLoginSessionStore()
 
 
 def render_login_html(session: OKWWLoginSession) -> str:
-    template = _TEMPLATE_PATH.read_text(encoding="utf-8")
+    template = _load_login_template()
+    token_json = json.dumps(session.token).replace("<", "\\u003c")
     return (
-        template.replace("__AUTH_TOKEN__", html.escape(session.token, quote=True))
+        template.replace("__AUTH_TOKEN_JSON__", token_json)
         .replace("__ALIAS__", html.escape(session.alias))
         .replace("__USER_ID__", html.escape(session.user_id))
         .replace("__EXPIRES_AT_MS__", str(int(session.expires_at * 1000)))
@@ -136,32 +221,30 @@ def render_expired_html() -> str:
         ".box{background:#171f2d;border:1px solid #2c3952;border-radius:12px;padding:24px;max-width:420px;text-align:center;}"
         "h2{margin:0 0 10px;color:#f05a65;}p{color:#93a4bf;line-height:1.6;margin:0;}</style>"
         "</head><body><div class='box'><h2>⚠️ 登录链接已失效</h2>"
-        "<p>本次一次性云·鸣潮登录链接已过期、已完成或被取消。<br/>请返回 QQ 重新发送登录指令获取新链接。</p>"
+        "<p>本次一次性云·鸣潮登录链接已过期、已完成或被取消。<br/>请返回 QQ 私聊重新发送登录指令获取新链接。</p>"
         "</div></body></html>"
     )
 
 
 def resolve_login_base_url(configured_url: str = "") -> str:
+    """Resolve explicit HTTPS reverse-proxy base URL; refuse implicit plaintext HOST:PORT fallback."""
     url = configured_url.strip().rstrip("/")
-    if url:
-        if not url.startswith(("http://", "https://")):
-            url = f"https://{url}"
-        return url
+    if not url:
+        return ""
+    if not url.startswith(("http://", "https://")):
+        url = f"https://{url}"
+    return url
 
-    host = "127.0.0.1"
-    port = 8765
-    try:
-        from gsuid_core.config import core_config  # noqa: PLC0415
 
-        raw_host = str(core_config.get_config("HOST") or "").strip()
-        raw_port = core_config.get_config("PORT")
-        if raw_host and raw_host not in {"0.0.0.0", "::"}:
-            host = raw_host
-        if raw_port:
-            port = int(raw_port)
-    except Exception:
-        pass
-    return f"http://{host}:{port}"
+def _resolve_qr_temp_dir(temp_dir: Path | None) -> Path:
+    if temp_dir is not None:
+        base_dir = Path(temp_dir)
+    else:
+        from ..utils.resource.RESOURCE_PATH import TEMP_PATH
+
+        base_dir = TEMP_PATH
+    base_dir.mkdir(parents=True, exist_ok=True)
+    return base_dir
 
 
 async def build_login_link_payload(
@@ -172,31 +255,36 @@ async def build_login_link_payload(
     ttl_seconds: float,
     forward: bool = True,
     use_qr: bool = False,
-    tencent_word: bool = False,
-    is_group: bool = True,
+    is_group: bool = False,
     bot_id: str = "",
     temp_dir: Path | None = None,
 ) -> Any:
-    """Build XutheringWavesUID-style merged-forward web login message."""
-    display_url = login_url
-    if tencent_word:
-        display_url = f"https://docs.qq.com/scenario/link.html?url={quote(login_url, safe='')}"
-
-    ttl_min = max(1, int(round(ttl_seconds / 60.0)))
+    """Build private-chat one-time web login payload (no third-party redirect wrapping)."""
+    ttl_min = max(1, round(ttl_seconds / 60.0))
     private_onebot = (not is_group) and (bot_id == "onebot")
+    disclaimer = (
+        "⚠️ 风险提示：云游戏自动化可能违反游戏服务条款；登录态保存于 Bot 部署者自建服务端而非官方服务器，请仅在信任的私人 Bot 使用。"
+    )
 
     if use_qr and MessageSegment is not None:
         try:
-            from gsuid_core.utils.cookie_manager.qrlogin import get_qrcode_base64  # noqa: PLC0415
+            from gsuid_core.utils.cookie_manager.qrlogin import get_qrcode_base64
 
-            qr_path = (temp_dir or Path("/tmp")) / f"okww_login_{user_id}.gif"
+            base_dir = _resolve_qr_temp_dir(temp_dir)
+            safe_uid = sanitize_token(str(user_id), "user", max_len=32)
+            qr_path = base_dir / f"okww_login_{safe_uid}_{secrets.token_hex(6)}.gif"
+            resolved_base = base_dir.resolve()
+            resolved_qr = qr_path.resolve()
+            if not resolved_qr.is_relative_to(resolved_base):
+                raise ValueError("Invalid QR temp path")
             try:
-                qr_b64 = await get_qrcode_base64(display_url, qr_path, bot_id or "onebot")
+                qr_b64 = await get_qrcode_base64(login_url, qr_path, bot_id or "onebot")
                 items: list[Any] = [
                     f"[OK-WW] 您的QQ为【{user_id}】，正在登录云·鸣潮账号【{alias}】",
                     "请扫描下方二维码打开一次性登录页面，输入手机号与短信验证码完成登录：",
                     MessageSegment.image(qr_b64),
-                    f"链接 {ttl_min} 分钟内有效，请勿转发给他人；登录成功后会自动通知并绑定。",
+                    f"⏰ 链接 {ttl_min} 分钟内有效，仅限本人私聊使用请勿转发；登录成功后链接立即失效。",
+                    disclaimer,
                 ]
                 if forward and not private_onebot:
                     return MessageSegment.node(items)
@@ -210,8 +298,9 @@ async def build_login_link_payload(
     nodes = [
         f"[OK-WW] 您的QQ为【{user_id}】，正在登录云·鸣潮账号【{alias}】",
         "请复制或点击下方一次性安全链接在浏览器中打开，输入手机号与短信验证码完成云·鸣潮登录：",
-        f" {display_url}",
-        f"⏰ 本链接 {ttl_min} 分钟内有效，仅限本人使用请勿转发；登录成功后会自动通知并持久化绑定。",
+        f" {login_url}",
+        f"⏰ 本链接 {ttl_min} 分钟内有效，仅限本人使用请勿转发；登录成功后链接立即失效。",
+        disclaimer,
     ]
     if forward and not private_onebot and MessageSegment is not None:
         return MessageSegment.node(nodes)
@@ -221,8 +310,62 @@ async def build_login_link_payload(
 class OKWWLoginWebController:
     """Framework-agnostic handler layer backing FastAPI/Starlette routes for easy unit testing."""
 
-    def __init__(self, store: OKWWLoginSessionStore | None = None) -> None:
+    def __init__(
+        self,
+        store: OKWWLoginSessionStore | None = None,
+        *,
+        sms_cooldown_seconds: float = 60.0,
+        max_sms_sends: int = 3,
+        max_verify_failures: int = 5,
+    ) -> None:
         self.store = store or OKWW_LOGIN_STORE
+        self._sms_cooldown_seconds = max(0.0, float(sms_cooldown_seconds))
+        self._max_sms_sends = max(1, int(max_sms_sends))
+        self._max_verify_failures = max(1, int(max_verify_failures))
+
+    def _check_sms_rate_limit(self, session: OKWWLoginSession) -> tuple[int, dict[str, Any]] | None:
+        now = time.monotonic()
+        with self.store._lock:
+            if session.sms_send_count >= self._max_sms_sends:
+                return 429, {
+                    "ok": False,
+                    "done": False,
+                    "logged_in": False,
+                    "message": "本次登录会话发送验证码次数已达上限，请返回 QQ 重新获取登录链接。",
+                }
+            if session.last_sms_sent_at > 0 and self._sms_cooldown_seconds > 0:
+                elapsed = now - session.last_sms_sent_at
+                if elapsed < self._sms_cooldown_seconds:
+                    remain = max(1, math.ceil(self._sms_cooldown_seconds - elapsed))
+                    return 429, {
+                        "ok": False,
+                        "done": False,
+                        "logged_in": False,
+                        "sms_countdown": remain,
+                        "message": f"发送验证码过于频繁，请在 {remain} 秒后重试。",
+                    }
+            session.last_sms_sent_at = now
+            session.sms_send_count += 1
+        return None
+
+    def _record_verify_failure(
+        self,
+        auth_token: str,
+        session: OKWWLoginSession,
+    ) -> tuple[int, dict[str, Any]] | None:
+        with self.store._lock:
+            session.verify_fail_count += 1
+            exceeded = session.verify_fail_count >= self._max_verify_failures
+        if exceeded:
+            self.store.revoke(auth_token)
+            return 429, {
+                "ok": False,
+                "done": False,
+                "logged_in": False,
+                "expired": True,
+                "message": "验证码校验失败次数过多，本次登录链接已作废，请返回 QQ 私聊重新发起登录。",
+            }
+        return None
 
     def get_page(self, auth_token: str) -> tuple[int, str]:
         session = self.store.get(auth_token)
@@ -320,7 +463,7 @@ class OKWWLoginWebController:
                     "sms_countdown": 0,
                     "error_message": "",
                     "login_dialog_visible": False,
-                    "message": "✅ 云·鸣潮登录成功！登录态已保存，可关闭页面返回 QQ。",
+                    "message": "✅ 云·鸣潮登录成功！登录态已保存，本链接已失效，可关闭页面返回 QQ。",
                 }
             return 200, {
                 "ok": True,
@@ -333,7 +476,7 @@ class OKWWLoginWebController:
                 "sms_countdown": 0,
                 "error_message": "",
                 "login_dialog_visible": st.login_dialog_visible,
-                "message": "请核对左侧实时画面：若未登录请点「打开登录窗口」；若确认已登录请点「立即校验」。",
+                "message": "检测到历史登录态：若需换号请点「重新拉起登录弹窗」；若确认是本人账号请点「手动校验登录态」。",
             }
         if st.is_maintenance:
             detail = st.error_message or st.message or "云·鸣潮服务器维护中"
@@ -364,13 +507,8 @@ class OKWWLoginWebController:
     async def get_screen(self, auth_token: str) -> tuple[int, bytes, str]:
         session = self.store.get(auth_token)
         if session is None:
-            return 404, b'{"ok":false,"expired":true,"message":"login link expired"}', "application/json"
-        try:
-            img = await session.client.get_screenshot(fmt="jpeg", quality=70, width=1280)
-            return 200, img, "image/jpeg"
-        except OKWWClientError as err:
-            payload = f'{{"ok":false,"message":"{html.escape(err.message)}"}}'.encode()
-            return 503, payload, "application/json"
+            return 404, _json_error_bytes("login link expired", expired=True), "application/json"
+        return 403, _json_error_bytes("登录页已禁用实时截屏接口"), "application/json"
 
     async def login_open(self, auth_token: str, *, force: bool = False) -> tuple[int, dict[str, Any]]:
         session = self.store.get(auth_token)
@@ -413,6 +551,9 @@ class OKWWLoginWebController:
         session = self.store.get(auth_token)
         if session is None:
             return 404, {"ok": False, "expired": True, "message": "登录链接已失效"}
+        limited = self._check_sms_rate_limit(session)
+        if limited is not None:
+            return limited
         try:
             ok, msg, data = await session.client.login_send_code()
         except OKWWMaintenanceError as err:
@@ -440,14 +581,13 @@ class OKWWLoginWebController:
     async def login_get_captcha_image(self, auth_token: str) -> tuple[int, bytes, str]:
         session = self.store.get(auth_token)
         if session is None:
-            return 404, b'{"ok":false,"expired":true,"message":"login link expired"}', "application/json"
+            return 404, _json_error_bytes("login link expired", expired=True), "application/json"
         try:
             img = await session.client.login_get_captcha_image()
         except OKWWClientError as err:
-            payload = f'{{"ok":false,"message":"{html.escape(err.message)}"}}'.encode()
-            return 502, payload, "application/json"
+            return 502, _json_error_bytes(err.message), "application/json"
         if not img:
-            return 404, b'{"ok":false,"message":"no active captcha"}', "application/json"
+            return 404, _json_error_bytes("no active captcha"), "application/json"
         return 200, img, "image/png"
 
     async def login_interact_captcha(
@@ -463,9 +603,12 @@ class OKWWLoginWebController:
             return 404, {"ok": False, "expired": True, "message": "登录链接已失效"}
         if str(action or "").strip().lower() not in {"drag", "clicks", "refresh"}:
             return 400, {"ok": False, "message": "仅支持 drag / clicks / refresh 人机验证交互"}
+        safe_wait, valid = _clamp_wait_after(wait_after)
+        if not valid:
+            return 400, {"ok": False, "message": "wait_after 参数无效，必须为数字"}
         try:
             ok, msg, data = await session.client.login_interact_captcha(
-                action, params or {}, wait_after=wait_after
+                action, params or {}, wait_after=safe_wait
             )
         except OKWWClientError as err:
             return 502, {"ok": False, "logged_in": False, "message": err.message}
@@ -498,12 +641,19 @@ class OKWWLoginWebController:
         done = ok and bool(data.get("logged_in"))
         if done:
             self.store.mark_done(auth_token)
-        return (200 if done else 400), self._format_step_response(done, msg, data, done=done)
+            return 200, self._format_step_response(True, msg, data, done=True)
+        locked = self._record_verify_failure(auth_token, session)
+        if locked is not None:
+            return locked
+        return 400, self._format_step_response(False, msg, data, done=False)
 
     async def sms_send(self, auth_token: str, phone: str) -> tuple[int, dict[str, Any]]:
         session = self.store.get(auth_token)
         if session is None:
             return 404, {"ok": False, "expired": True, "message": "登录链接已失效"}
+        limited = self._check_sms_rate_limit(session)
+        if limited is not None:
+            return limited
         try:
             ok, msg, data = await session.client.sms_send_code(phone)
         except OKWWMaintenanceError as err:
@@ -535,7 +685,11 @@ class OKWWLoginWebController:
         done = ok and bool(data.get("logged_in"))
         if done:
             self.store.mark_done(auth_token)
-        return (200 if done else 400), self._format_step_response(done, msg, data, done=done)
+            return 200, self._format_step_response(True, msg, data, done=True)
+        locked = self._record_verify_failure(auth_token, session)
+        if locked is not None:
+            return locked
+        return 400, self._format_step_response(False, msg, data, done=False)
 
     async def operator(
         self,
@@ -546,14 +700,8 @@ class OKWWLoginWebController:
         session = self.store.get(auth_token)
         if session is None:
             return 404, {"ok": False, "expired": True, "message": "登录链接已失效"}
-        clean_method = str(method or "").strip()
-        if clean_method not in ALLOWED_LOGIN_OPERATORS:
-            return 403, {"ok": False, "message": f"登录页不允许调用操作方法：{clean_method}"}
-        try:
-            ok, msg, data = await session.client.operator_call(clean_method, params or {})
-        except OKWWClientError as err:
-            return 502, {"ok": False, "message": err.message}
-        return (200 if ok else 400), {"ok": ok, "message": msg, "data": data}
+        _ = params
+        return 403, {"ok": False, "message": f"出于安全策略，登录页已禁用通用浏览器操控接口：{method}"}
 
 
 _ROUTES_REGISTERED = False
@@ -561,7 +709,7 @@ _DEFAULT_CONTROLLER = OKWWLoginWebController(OKWW_LOGIN_STORE)
 
 
 def register_okww_login_routes(app: Any | None = None) -> bool:
-    """Mount OK-WW one-time web login endpoints onto gsuid_core's FastAPI app."""
+    """Mount OK-WW one-time web login endpoints under /api/cloudgameuid/okww on gsuid_core's FastAPI app."""
     global _ROUTES_REGISTERED
     if _ROUTES_REGISTERED and app is None:
         return True
@@ -569,7 +717,7 @@ def register_okww_login_routes(app: Any | None = None) -> bool:
     target_app = app
     if target_app is None:
         try:
-            from gsuid_core.web_app import app as gscore_app  # noqa: PLC0415
+            from gsuid_core.web_app import app as gscore_app
 
             target_app = gscore_app
         except Exception as exc:
@@ -577,29 +725,20 @@ def register_okww_login_routes(app: Any | None = None) -> bool:
             return False
 
     controller = _DEFAULT_CONTROLLER
+    prefix = OKWW_WEB_ROUTE_PREFIX
 
-    @target_app.get("/okww/i/{auth_token}")
+    @target_app.get(f"{prefix}/i/{{auth_token}}")
     async def _okww_login_page(auth_token: str) -> HTMLResponse:
         status, html_text = controller.get_page(auth_token)
         return HTMLResponse(html_text, status_code=status)
 
-    @target_app.get("/okww/api/{auth_token}/status")
+    @target_app.get(f"{prefix}/api/{{auth_token}}/status")
     async def _okww_login_status(auth_token: str, manual: str = "") -> JSONResponse:
         is_manual = str(manual or "").lower() in {"1", "true", "yes"}
         status, body = await controller.get_status(auth_token, manual=is_manual)
         return JSONResponse(body, status_code=status)
 
-    @target_app.get("/okww/api/{auth_token}/screen")
-    async def _okww_login_screen(auth_token: str) -> Response:
-        status, data, media = await controller.get_screen(auth_token)
-        return Response(
-            content=data,
-            status_code=status,
-            media_type=media,
-            headers={"Cache-Control": "no-store"},
-        )
-
-    @target_app.post("/okww/api/{auth_token}/login/open")
+    @target_app.post(f"{prefix}/api/{{auth_token}}/login/open")
     async def _okww_login_open(auth_token: str, request: Request) -> JSONResponse:
         try:
             payload = await request.json()
@@ -609,7 +748,7 @@ def register_okww_login_routes(app: Any | None = None) -> bool:
         status, body = await controller.login_open(auth_token, force=force)
         return JSONResponse(body, status_code=status)
 
-    @target_app.post("/okww/api/{auth_token}/login/phone")
+    @target_app.post(f"{prefix}/api/{{auth_token}}/login/phone")
     async def _okww_login_phone(auth_token: str, request: Request) -> JSONResponse:
         try:
             payload = await request.json()
@@ -620,17 +759,17 @@ def register_okww_login_routes(app: Any | None = None) -> bool:
         status, body = await controller.login_phone(auth_token, phone, agree=agree)
         return JSONResponse(body, status_code=status)
 
-    @target_app.post("/okww/api/{auth_token}/login/code/send")
+    @target_app.post(f"{prefix}/api/{{auth_token}}/login/code/send")
     async def _okww_login_code_send(auth_token: str) -> JSONResponse:
         status, body = await controller.login_code_send(auth_token)
         return JSONResponse(body, status_code=status)
 
-    @target_app.get("/okww/api/{auth_token}/login/captcha")
+    @target_app.get(f"{prefix}/api/{{auth_token}}/login/captcha")
     async def _okww_login_captcha(auth_token: str) -> JSONResponse:
         status, body = await controller.login_get_captcha(auth_token)
         return JSONResponse(body, status_code=status)
 
-    @target_app.get("/okww/api/{auth_token}/login/captcha/image")
+    @target_app.get(f"{prefix}/api/{{auth_token}}/login/captcha/image")
     async def _okww_login_captcha_image(auth_token: str) -> Response:
         status, data, media = await controller.login_get_captcha_image(auth_token)
         return Response(
@@ -640,7 +779,7 @@ def register_okww_login_routes(app: Any | None = None) -> bool:
             headers={"Cache-Control": "no-store"},
         )
 
-    @target_app.post("/okww/api/{auth_token}/login/captcha/interact")
+    @target_app.post(f"{prefix}/api/{{auth_token}}/login/captcha/interact")
     async def _okww_login_captcha_interact(auth_token: str, request: Request) -> JSONResponse:
         try:
             payload = await request.json()
@@ -649,14 +788,19 @@ def register_okww_login_routes(app: Any | None = None) -> bool:
         if not isinstance(payload, dict):
             return JSONResponse({"ok": False, "message": "Invalid JSON body"}, status_code=400)
         action = str(payload.get("action") or "")
-        wait_after = float(payload.get("wait_after", 1.5))
+        wait_after, valid_wait = _clamp_wait_after(payload.get("wait_after", 1.5))
+        if not valid_wait:
+            return JSONResponse(
+                {"ok": False, "message": "wait_after 参数无效，必须为有限数字"},
+                status_code=400,
+            )
         params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
         status, body = await controller.login_interact_captcha(
             auth_token, action, params, wait_after=wait_after
         )
         return JSONResponse(body, status_code=status)
 
-    @target_app.post("/okww/api/{auth_token}/login/code/input")
+    @target_app.post(f"{prefix}/api/{{auth_token}}/login/code/input")
     async def _okww_login_code_input(auth_token: str, request: Request) -> JSONResponse:
         try:
             payload = await request.json()
@@ -666,12 +810,12 @@ def register_okww_login_routes(app: Any | None = None) -> bool:
         status, body = await controller.login_code_input(auth_token, code)
         return JSONResponse(body, status_code=status)
 
-    @target_app.post("/okww/api/{auth_token}/login/submit")
+    @target_app.post(f"{prefix}/api/{{auth_token}}/login/submit")
     async def _okww_login_submit(auth_token: str) -> JSONResponse:
         status, body = await controller.login_submit(auth_token)
         return JSONResponse(body, status_code=status)
 
-    @target_app.post("/okww/api/{auth_token}/sms/send")
+    @target_app.post(f"{prefix}/api/{{auth_token}}/sms/send")
     async def _okww_login_sms_send(auth_token: str, request: Request) -> JSONResponse:
         try:
             payload = await request.json()
@@ -681,7 +825,7 @@ def register_okww_login_routes(app: Any | None = None) -> bool:
         status, body = await controller.sms_send(auth_token, phone)
         return JSONResponse(body, status_code=status)
 
-    @target_app.post("/okww/api/{auth_token}/sms/verify")
+    @target_app.post(f"{prefix}/api/{{auth_token}}/sms/verify")
     async def _okww_login_sms_verify(auth_token: str, request: Request) -> JSONResponse:
         try:
             payload = await request.json()
@@ -691,20 +835,7 @@ def register_okww_login_routes(app: Any | None = None) -> bool:
         status, body = await controller.sms_verify(auth_token, code)
         return JSONResponse(body, status_code=status)
 
-    @target_app.post("/okww/api/{auth_token}/operator")
-    async def _okww_login_operator(auth_token: str, request: Request) -> JSONResponse:
-        try:
-            payload = await request.json()
-        except Exception:
-            payload = {}
-        if not isinstance(payload, dict):
-            return JSONResponse({"ok": False, "message": "Invalid JSON body"}, status_code=400)
-        method = str(payload.get("method") or "")
-        params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
-        status, body = await controller.operator(auth_token, method, params)
-        return JSONResponse(body, status_code=status)
-
     if app is None:
         _ROUTES_REGISTERED = True
-    logger.info("[OK-WW] 已挂载一次性网页登录路由 /okww/i/{auth_token}")
+    logger.info(f"[OK-WW] 已挂载一次性网页登录路由 {prefix}/i/{{auth_token}}")
     return True

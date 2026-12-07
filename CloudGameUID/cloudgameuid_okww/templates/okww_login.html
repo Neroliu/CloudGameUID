@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>云·鸣潮登录 - CloudGameUID</title>
-  <link rel="icon" href="https://web-static.kurobbs.com/resource/prod/icon.ico" type="image/x-icon" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='50%25' y='56%25' dominant-baseline='middle' text-anchor='middle' fill='%23fff' font-family='sans-serif' font-size='26' font-weight='700'%3EWW%3C/text%3E%3C/svg%3E" type="image/svg+xml" />
   <style>
     * { box-sizing: border-box; }
     html, body {
@@ -22,8 +22,9 @@
       padding: 18px 12px;
       background-color: #131c2e;
       background-image:
-        linear-gradient(135deg, rgba(16, 26, 46, 0.55), rgba(20, 34, 61, 0.72)),
-        url("https://prod-alicdn-community.kurobbs.com/forum/465dcb694966492aba4d4982c47f0e8520240914.jpg");
+        radial-gradient(circle at 20% 20%, rgba(74, 144, 226, 0.35), transparent 55%),
+        radial-gradient(circle at 82% 80%, rgba(54, 201, 142, 0.25), transparent 50%),
+        linear-gradient(135deg, #0f172a 0%, #1a2744 50%, #13223b 100%);
       background-size: cover;
       background-position: center;
       background-repeat: no-repeat;
@@ -412,12 +413,17 @@
         <div class="logo-text">CloudGameUID · __ALIAS__</div>
         <div class="kurobbs-text">云·鸣潮（国服云游戏）</div>
       </div>
-      <div class="banner">
-        <img
-          src="https://web-static.kurobbs.com/adminConfig/27/role_icon/1727419309663.png"
-          alt="鸣潮"
-          onerror="this.style.display='none';this.parentElement.textContent='WW';"
-        />
+      <div class="banner" aria-label="云·鸣潮">
+        <svg viewBox="0 0 72 72" width="72" height="72" role="img" aria-label="WW">
+          <defs>
+            <linearGradient id="wwGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#3b82f6"/>
+              <stop offset="100%" stop-color="#10b981"/>
+            </linearGradient>
+          </defs>
+          <rect width="72" height="72" rx="36" fill="url(#wwGrad)"/>
+          <text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-size="24" font-weight="700">WW</text>
+        </svg>
       </div>
     </div>
 
@@ -460,7 +466,7 @@
 
       <div class="user-id-display">
         你的账号：__USER_ID__（绑定：__ALIAS__）<br />
-        一次性安全链接，请勿转发他人
+        一次性安全链接，请勿转发他人；登录态保存于 Bot 部署者自建服务端，自动化存在违反游戏条款风险请自担
       </div>
 
       <button type="submit" id="loginBtn" class="btn-primary" disabled>登录</button>
@@ -470,8 +476,11 @@
       <button type="button" class="link-btn" id="openCaptchaManualBtn" style="display:none;" onclick="openCaptchaModal()">
         打开人机验证弹窗
       </button>
-      <button type="button" class="link-btn" onclick="openDebugModal()">
-        遇到异常？查看实时画面
+      <button type="button" class="link-btn" onclick="forceOpenLoginDialog()">
+        重新拉起登录弹窗
+      </button>
+      <button type="button" class="link-btn" onclick="checkStatus(true)">
+        手动校验登录态
       </button>
     </div>
   </div>
@@ -508,31 +517,9 @@
     </div>
   </div>
 
-  <!-- Optional Troubleshooting Drawer (hidden by default; zero screen traffic unless opened) -->
-  <div id="debugModal" class="modal">
-    <div class="modal-card wide">
-      <div class="modal-head">
-        <h3 class="modal-title">🔧 异常排查 · 云游戏实时画面</h3>
-        <button type="button" class="modal-close" onclick="closeDebugModal()">&times;</button>
-      </div>
-      <div class="modal-hint" style="color:#a9bbd8;">
-        仅在表单登录异常时使用：可在此查看当前无头浏览器画面，点击「重新拉起登录」或手动点击画面交互。
-      </div>
-      <div class="screen-wrap" id="debugScreenWrap">
-        <img id="debugScreenImg" alt="正在加载实时画面..." />
-      </div>
-      <div class="modal-actions">
-        <button type="button" class="btn-ghost" onclick="forceOpenLoginDialog()">重新拉起登录弹窗</button>
-        <button type="button" class="btn-ghost" onclick="reloadCloudPage()">刷新云游戏页</button>
-        <button type="button" class="btn-ghost" onclick="refreshDebugScreen()">刷新画面</button>
-        <button type="button" class="btn-ok" onclick="checkStatus(true)">手动校验登录态</button>
-      </div>
-    </div>
-  </div>
-
   <script>
-    const AUTH_TOKEN = "__AUTH_TOKEN__";
-    const PAGE_PREFIX = window.location.pathname.replace(/\/i\/[^/]+\/?$/, "") || "/okww";
+    const AUTH_TOKEN = __AUTH_TOKEN_JSON__;
+    const PAGE_PREFIX = window.location.pathname.replace(/\/i\/[^/]+\/?$/, "") || "/api/cloudgameuid/okww";
     const API_BASE = `${PAGE_PREFIX}/api/${encodeURIComponent(AUTH_TOKEN)}`;
     const EXPIRES_AT_MS = __EXPIRES_AT_MS__;
 
@@ -555,8 +542,6 @@
     const capOverlay = document.getElementById("capOverlay");
     const successModal = document.getElementById("successModal");
     const successMsg = document.getElementById("successMsg");
-    const debugModal = document.getElementById("debugModal");
-    const debugScreenImg = document.getElementById("debugScreenImg");
 
     let finished = false;
     let statusBusy = false;
@@ -573,11 +558,6 @@
     let capPointerDown = false;
     let capStart = null;
     let capStartAt = 0;
-
-    let debugOpen = false;
-    let debugScreenBusy = false;
-    let debugPointerDown = false;
-    let debugLastMoveAt = 0;
 
     const STAGE_LABELS = {
       browser_not_running: "浏览器未启动",
@@ -1098,73 +1078,11 @@
       }
     }
 
-    // Optional troubleshooting drawer helpers
-    function openDebugModal() {
-      if (finished) return;
-      debugOpen = true;
-      debugModal.classList.add("show");
-      refreshDebugScreen();
-    }
-
-    function closeDebugModal() {
-      debugOpen = false;
-      debugModal.classList.remove("show");
-    }
-
-    async function refreshDebugScreen() {
-      if (finished || !debugOpen || debugScreenBusy) return;
-      debugScreenBusy = true;
-      try {
-        const resp = await fetch(`${API_BASE}/screen?t=${Date.now()}`, { cache: "no-store" });
-        if (resp.ok) {
-          const blob = await resp.blob();
-          const prev = debugScreenImg.dataset.blobUrl;
-          const next = URL.createObjectURL(blob);
-          debugScreenImg.src = next;
-          debugScreenImg.dataset.blobUrl = next;
-          if (prev) URL.revokeObjectURL(prev);
-        }
-      } catch (_) {
-      } finally {
-        debugScreenBusy = false;
-      }
-    }
-
     async function forceOpenLoginDialog() {
+      if (finished) return;
       const { data } = await apiJson("/login/open", "POST", { force: true });
       showToast(data.message || "已重新尝试拉起登录弹窗", !data.ok);
-      refreshDebugScreen();
     }
-
-    async function reloadCloudPage() {
-      await apiJson("/operator", "POST", { method: "reload", params: {} });
-      showToast("已刷新云游戏页面");
-      setTimeout(refreshDebugScreen, 800);
-    }
-
-    debugScreenImg.addEventListener("pointerdown", async (e) => {
-      if (!debugOpen || finished) return;
-      e.preventDefault();
-      debugPointerDown = true;
-      debugScreenImg.setPointerCapture(e.pointerId);
-      const pt = mapImageCoords(debugScreenImg, e.clientX, e.clientY, 1920, 1080);
-      await apiJson("/operator", "POST", { method: "pointer", params: { action: "down", x: pt.x, y: pt.y, button: "left" } });
-    });
-    debugScreenImg.addEventListener("pointermove", async (e) => {
-      if (!debugPointerDown || !debugOpen || finished) return;
-      const now = Date.now();
-      if (now - debugLastMoveAt < 50) return;
-      debugLastMoveAt = now;
-      const pt = mapImageCoords(debugScreenImg, e.clientX, e.clientY, 1920, 1080);
-      await apiJson("/operator", "POST", { method: "pointer", params: { action: "move", x: pt.x, y: pt.y, button: "left" } });
-    });
-    debugScreenImg.addEventListener("pointerup", async (e) => {
-      if (!debugPointerDown || !debugOpen || finished) return;
-      debugPointerDown = false;
-      const pt = mapImageCoords(debugScreenImg, e.clientX, e.clientY, 1920, 1080);
-      await apiJson("/operator", "POST", { method: "pointer", params: { action: "up", x: pt.x, y: pt.y, button: "left" } });
-      setTimeout(refreshDebugScreen, 300);
-    });
 
     phoneInput.addEventListener("input", () => {
       phoneInput.value = cleanDigits(phoneInput.value, 11);
@@ -1185,9 +1103,6 @@
     setInterval(() => {
       if (!finished) checkStatus(false);
     }, 2500);
-    setInterval(() => {
-      if (!finished && debugOpen) refreshDebugScreen();
-    }, 1000);
   </script>
 </body>
 </html>

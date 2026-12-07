@@ -1,12 +1,36 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 import hashlib
 from typing import Any
 from urllib.parse import quote
 
 import httpx
+
+_SHARED_SRA_CLIENTS: dict[str, httpx.AsyncClient] = {}
+_MAX_SHARED_CLIENTS = 4
+
+
+def _get_shared_sra_client(base_url: str, timeout: float) -> httpx.AsyncClient:
+    client = _SHARED_SRA_CLIENTS.get(base_url)
+    if client is None or getattr(client, "is_closed", False):
+        if len(_SHARED_SRA_CLIENTS) >= _MAX_SHARED_CLIENTS:
+            oldest_key = next(iter(_SHARED_SRA_CLIENTS))
+            _SHARED_SRA_CLIENTS.pop(oldest_key, None)
+        client = httpx.AsyncClient(timeout=timeout)
+        _SHARED_SRA_CLIENTS[base_url] = client
+    return client
+
+
+async def close_sra_http_clients() -> None:
+    """Close all pooled SRA httpx.AsyncClient instances on shutdown/reload."""
+    clients = list(_SHARED_SRA_CLIENTS.values())
+    _SHARED_SRA_CLIENTS.clear()
+    for client in clients:
+        with suppress(Exception):
+            await client.aclose()
 
 _DEFAULT_TASKS_CONFIG_VERSION = 4
 
@@ -152,7 +176,7 @@ class SRAClient:
         self.base_url = normalize_base_url(base_url)
         self.access_token = access_token.strip()
         self.timeout = max(3.0, float(timeout))
-        self._client_factory = client_factory or httpx.AsyncClient
+        self._client_factory = client_factory
 
     def _headers(self, *, include_auth: bool = True) -> dict[str, str]:
         headers: dict[str, str] = {}
@@ -171,13 +195,24 @@ class SRAClient:
     ) -> httpx.Response:
         url = f"{self.base_url}{path}"
         try:
-            async with self._client_factory(timeout=self.timeout) as client:
+            if self._client_factory is not None:
+                async with self._client_factory(timeout=self.timeout) as client:
+                    response = await client.request(
+                        method,
+                        url,
+                        headers=self._headers(include_auth=include_auth),
+                        json=json_body,
+                        params=params,
+                    )
+            else:
+                client = _get_shared_sra_client(self.base_url, self.timeout)
                 response = await client.request(
                     method,
                     url,
                     headers=self._headers(include_auth=include_auth),
                     json=json_body,
                     params=params,
+                    timeout=self.timeout,
                 )
         except httpx.TimeoutException as exc:
             raise SRAClientError("请求 SRA 服务端超时，请检查服务是否在线") from exc

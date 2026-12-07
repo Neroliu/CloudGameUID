@@ -10,13 +10,6 @@ from typing import Any
 
 from gsuid_core.logger import logger
 
-from ..cloudgameuid_core.coordinator import (
-    GLOBAL_COORDINATOR,
-    CloudTaskContext,
-    CloudTaskCoordinator,
-    CloudTaskEntry,
-)
-from ..utils.sender import SendFunc, format_duration, is_bot_owner, safe_send, send_at_user
 from .bindings import OKWWBindingStore, OKWWBoundAccount
 from .client import (
     EXIT_LOGIN_REQUIRED,
@@ -30,9 +23,24 @@ from .client import (
 )
 from .login_web import (
     OKWW_LOGIN_STORE,
+    OKWW_WEB_ROUTE_PREFIX,
     OKWWLoginSession,
     OKWWLoginSessionStore,
     build_login_link_payload,
+)
+from ..cloudgameuid_core.coordinator import (
+    GLOBAL_COORDINATOR,
+    CloudTaskContext,
+    CloudTaskCoordinator,
+    CloudTaskEntry,
+)
+from ..utils.sender import (
+    SendFunc,
+    format_duration,
+    is_bot_owner,
+    mask_user_id,
+    safe_send,
+    send_at_user,
 )
 
 QueueSendResolver = Callable[[str, OKWWBoundAccount], Awaitable[SendFunc | None]]
@@ -71,6 +79,9 @@ def format_status_text(
     cloud_status: OKWWCloudStatus | None = None,
     active_entry: CloudTaskEntry | None = None,
     pending_count: int = 0,
+    *,
+    viewer_user_id: str | None = None,
+    is_owner: bool = False,
 ) -> str:
     running_label = task_status.current_task_name or task_status.current_task or "准备中"
     task_state = (
@@ -90,9 +101,14 @@ def format_status_text(
     if active_entry is not None:
         elapsed = format_duration(time.monotonic() - (active_entry.started_at or active_entry.queued_at))
         auto_tag = "[自动每日]" if active_entry.is_auto_daily else ""
+        shown_qq = (
+            active_entry.user_id
+            if (is_owner or (viewer_user_id is not None and str(active_entry.user_id) == str(viewer_user_id)))
+            else mask_user_id(active_entry.user_id)
+        )
         lines.append(
             f"🎮 全局队列占用：[{active_entry.game_label}] {auto_tag}{active_entry.session_label}"
-            f"（{active_entry.alias} / QQ {active_entry.user_id}，已运行 {elapsed}）"
+            f"（{active_entry.alias} / QQ {shown_qq}，已运行 {elapsed}）"
         )
     elif task_status.is_running:
         lines.append("👤 当前占用：OK-WW 服务端外部任务运行中")
@@ -164,12 +180,9 @@ class OKWWSessionManager:
                 await client.stop_browser()
 
     async def _ensure_tasks_policy_safely(self, client: OKWWClient, tasks: list[str]) -> None:
-        ensure_fn = getattr(client, "ensure_task_config_policy", None)
-        if not callable(ensure_fn):
+        if not hasattr(client, "ensure_task_config_policy"):
             return
-        customized = bool(
-            getattr(self.bindings, "is_daily_additional_customized", lambda: False)()
-        )
+        customized = self.bindings.is_daily_additional_customized()
         seen: set[str] = set()
         for task_id in tasks:
             tid = str(task_id or "").strip()
@@ -178,12 +191,12 @@ class OKWWSessionManager:
             seen.add(tid)
             try:
                 try:
-                    detail = await ensure_fn(
+                    detail = await client.ensure_task_config_policy(
                         tid,
                         allow_default_additional_upgrade=not customized,
                     )
                 except TypeError:
-                    detail = await ensure_fn(tid)
+                    detail = await client.ensure_task_config_policy(tid)
                 if tid == "DailyTask" and isinstance(detail, dict):
                     fields = {
                         str(f.get("key") or ""): f.get("value")
@@ -258,13 +271,22 @@ class OKWWSessionManager:
         login_ttl: float,
         forward: bool = True,
         use_qr: bool = False,
-        tencent_word: bool = False,
-        is_group: bool = True,
+        is_group: bool = False,
         bot_id: str = "",
         temp_dir: Path | None = None,
         poll_interval: float = 3.0,
         force_web_login: bool = False,
     ) -> Any:
+        if is_group:
+            return (
+                f"🔒 为防止一次性登录链接在群聊泄露或被他人劫持，请私聊机器人发送 {cmd_prefix}登录。"
+            )
+        clean_base_url = login_base_url.strip().rstrip("/")
+        if not clean_base_url:
+            return (
+                "❌ 未配置 OK-WW 网页登录域名（OKWWLoginUrl），为保障手机号与验证码传输安全，"
+                "已拒绝回退明文 HTTP。请管理员在插件配置中填写 HTTPS 反向代理地址（如 https://bot.example.com）。"
+            )
         existing_account = (
             self.bindings.resolve_account(user_id, requested_alias)
             if (requested_alias and requested_alias.strip())
@@ -392,7 +414,7 @@ class OKWWSessionManager:
             self._active = session
             ctx.set_abort(self._build_abort_callback(client, session))
 
-            login_url = f"{login_base_url.rstrip('/')}/okww/i/{login_sess.token}"
+            login_url = f"{clean_base_url}{OKWW_WEB_ROUTE_PREFIX}/i/{login_sess.token}"
             payload = await build_login_link_payload(
                 user_id=str(user_id),
                 alias=alias,
@@ -400,8 +422,7 @@ class OKWWSessionManager:
                 ttl_seconds=login_ttl,
                 forward=forward,
                 use_qr=use_qr,
-                tencent_word=tencent_word,
-                is_group=is_group,
+                is_group=False,
                 bot_id=bot_id,
                 temp_dir=temp_dir,
             )

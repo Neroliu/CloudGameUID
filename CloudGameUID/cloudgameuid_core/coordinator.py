@@ -10,7 +10,14 @@ from typing import Any
 
 from gsuid_core.logger import logger
 
-from ..utils.sender import SendFunc, format_duration, is_bot_owner, safe_send, send_at_user
+from ..utils.sender import (
+    SendFunc,
+    format_duration,
+    is_bot_owner,
+    mask_user_id,
+    safe_send,
+    send_at_user,
+)
 
 AbortFunc = Callable[[str], Awaitable[str | None]]
 ExecuteFunc = Callable[["CloudTaskContext"], Awaitable[None]]
@@ -487,7 +494,45 @@ class CloudTaskCoordinator:
             f"⏳ 当前由其他用户正在执行 [{active.game_label}] {active.session_label}，请等待完成后再查看。",
         )
 
-    def format_queue_text(self, *, cmd_prefix: str = "cg") -> str:
+    async def shutdown(self, *, abort_timeout: float = 10.0) -> None:
+        """Gracefully cancel pending and active cloud tasks on Core shutdown or plugin reload."""
+        async with self._lock:
+            dropped = list(self._queue)
+            self._queue.clear()
+            active = self._active
+            active_task = self._active_task
+            self._active = None
+            self._active_task = None
+
+        for item in dropped:
+            item.stop_reason = "shutdown"
+            item.cancel_event.set()
+            item.done_event.set()
+
+        if active is not None:
+            active.stop_reason = "shutdown"
+            active.cancel_event.set()
+            if active.abort is not None:
+                with suppress(Exception):
+                    await asyncio.wait_for(active.abort("shutdown"), timeout=abort_timeout)
+            if active_task is not None and not active_task.done():
+                active_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await active_task
+            active.done_event.set()
+
+    def format_queue_text(
+        self,
+        *,
+        cmd_prefix: str = "cg",
+        viewer_user_id: str | None = None,
+        is_owner: bool = False,
+    ) -> str:
+        def _display_qq(target_uid: str) -> str:
+            if is_owner or (viewer_user_id is not None and str(target_uid) == str(viewer_user_id)):
+                return str(target_uid)
+            return mask_user_id(target_uid)
+
         active = self._active
         pending = list(self._queue)
         lines = ["🎮 云游戏全局共享队列状态"]
@@ -496,7 +541,7 @@ class CloudTaskCoordinator:
             auto_tag = "[自动每日]" if active.is_auto_daily else ""
             lines.append(
                 f"▶️ 正在执行：#{active.task_id} [{active.game_label}] {auto_tag}{active.session_label}"
-                f" | 账号：{active.alias} | QQ {active.user_id} | 已运行 {elapsed}"
+                f" | 账号：{active.alias} | QQ {_display_qq(active.user_id)} | 已运行 {elapsed}"
             )
         else:
             lines.append("🟢 当前状态：空闲（无运行中任务）")
@@ -507,7 +552,7 @@ class CloudTaskCoordinator:
                 auto_tag = "[自动每日]" if item.is_auto_daily else ""
                 lines.append(
                     f"{idx}. #{item.task_id} [{item.game_label}] {auto_tag}{item.session_label}"
-                    f" | 账号：{item.alias} | QQ {item.user_id}"
+                    f" | 账号：{item.alias} | QQ {_display_qq(item.user_id)}"
                 )
             lines.append(f"💡 发送 {cmd_prefix}取消[序号] 可取消排队，主人发送 {cmd_prefix}强停 可中断当前任务。")
         else:

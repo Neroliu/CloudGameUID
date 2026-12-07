@@ -5,19 +5,25 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 import time
-from typing import Any
 
 from gsuid_core.logger import logger
 
+from .bindings import BoundAccount, SRABindingStore
+from .client import SRAClient, SRAClientError, SRAQRCode, SRATaskStatus
 from ..cloudgameuid_core.coordinator import (
     GLOBAL_COORDINATOR,
     CloudTaskContext,
     CloudTaskCoordinator,
     CloudTaskEntry,
 )
-from ..utils.sender import SendFunc, format_duration, is_bot_owner, safe_send, send_at_user
-from .bindings import BoundAccount, SRABindingStore
-from .client import SRAClient, SRAClientError, SRAQRCode, SRATaskStatus
+from ..utils.sender import (
+    SendFunc,
+    format_duration,
+    is_bot_owner,
+    mask_user_id,
+    safe_send,
+    send_at_user,
+)
 
 QueueSendResolver = Callable[[str, BoundAccount], Awaitable[SendFunc | None]]
 
@@ -82,15 +88,23 @@ def format_status_text(
     status: SRATaskStatus,
     active_entry: CloudTaskEntry | None = None,
     pending_count: int = 0,
+    *,
+    viewer_user_id: str | None = None,
+    is_owner: bool = False,
 ) -> str:
     state_label = _STATUS_LABELS.get(status.status, status.status)
     lines = [f"📊 SRA 当前状态：{state_label} ({status.status})"]
     if active_entry is not None:
         elapsed = format_duration(time.monotonic() - (active_entry.started_at or active_entry.queued_at))
         auto_tag = "[自动每日]" if active_entry.is_auto_daily else ""
+        shown_qq = (
+            active_entry.user_id
+            if (is_owner or (viewer_user_id is not None and str(active_entry.user_id) == str(viewer_user_id)))
+            else mask_user_id(active_entry.user_id)
+        )
         lines.append(
             f"🎮 全局队列占用：[{active_entry.game_label}] {auto_tag}{active_entry.session_label}"
-            f"（{active_entry.alias} / QQ {active_entry.user_id}，已运行 {elapsed}）"
+            f"（{active_entry.alias} / QQ {shown_qq}，已运行 {elapsed}）"
         )
     elif status.is_running:
         lines.append("👤 当前占用：SRA 服务端外部任务运行中")
@@ -299,7 +313,8 @@ class SRASessionManager:
             prefix = "▶️ 排队已轮到你！\n" if ctx.was_queued else ""
             await ctx.report_started(
                 f"{prefix}🚀 已为账号【{alias}】发起云游戏扫码登录，正在获取二维码...\n"
-                "扫码后请等待 SRA 完成登录态 Cookie 保存与自动进入游戏（完成前请勿停止）。"
+                "扫码后请等待 SRA 完成登录态 Cookie 保存与自动进入游戏（完成前请勿停止）。\n"
+                "⚠️ 风险提示：游戏自动化存在违反服务条款与封禁风险；登录态保存于 Bot 部署者自建 SRA 服务端而非官方服务器，请仅在信任的私人 Bot 使用。"
             )
             await self._poll_session(
                 session,

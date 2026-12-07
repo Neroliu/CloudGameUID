@@ -1,5 +1,5 @@
-import tempfile
 from pathlib import Path
+import tempfile
 import unittest
 
 from tests.support import load_modules

@@ -1,6 +1,6 @@
 import asyncio
-import tempfile
 from pathlib import Path
+import tempfile
 import unittest
 
 from tests.support import load_modules, stub_module
@@ -198,11 +198,15 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_okww_and_cg_command_parsers(self):
-        class _DummySV:
-            def __init__(self, *a, **kw):
-                pass
+        registered_svs = []
 
-            def on_regex(self, *a, **kw):
+        class _DummySV:
+            def __init__(self, name="", *a, **kw):
+                self.name = name
+                self.kw = kw
+
+            def on_regex(self, pattern, *a, **kw):
+                registered_svs.append((self.name, self.kw, pattern))
                 return lambda fn: fn
 
         scheduled_jobs = []
@@ -216,8 +220,9 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
                 return _dec
 
         class _DummyCfgField:
-            def __init__(self, title, desc, data):
+            def __init__(self, title, desc, data, **kw):
                 self.data = data
+                self.kw = kw
 
         class _DummyStringConfig:
             def __init__(self, name, path, default):
@@ -233,7 +238,15 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
             TimeoutException=Exception,
             RequestError=Exception,
         )
+        import re
+        import sys
+
         with tempfile.TemporaryDirectory() as tmpdir:
+            def _fake_get_res_path(sub=None):
+                base = Path(tmpdir)
+                return base / sub if isinstance(sub, str) else base
+
+            sys_path_before = list(sys.path)
             stubs = {
                 "httpx": httpx_stub,
                 "gsuid_core.aps": stub_module("gsuid_core.aps", scheduler=_DummySched()),
@@ -244,14 +257,17 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
                 ),
                 "gsuid_core.sv": stub_module("gsuid_core.sv", SV=_DummySV),
                 "gsuid_core.data_store": stub_module(
-                    "gsuid_core.data_store", get_res_path=lambda: Path(tmpdir)
+                    "gsuid_core.data_store", get_res_path=_fake_get_res_path
                 ),
                 "gsuid_core.utils.plugins_config.models": stub_module(
                     "gsuid_core.utils.plugins_config.models",
                     GSC=object,
                     GsBoolConfig=_DummyCfgField,
+                    GsFloatConfig=_DummyCfgField,
+                    GsIntConfig=_DummyCfgField,
                     GsListStrConfig=_DummyCfgField,
                     GsStrConfig=_DummyCfgField,
+                    GsTimeRConfig=_DummyCfgField,
                 ),
                 "gsuid_core.utils.plugins_config.gs_config": stub_module(
                     "gsuid_core.utils.plugins_config.gs_config",
@@ -279,20 +295,43 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
                 ],
                 stubs,
             )
+            res_mod = loaded["CloudGameUID/utils/resource/RESOURCE_PATH.py"]
+            cfg_def = loaded["CloudGameUID/cloudgameuid_config/config_default.py"]
             cg_init = loaded["CloudGameUID/cloudgameuid_core/__init__.py"]
             okww_init = loaded["CloudGameUID/cloudgameuid_okww/__init__.py"]
 
-            # Verify cron job names/IDs are unique and never collide with StarRailUID's `sra_auto_daily_job`
+            # P0-4: RESOURCE_PATH MUST NOT inject MAIN_PATH into sys.path
+            self.assertNotIn(str(res_mod.MAIN_PATH), sys.path)
+            self.assertEqual(sys.path, sys_path_before)
+
+            # P0-6: Access tokens MUST set secret=True
+            self.assertTrue(cfg_def.CONFIG_DEFAULT["SRAAccessToken"].kw.get("secret"))
+            self.assertTrue(cfg_def.CONFIG_DEFAULT["OKWWAccessToken"].kw.get("secret"))
+
+            # P0-1: No catch-all regex, and natural chat must never match any SV trigger
+            for sv_name, _, pattern in registered_svs:
+                self.assertNotIn(r"^(?P<raw>[\s\S]+)$", pattern, f"{sv_name} used catch-all regex")
+                for chat in ("你好", "云游戏画质不错", "cg图好看", "sra好用吗", "okww怎么样"):
+                    self.assertIsNone(re.search(pattern, chat), f"{sv_name} matched chat: {chat}")
+
+            # Verify OK-WW login SV is restricted to area="DIRECT"
+            login_svs = [kw for name, kw, _ in registered_svs if name == "云游戏OKWW登录"]
+            self.assertTrue(login_svs and login_svs[0].get("area") == "DIRECT")
+
+            # Verify cron job names/IDs are unique and replace_existing=True
             job_names = {name for name, _ in scheduled_jobs}
             job_ids = {kw.get("id") for _, kw in scheduled_jobs}
             self.assertIn("cloudgameuid_okww_auto_daily_job", job_names)
             self.assertIn("cloudgameuid_sra_auto_daily_job", job_names)
             self.assertNotIn("sra_auto_daily_job", job_names)
             self.assertEqual(job_ids, {"cloudgameuid_okww_auto_daily", "cloudgameuid_sra_auto_daily"})
+            self.assertTrue(all(kw.get("replace_existing") is True for _, kw in scheduled_jobs))
 
             self.assertEqual(cg_init.parse_cg_command("cg队列", "cg"), (True, "queue", ""))
             self.assertEqual(cg_init.parse_cg_command("cg强停", "cg"), (True, "stop", ""))
             self.assertEqual(cg_init.parse_cg_command("云游戏帮助", "cg"), (True, "help", ""))
+            self.assertEqual(cg_init.parse_cg_command("云游戏画质不错", "cg"), (False, "", ""))
+            self.assertEqual(cg_init.parse_cg_command("云游戏", "cg"), (False, "", ""))
 
             self.assertEqual(okww_init.parse_okww_command("okww登录大号", "okww"), (True, "login", "大号"))
             self.assertEqual(okww_init.parse_okww_command("okww单任务刷4C1", "okww"), (True, "single", "刷4C1"))
@@ -335,8 +374,8 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(okww_init.parse_okww_command("okww开启1", "okww"), (True, "task_config_on", "1"))
             self.assertEqual(okww_init.parse_okww_command("okww关闭任务完成后退出", "okww"), (True, "task_config_off", "任务完成后退出"))
             self.assertEqual(okww_init.parse_okww_command("okww重置配置每日", "okww"), (True, "task_config_reset", "每日"))
-            self.assertEqual(okww_init.parse_okww_command("okww全局配置", "okww"), (True, "unknown", "全局配置"))
-            self.assertEqual(okww_init.parse_okww_command("okww修改全局配置 月卡配置 1 关", "okww"), (True, "unknown", "修改全局配置 月卡配置 1 关"))
+            self.assertEqual(okww_init.parse_okww_command("okww全局配置", "okww"), (False, "", ""))
+            self.assertEqual(okww_init.parse_okww_command("okww修改全局配置 月卡配置 1 关", "okww"), (False, "", ""))
 
             # Locked Exit After Task rendering & owner-only command enforcement
             sample_fields = [
@@ -405,18 +444,35 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
                 async def get_screenshot(self):
                     return b"\xff\xd8SHOT"
 
-            okww_init._build_client = lambda: _DummyClient()
+            okww_init._build_client = _DummyClient
             okww_init._BINDING_STORE.bind_account("20001", "大号", "okww_20001_大号", session_valid=True)
 
             fake_bot = _FakeBot()
             normal_ev = _FakeEvent(user_id="20001", user_pm=6)
             other_ev = _FakeEvent(user_id="20002", user_pm=6)
+            owner_ev = _FakeEvent(user_id="99999", user_pm=0)
 
-            for restricted_action in ("enter_game", "restart_browser", "stop_browser", "logs", "configs"):
+            for restricted_action in (
+                "enter_game",
+                "restart_browser",
+                "stop_browser",
+                "logs",
+                "configs",
+                "test",
+                "task_config_on",
+                "task_config_off",
+                "task_config_set",
+                "task_config_reset",
+            ):
                 sent_messages.clear()
                 await okww_init.handle_okww_command(fake_bot, normal_ev, restricted_action, "")
                 self.assertEqual(len(sent_messages), 1, f"{restricted_action} should reply once")
                 self.assertIn("仅 Bot 主人", sent_messages[0], f"{restricted_action} must be owner-only")
+
+            # Group chat login must be rejected
+            sent_messages.clear()
+            await okww_init.handle_okww_command(fake_bot, normal_ev, "login", "")
+            self.assertIn("私聊", sent_messages[0])
 
             # Screenshot: denied when idle, allowed for the user currently running a task, denied for others
             sent_messages.clear()
@@ -443,13 +499,13 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
             finally:
                 okww_init._SESSION_MANAGER._active = None
 
-            # Locked Exit After Task cannot be disabled via okww关闭 or okww修改配置
+            # Locked Exit After Task cannot be disabled even by Bot owner
             sent_messages.clear()
-            await okww_init.handle_okww_command(fake_bot, normal_ev, "task_config_off", "任务完成后退出")
+            await okww_init.handle_okww_command(fake_bot, owner_ev, "task_config_off", "任务完成后退出")
             self.assertIn("不可更改", sent_messages[0])
 
             sent_messages.clear()
-            await okww_init.handle_okww_command(fake_bot, normal_ev, "task_config_set", "任务完成后退出 关")
+            await okww_init.handle_okww_command(fake_bot, owner_ev, "task_config_set", "任务完成后退出 关")
             self.assertIn("不可更改", sent_messages[0])
 
             # Disallowed task rejected in task_config / single / set_tasks

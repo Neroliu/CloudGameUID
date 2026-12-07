@@ -23,6 +23,9 @@ select = [
 ignore = [
   "PLR2004",
   "E501",
+  "RUF001",
+  "RUF002",
+  "RUF003",
   "PLR0912",
   "PLR0915",
   "PLR0913",

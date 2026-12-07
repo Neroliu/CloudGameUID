@@ -1,0 +1,41 @@
+line-length = 108
+target-version = "py310"
+exclude = ["pyproject.toml", "**/*.toml"]
+
+[lint]
+select = [
+  "E",
+  "W",
+  "F",
+  "I",
+  "RUF",
+  "UP",
+  "PLW",
+  "PLR",
+  "PLE",
+  "PTH",
+  "PIE",
+  "C4",
+  "B",
+  "ASYNC",
+  "Q",
+]
+ignore = [
+  "E501",
+  "RUF001",
+  "RUF002",
+  "RUF003",
+  "PLR0911",
+  "PLR0912",
+  "PLR0913",
+  "PLR0915",
+  "PLR2004",
+  "PLW0603",
+]
+
+[lint.isort]
+case-sensitive = true
+force-sort-within-sections = true
+combine-as-imports = true
+order-by-type = true
+relative-imports-order = "closest-to-furthest"
