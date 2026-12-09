@@ -165,8 +165,16 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(okww_client.run_called, 0)
             self.assertEqual(len(coord.pending_entries), 1)
 
-            # 3. Bot owner force-interrupts running SRA (even via okww stop!)
-            stop_reply = await okww_mgr.stop_current(okww_client, user_id="99999", user_pm=0)
+            # 3. Game-specific stop (`okww停止`) MUST NOT stop SRA even for Bot owner!
+            wrong_game_stop = await okww_mgr.stop_current(okww_client, user_id="99999", user_pm=0)
+            self.assertIn("当前没有正在运行的", wrong_game_stop)
+            self.assertIn("未予停止", wrong_game_stop)
+            self.assertEqual(sra_client.stop_called, 0)
+            self.assertEqual(coord.active_entry.game_id, "sra")
+
+            # 4. Global `cg强停` (game_id=None) lets Bot owner force-interrupt running SRA
+            ok_force, stop_reply = await coord.stop_current(user_id="99999", user_pm=0)
+            self.assertTrue(ok_force)
             self.assertIn("已强制中断", stop_reply)
             self.assertEqual(sra_client.stop_called, 1)
             self.assertEqual(sra_client.exit_called, 1)
@@ -196,6 +204,83 @@ class CrossGameSharedQueueE2ETests(unittest.IsolatedAsyncioTestCase):
                     for m in sra_msgs
                 )
             )
+
+    async def test_sra_stop_never_stops_running_okww_even_for_bot_owner(self):
+        class _BlockingOKWWClient:
+            def __init__(self, task_cls, cloud_cls):
+                self.task_cls = task_cls
+                self.cloud_cls = cloud_cls
+                self.running = False
+                self.stop_called = 0
+
+            async def get_task_status(self):
+                return self.task_cls(running=self.running, current_task="DailyTask" if self.running else "")
+
+            async def get_cloud_status(self, *, inspect=True):
+                return self.cloud_cls(state="in_game" if self.running else "stopped", connected=self.running)
+
+            async def stop_browser(self):
+                self.stop_called += 1
+                self.running = False
+                return self.cloud_cls(state="stopped", connected=False)
+
+            async def stop_backend(self):
+                self.stop_called += 1
+                self.running = False
+                return self.cloud_cls(state="stopped", connected=False)
+
+            async def stop_task(self):
+                self.stop_called += 1
+                self.running = False
+                return True, "stopped"
+
+            async def run_tasks(self, tasks, *, account_tag=None, exit_browser_after=True, notify=False):
+                self.running = True
+                return True, "started"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            coord = self.coord_mod.CloudTaskCoordinator()
+            sra_store = self.sra_bind.SRABindingStore(Path(tmpdir) / "sra.json")
+            okww_store = self.okww_bind.OKWWBindingStore(Path(tmpdir) / "okww.json")
+            okww_store.bind_account("99999", "鸣潮大号", "okww_99999_鸣潮大号", session_valid=True)
+
+            sra_mgr = self.sra_sess.SRASessionManager(sra_store, coordinator=coord)
+            okww_mgr = self.okww_sess.OKWWSessionManager(
+                okww_store, coordinator=coord, login_store=self.okww_web.OKWWLoginSessionStore()
+            )
+            sra_client = _BlockingSRAClient(self.sra_cli.SRATaskStatus, self.sra_cli.SRAQRCode)
+            okww_client = _BlockingOKWWClient(self.okww_cli.OKWWTaskStatus, self.okww_cli.OKWWCloudStatus)
+
+            async def _noop_send(_):
+                pass
+
+            # Owner starts an OK-WW daily task
+            r_okww = await okww_mgr.start_task(
+                okww_client,
+                user_id="99999",
+                user_pm=0,
+                selector=None,
+                default_tasks=["DailyTask"],
+                send=self.sender_mod.SessionSender(_noop_send, user_id="99999", is_group=True),
+                cmd_prefix="okww",
+                poll_interval=0.05,
+            )
+            self.assertIn("已启动 OK-WW", r_okww)
+            self.assertEqual(coord.active_entry.game_id, "okww")
+
+            # Owner sends `sra停止` -> MUST NOT stop OK-WW!
+            sra_stop_reply = await sra_mgr.stop_current(sra_client, user_id="99999", user_pm=0)
+            self.assertIn("当前没有正在运行的 星铁 SRA 任务", sra_stop_reply)
+            self.assertIn("未予停止", sra_stop_reply)
+            self.assertEqual(okww_client.stop_called, 0)
+            self.assertIsNotNone(coord.active_entry)
+            self.assertEqual(coord.active_entry.game_id, "okww")
+
+            # Owner sends `okww停止` -> stops OK-WW cleanly
+            okww_stop_reply = await okww_mgr.stop_current(okww_client, user_id="99999", user_pm=0)
+            self.assertIn("已停止", okww_stop_reply)
+            self.assertGreaterEqual(okww_client.stop_called, 1)
+            self.assertIsNone(coord.active_entry)
 
     async def test_okww_and_cg_command_parsers(self):
         registered_svs = []

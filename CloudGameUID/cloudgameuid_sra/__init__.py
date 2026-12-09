@@ -387,7 +387,7 @@ def _format_help(cmd: str) -> str:
             f"• {cmd}开启<任务项>[序号/别名] / {cmd}关闭<任务项>[序号/别名]：开关清体力/领奖励/货币战争/差分宇宙等（完成后退出默认锁定）",
             f"• {cmd}开启自动每日[序号/别名]：开启每天 {hour:02d}:{minute:02d} 按共享队列自动每日（需有可用 Cookie）",
             f"• {cmd}关闭自动每日[序号/别名]：关闭自动每日 / {cmd}自动每日列表 查看队列",
-            f"• {cmd}状态 / {cmd}停止 / {cmd}取消排队：查看状态、停止任务或取消排队（主人可跨游戏强停任意任务）",
+            f"• {cmd}状态 / {cmd}停止 / {cmd}取消排队：查看状态、停止 SRA 任务或取消 SRA 排队（跨游戏强停请使用 cg强停）",
             f"• {cmd}截图：查看当前游戏截图（仅主人或当前正在执行任务的用户可用）",
             f"• [仅主人] {cmd}日志[条数] / {cmd}配置 / {cmd}测试 / {cmd}立即自动每日：管理与调试指令",
         ]
@@ -654,7 +654,7 @@ async def _handle_local_action(
             user_id=user_id,
             user_pm=user_pm,
             selector=rest or None,
-            game_id=None if is_bot_owner(user_pm) else GAME_ID,
+            game_id=GAME_ID,
         )
         await bot.send(msg)
         return True

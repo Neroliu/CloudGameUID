@@ -900,13 +900,26 @@ class OKWWSessionManager:
         owner = is_bot_owner(user_pm)
         active = self.coordinator.active_entry
         if active is not None:
-            if owner or (active.user_id == str(user_id) and active.game_id == GAME_ID):
-                _, msg = await self.coordinator.stop_current(
+            if active.game_id == GAME_ID:
+                if owner or active.user_id == str(user_id):
+                    _, msg = await self.coordinator.stop_current(
+                        user_id=user_id,
+                        user_pm=user_pm,
+                        game_id=GAME_ID,
+                    )
+                    return msg
+                cancelled, cancel_msg = await self.coordinator.cancel_queued(
                     user_id=user_id,
                     user_pm=user_pm,
-                    game_id=None if owner else GAME_ID,
+                    game_id=GAME_ID,
                 )
-                return msg
+                if cancelled:
+                    return cancel_msg
+                return (
+                    f"⏳ 当前正在执行其他用户的 [{active.game_label}] {active.session_label}，"
+                    "仅本人或 Bot 主人可停止。"
+                )
+
             cancelled, cancel_msg = await self.coordinator.cancel_queued(
                 user_id=user_id,
                 user_pm=user_pm,
@@ -914,9 +927,16 @@ class OKWWSessionManager:
             )
             if cancelled:
                 return cancel_msg
+            if owner:
+                status = await client.get_task_status()
+                cloud = await client.get_cloud_status(inspect=False)
+                if status.is_running or cloud.connected:
+                    await self._stop_backend_safely(client, context="停止外部任务")
+                    return "⏹️ 已停止 OK-WW 服务端外部任务并关闭无头浏览器（未影响其它游戏任务）。"
             return (
-                f"⏳ 当前正在执行其他用户的 [{active.game_label}] {active.session_label}，"
-                "仅本人或 Bot 主人可停止。"
+                f"ℹ️ 当前没有正在运行的 {GAME_LABEL} 任务"
+                f"（共享队列正由 [{active.game_label}] {active.session_label} 占用，未予停止）。\n"
+                f"如需停止 [{active.game_label}]，请使用对应游戏停止指令或全局 cg强停。"
             )
 
         status = await client.get_task_status()

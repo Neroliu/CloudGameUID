@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
+import re
 import time
 
 from gsuid_core.logger import logger
@@ -36,7 +37,11 @@ _QR_TRIGGER_KEYWORDS = (
     "二维码已更新",
 )
 _QR_SCANNED_KEYWORDS = ("扫码登录成功",)
-_COOKIE_SAVED_KEYWORDS = ("已保存账号", "检测到已登录状态", "登录成功")
+_ALREADY_LOGGED_IN_KEYWORDS = ("检测到已登录状态",)
+_COOKIE_SAVED_KEYWORDS = ("已保存账号",)
+_LOGIN_REUSE_OK_KEYWORDS = ("已保存账号", "检测到已登录状态", "登录成功")
+_RE_COOKIE_SAVED = re.compile(r"已保存账号\s+(\S+?)\s+的登录态")
+_RE_COOKIE_RESTORED = re.compile(r"已恢复账号\s+(\S+?)\s+的登录态")
 _COOKIE_MISSING_KEYWORDS = ("尚未保存登录态",)
 _LOGIN_FAILURE_KEYWORDS = (
     "登录失败",
@@ -136,9 +141,12 @@ class ActiveSession:
     baseline_session_id: str = ""
     last_sent_qr_hash: str | None = None
     qr_notified: bool = False
+    qr_scanned_seen: bool = False
     qr_scanned_notified: bool = False
     cookie_saved: bool = False
     cookie_missing: bool = False
+    cookie_contaminated: bool = False
+    contamination_reason: str = ""
     login_fallback_notified: bool = False
     auto_login_retried: bool = False
     needs_relogin_reset: bool = False
@@ -169,6 +177,7 @@ class SRASessionManager:
         self.bindings = bindings
         self.coordinator = coordinator or GLOBAL_COORDINATOR
         self._active: ActiveSession | None = None
+        self._last_config_name: str = ""
         self._max_qr_duration = max_qr_duration
         self._max_task_duration = max_task_duration
 
@@ -208,6 +217,19 @@ class SRASessionManager:
                 break
             await asyncio.sleep(0.5)
         return await self._exit_game_safely(client, context=context)
+
+    async def _prepare_clean_browser(
+        self,
+        client: SRAClient,
+        target_config: str | None,
+        *,
+        force_close: bool = False,
+    ) -> None:
+        """Close any idle pooled SRA browser before QR login or when switching accounts."""
+        target = (target_config or "").strip()
+        switching = bool(self._last_config_name and target and self._last_config_name != target)
+        if force_close or switching:
+            await self._exit_game_safely(client, context="切换账号/重登前清理浏览器")
 
     async def _capture_baseline(self, client: SRAClient) -> tuple[str | None, list[str]]:
         qr_hash: str | None = None
@@ -280,6 +302,7 @@ class SRASessionManager:
                     await ctx.report_started("⏳ SRA 服务端当前正在执行外部任务，请稍后再试。")
                     return
 
+            await self._prepare_clean_browser(client, config_name, force_close=True)
             await client.ensure_qr_account_config(
                 config_name,
                 template_name=template_config,
@@ -292,6 +315,7 @@ class SRASessionManager:
                     await client.set_config_relogin(config_name, False)
                 await ctx.report_started(f"❌ 启动云游戏扫码登录失败：{msg or '未知错误'}")
                 return
+            self._last_config_name = config_name
 
             session = ActiveSession(
                 session_type="qr_login",
@@ -365,6 +389,7 @@ class SRASessionManager:
                     await ctx.report_started("⏳ SRA 服务端当前正在执行外部任务，请稍后再试。")
                     return
 
+            await self._prepare_clean_browser(client, account.config_name)
             await client.ensure_qr_account_config(
                 account.config_name,
                 template_name=template_config,
@@ -378,6 +403,7 @@ class SRASessionManager:
                     f"如登录态异常，可发送 {cmd_prefix}扫码登录{account.alias} 重新扫码。"
                 )
                 return
+            self._last_config_name = account.config_name
 
             session = ActiveSession(
                 session_type="login",
@@ -460,6 +486,7 @@ class SRASessionManager:
                     await ctx.report_started("⏳ SRA 服务端当前正在执行外部任务，请稍后再试。")
                     return
 
+            await self._prepare_clean_browser(client, config_name)
             if account is not None and config_name:
                 await client.ensure_qr_account_config(
                     config_name,
@@ -479,6 +506,8 @@ class SRASessionManager:
             if not ok:
                 await ctx.report_started(f"❌ 启动 SRA {desc}失败：{msg or '未知错误'}")
                 return
+            if config_name:
+                self._last_config_name = config_name
 
             session = ActiveSession(
                 session_type=session_type,
@@ -572,6 +601,7 @@ class SRASessionManager:
                         await ctx.report_started(None)
                         return
 
+                    await self._prepare_clean_browser(client, _acc.config_name)
                     await client.ensure_qr_account_config(
                         _acc.config_name,
                         template_name=template_config,
@@ -587,6 +617,7 @@ class SRASessionManager:
                         await send_at_user(_send, _uid, msg, logger_tag="SRA")
                         await ctx.report_started(None)
                         return
+                    self._last_config_name = _acc.config_name
 
                     session = ActiveSession(
                         session_type="task",
@@ -690,13 +721,26 @@ class SRASessionManager:
         owner = is_bot_owner(user_pm)
         active = self.coordinator.active_entry
         if active is not None:
-            if owner or (active.user_id == str(user_id) and active.game_id == GAME_ID):
-                _, msg = await self.coordinator.stop_current(
+            if active.game_id == GAME_ID:
+                if owner or active.user_id == str(user_id):
+                    _, msg = await self.coordinator.stop_current(
+                        user_id=user_id,
+                        user_pm=user_pm,
+                        game_id=GAME_ID,
+                    )
+                    return msg
+                cancelled, cancel_msg = await self.coordinator.cancel_queued(
                     user_id=user_id,
                     user_pm=user_pm,
-                    game_id=None if owner else GAME_ID,
+                    game_id=GAME_ID,
                 )
-                return msg
+                if cancelled:
+                    return cancel_msg
+                return (
+                    f"⏳ 当前正在执行其他用户的 [{active.game_label}] {active.session_label}，"
+                    "仅本人或 Bot 主人可停止。"
+                )
+
             cancelled, cancel_msg = await self.coordinator.cancel_queued(
                 user_id=user_id,
                 user_pm=user_pm,
@@ -704,9 +748,15 @@ class SRASessionManager:
             )
             if cancelled:
                 return cancel_msg
+            if owner:
+                status = await client.get_task_status()
+                if status.is_running:
+                    await self._stop_server_and_exit(client, context="停止外部任务")
+                    return "⏹️ 已向 SRA 服务端发送停止信号并尝试退出游戏（未影响其它游戏任务）。"
             return (
-                f"⏳ 当前正在执行其他用户的 [{active.game_label}] {active.session_label}，"
-                "仅本人或 Bot 主人可停止。"
+                f"ℹ️ 当前没有正在运行的 {GAME_LABEL} 任务"
+                f"（共享队列正由 [{active.game_label}] {active.session_label} 占用，未予停止）。\n"
+                f"如需停止 [{active.game_label}]，请使用对应游戏停止指令或全局 cg强停。"
             )
 
         status = await client.get_task_status()
@@ -778,7 +828,9 @@ class SRASessionManager:
                 if status.is_running:
                     session.saw_running = True
                     last_unit = status.unit
-                    await self._inspect_runtime_progress(session, client)
+                    aborted = await self._inspect_runtime_progress(session, client)
+                    if aborted:
+                        return
                     continue
 
                 elapsed = time.monotonic() - session.started_at
@@ -841,6 +893,31 @@ class SRASessionManager:
             logger_tag="SRA",
         )
 
+    async def _handle_cookie_contamination(
+        self,
+        session: ActiveSession,
+        client: SRAClient,
+    ) -> None:
+        session.stop_reason = "cookie_contamination"
+        session.terminal_handled = True
+        reason = session.contamination_reason or "检测到 SRA 服务端登录态与目标账号不匹配"
+        logger.error(
+            f"[SRA] 触发防串号中止: type={session.session_type}, user={session.user_id}, "
+            f"config={session.config_name}, reason={reason}"
+        )
+        await self._reset_relogin_safely(client, session)
+        await self._stop_server_and_exit(client, context="防串号中止")
+        if session.config_name:
+            self.bindings.set_cookie_valid(session.user_id, session.config_name, False)
+        await send_at_user(
+            session.send,
+            session.user_id,
+            f"🚨 为防止串号/串 Cookie，已自动中止账号【{session.alias}】的 {session.label}并退出浏览器！\n"
+            f"📝 异常原因：{reason}\n"
+            "🔧 建议：请 Bot 主人检查并修复 SRA 服务端的 Cookie 清理与多账号隔离逻辑（或清理服务端残留浏览器缓存）后，再重新扫码绑定。",
+            logger_tag="SRA",
+        )
+
     async def _sync_cookie_state_from_logs(
         self,
         session: ActiveSession,
@@ -852,8 +929,61 @@ class SRASessionManager:
         except SRAClientError:
             return []
         new_logs = extract_new_logs(session.baseline_logs, logs)
-        if any(any(kw in line for kw in _COOKIE_SAVED_KEYWORDS) for line in new_logs):
-            if not session.cookie_saved:
+
+        if any(any(kw in line for kw in _QR_SCANNED_KEYWORDS) for line in new_logs):
+            session.qr_scanned_seen = True
+
+        # Detect cross-account cookie restore/save mismatch in SRA server logs
+        if session.config_name and not session.cookie_contaminated:
+            for line in new_logs:
+                m_restore = _RE_COOKIE_RESTORED.search(line)
+                if m_restore and m_restore.group(1) != session.config_name:
+                    session.cookie_contaminated = True
+                    session.contamination_reason = (
+                        f"SRA 服务端实际恢复了账号「{m_restore.group(1)}」的登录态，"
+                        f"与目标账号「{session.config_name}」不一致"
+                    )
+                    break
+                m_save = _RE_COOKIE_SAVED.search(line)
+                if m_save and m_save.group(1) != session.config_name:
+                    session.cookie_contaminated = True
+                    session.contamination_reason = (
+                        f"SRA 服务端保存到了账号「{m_save.group(1)}」的登录态，"
+                        f"与目标账号「{session.config_name}」不一致"
+                    )
+                    break
+
+        # During qr_login (relogin=True), hitting "检测到已登录状态" WITHOUT scanning a QR code
+        # means SRA failed to clear the previous user's login session in Chrome.
+        if (
+            session.session_type == "qr_login"
+            and not session.qr_scanned_seen
+            and not session.cookie_contaminated
+            and any(any(kw in line for kw in _ALREADY_LOGGED_IN_KEYWORDS) for line in new_logs)
+        ):
+            session.cookie_contaminated = True
+            session.contamination_reason = (
+                "发起扫码登录（已要求强制重登）后尚未扫码，SRA 服务端却直接检测到「已登录状态」，"
+                "疑似残留了上一个用户的登录态 Cookie/localStorage"
+            )
+
+        if not session.cookie_contaminated:
+            if session.session_type == "qr_login":
+                saved_for_target = False
+                if session.qr_scanned_seen:
+                    for line in new_logs:
+                        if any(kw in line for kw in _COOKIE_SAVED_KEYWORDS):
+                            m_save = _RE_COOKIE_SAVED.search(line)
+                            if not session.config_name or (m_save and m_save.group(1) == session.config_name):
+                                saved_for_target = True
+                                break
+                should_mark_saved = saved_for_target
+            else:
+                should_mark_saved = any(
+                    any(kw in line for kw in _LOGIN_REUSE_OK_KEYWORDS) for line in new_logs
+                )
+
+            if should_mark_saved and not session.cookie_saved:
                 session.cookie_saved = True
                 await self._reset_relogin_safely(client, session)
                 if session.config_name:
@@ -879,13 +1009,17 @@ class SRASessionManager:
         self,
         session: ActiveSession,
         client: SRAClient,
-    ) -> None:
+    ) -> bool:
         new_logs = await self._sync_cookie_state_from_logs(session, client)
+
+        if session.cookie_contaminated:
+            await self._handle_cookie_contamination(session, client)
+            return True
 
         if (
             session.session_type == "qr_login"
+            and session.qr_scanned_seen
             and not session.qr_scanned_notified
-            and any(any(kw in line for kw in _QR_SCANNED_KEYWORDS) for line in new_logs)
         ):
             session.qr_scanned_notified = True
             await safe_send(
@@ -895,7 +1029,7 @@ class SRASessionManager:
             )
 
         if session.cookie_saved:
-            return
+            return False
 
         qr_logged = any(
             any(keyword in line for keyword in _QR_TRIGGER_KEYWORDS)
@@ -905,24 +1039,24 @@ class SRASessionManager:
         # For cookie-reuse sessions (task / single / login), NEVER claim login expired or push
         # a renewal QR unless SRA actually logged opening a QR screen in THIS session's new logs.
         if session.session_type != "qr_login" and not qr_logged and not session.qr_notified:
-            return
+            return False
 
         qr: SRAQRCode | None = None
         try:
             qr = await client.get_cloudgame_qrcode()
         except SRAClientError:
-            return
+            return False
 
         if qr is None:
-            return
+            return False
         if qr.sha256 == session.last_sent_qr_hash:
-            return
+            return False
         if session.session_type != "qr_login":
             # Never resend a stale QR PNG left on disk from an earlier session
             if session.baseline_qr_hash is not None and qr.sha256 == session.baseline_qr_hash:
-                return
+                return False
         elif qr.sha256 == session.baseline_qr_hash and not qr_logged:
-            return
+            return False
 
         is_refresh = session.qr_notified
         session.last_sent_qr_hash = qr.sha256
@@ -935,7 +1069,7 @@ class SRASessionManager:
                 header = f"📱 请使用米游社 App 扫描下方二维码登录（账号：{session.alias}）："
             await send_at_user(session.send, session.user_id, header, logger_tag="SRA")
             await safe_send(session.send, qr.image_bytes, logger_tag="SRA")
-            return
+            return False
 
         if not session.login_fallback_notified:
             session.login_fallback_notified = True
@@ -948,6 +1082,7 @@ class SRASessionManager:
             header = f"🔄 账号【{session.alias}】续期二维码已刷新，请扫描最新二维码："
         await send_at_user(session.send, session.user_id, header, logger_tag="SRA")
         await safe_send(session.send, qr.image_bytes, logger_tag="SRA")
+        return False
 
     async def _handle_terminal_status(
         self,
@@ -962,6 +1097,9 @@ class SRASessionManager:
             f"[SRA] 会话结束: type={session.session_type}, alias={session.alias}, status={status.status}"
         )
         await self._sync_cookie_state_from_logs(session, client)
+        if session.cookie_contaminated:
+            await self._handle_cookie_contamination(session, client)
+            return False
         await self._reset_relogin_safely(client, session)
         elapsed_text = format_duration(time.monotonic() - session.started_at)
 
@@ -1031,6 +1169,13 @@ class SRASessionManager:
 
         # Completed
         if session.session_type == "qr_login":
+            if not session.qr_scanned_seen:
+                session.cookie_contaminated = True
+                session.contamination_reason = (
+                    "本次扫码登录未观测到「扫码登录成功」记录即直接完成，疑似复用了服务端残留的他人登录态"
+                )
+                await self._handle_cookie_contamination(session, client)
+                return False
             self.bindings.bind_account(
                 session.user_id,
                 session.alias,
@@ -1045,6 +1190,7 @@ class SRASessionManager:
                 f"后续可直接发送 {session.cmd_prefix}登录、{session.cmd_prefix}运行 或 {session.cmd_prefix}开启自动每日。",
                 logger_tag="SRA",
             )
+            await self._exit_game_safely(client, context="扫码登录完成")
             return False
 
         if session.session_type == "login":

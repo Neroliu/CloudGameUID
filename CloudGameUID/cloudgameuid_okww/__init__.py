@@ -726,7 +726,7 @@ def _format_help(cmd: str) -> str:
             f"• {cmd}设置任务<任务1,任务2>[ 别名]：自定义账号日常运行任务（传 默认 恢复全局配置）",
             f"• {cmd}开启自动每日[序号/别名]：开启每天 {hour:02d}:{minute:02d} 按共享队列自动每日",
             f"• {cmd}关闭自动每日[序号/别名] / {cmd}自动每日列表：关闭或查看自动每日队列",
-            f"• {cmd}状态 / {cmd}停止 / {cmd}取消排队：查看状态、停止任务或取消排队（主人可跨游戏强停任意任务）",
+            f"• {cmd}状态 / {cmd}停止 / {cmd}取消排队：查看状态、停止 OK-WW 任务或取消 OK-WW 排队（跨游戏强停请使用 cg强停）",
             f"• {cmd}截图：查看当前实时画面（仅主人或当前正在执行任务的用户可用）",
             f"• [仅主人] {cmd}修改配置 / {cmd}开启 / {cmd}关闭 / {cmd}重置配置：修改全局共享任务配置",
             f"• [仅主人] {cmd}测试 / {cmd}日志[条数] / {cmd}配置[名]：检测服务端连通性、查看日志与配置",
@@ -914,7 +914,7 @@ async def _handle_local_action(
             user_id=user_id,
             user_pm=user_pm,
             selector=rest or None,
-            game_id=None if is_bot_owner(user_pm) else GAME_ID,
+            game_id=GAME_ID,
         )
         await bot.send(msg)
         return True

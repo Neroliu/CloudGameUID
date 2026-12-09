@@ -270,18 +270,19 @@ class CloudTaskCoordinator:
             if active is None:
                 return False, "ℹ️ 当前共享队列中没有正在执行的任务。"
 
+            if game_id and active.game_id != game_id:
+                return (
+                    False,
+                    f"ℹ️ 当前正在执行的是 [{active.game_label}] {active.session_label}（{active.alias}），"
+                    "并非当前游戏任务，未予停止。\n"
+                    "如需停止该任务，请使用对应游戏的停止指令或全局指令（如 cg强停）。",
+                )
+
             if active.user_id != uid and not owner:
                 return (
                     False,
                     f"⏳ 当前正在执行其他用户的 [{active.game_label}] {active.session_label}，"
                     "仅本人或 Bot 主人可停止。",
-                )
-
-            if not owner and game_id and active.game_id != game_id:
-                return (
-                    False,
-                    f"⏳ 当前正在执行的是你自己的 [{active.game_label}] {active.session_label}，"
-                    "请前往对应游戏或使用全局指令停止。",
                 )
 
             is_admin_interrupt = active.user_id != uid
@@ -374,10 +375,13 @@ class CloudTaskCoordinator:
                     return False, f"❌ 未在共享队列中找到排队任务「{query}」。"
 
                 candidate = self._queue[target_idx]
+                if game_id and candidate.game_id != game_id:
+                    return (
+                        False,
+                        f"❌ 该排队项属于 [{candidate.game_label}]，请使用对应游戏或全局指令取消。",
+                    )
                 if candidate.user_id != uid and not owner:
                     return False, "❌ 仅允许取消自己的排队任务，或由 Bot 主人取消。"
-                if game_id and not owner and candidate.game_id != game_id:
-                    return False, f"❌ 该排队项属于 [{candidate.game_label}]，请使用全局指令或对应游戏取消。"
 
                 del self._queue[target_idx]
                 removed.append(candidate)

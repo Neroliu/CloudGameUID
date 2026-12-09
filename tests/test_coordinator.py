@@ -175,7 +175,20 @@ class CoordinatorAndSenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ok_deny)
         self.assertIn("仅本人或 Bot 主人", msg_deny)
 
-        # Bot owner (pm=0) force-stops SRA -> notifies user1 with @ -> advances to OK-WW
+        # Even Bot owner cannot stop SRA via game_id="okww", nor cancel OK-WW queue via game_id="sra"
+        ok_wrong_game, msg_wrong_game = await coord.stop_current(
+            user_id="99999", user_pm=0, game_id="okww"
+        )
+        self.assertFalse(ok_wrong_game)
+        self.assertIn("未予停止", msg_wrong_game)
+
+        ok_wrong_cancel, msg_wrong_cancel = await coord.cancel_queued(
+            user_id="99999", user_pm=0, selector="1", game_id="sra"
+        )
+        self.assertFalse(ok_wrong_cancel)
+        self.assertIn("鸣潮 OK-WW", msg_wrong_cancel)
+
+        # Bot owner (pm=0) force-stops SRA via global stop (game_id=None) -> notifies user1 with @ -> advances to OK-WW
         ok_stop, msg_stop = await coord.stop_current(user_id="99999", user_pm=0)
         self.assertTrue(ok_stop)
         self.assertEqual(aborted, ["admin_interrupt"])

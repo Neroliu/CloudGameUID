@@ -460,3 +460,188 @@ class SRASessionTests(unittest.IsolatedAsyncioTestCase):
                     for p in pushed
                 )
             )
+
+    async def test_qr_login_aborts_on_unsolicited_already_logged_in_to_prevent_cookie_mix(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = self.bindings_mod.SRABindingStore(Path(tmpdir) / "sra_bindings.json")
+            coord = self.coord_mod.CloudTaskCoordinator()
+            mgr = self.session_mod.SRASessionManager(store, coordinator=coord)
+
+            client = _FakeSRAClient(self.client_mod.SRATaskStatus, self.client_mod.SRAQRCode)
+            client.logs = ["00:00:01 | INFO | prev session"]
+            poll_step = 0
+
+            async def _status_contaminated():
+                nonlocal poll_step
+                if client.stop_called > 0:
+                    return self.client_mod.SRATaskStatus(status="stopped")
+                poll_step += 1
+                if poll_step == 1:
+                    return self.client_mod.SRATaskStatus(status="idle")
+                # Simulate SRA failing to clear previous user's cookies (Ituid_v2 typo) and
+                # directly detecting "检测到已登录状态" without ever showing/scanning QR!
+                client.logs.extend([
+                    "09:00:01 | INFO | 使用扫码登录云游戏",
+                    "09:00:02 | INFO | 已清除登录态 Cookie，准备重新登录",
+                    "09:00:04 | INFO | 检测到已登录状态",
+                ])
+                return self.client_mod.SRATaskStatus(status="running", unit="StartGameTask")
+
+            client.get_task_status = _status_contaminated
+            pushed = []
+
+            async def _send(p):
+                pushed.append(p)
+
+            sender = self.sender_mod.SessionSender(_send, user_id="100000001", is_group=True)
+            await mgr.start_qr_login(
+                client,
+                user_id="100000001",
+                user_pm=6,
+                requested_alias="账号1",
+                template_config="Default",
+                send=sender,
+                cmd_prefix="sra",
+                qr_poll_interval=0.01,
+            )
+            for _ in range(80):
+                if coord.active_entry is None:
+                    break
+                await asyncio.sleep(0.01)
+
+            self.assertIsNone(coord.active_entry)
+            self.assertGreaterEqual(client.stop_called, 1)
+            self.assertGreaterEqual(client.exit_called, 2)  # pre-clean + abort exit
+            self.assertEqual(client.relogin_updates[-1], ("sra_100000001_账号1", False))
+            # Must NOT bind contaminated account
+            accounts, _ = store.list_accounts("100000001")
+            self.assertEqual(accounts, [])
+            self.assertTrue(
+                any(
+                    isinstance(p, list) and len(p) > 1 and "串 Cookie" in str(p[1].get("data", ""))
+                    for p in pushed
+                )
+            )
+
+    async def test_task_aborts_on_mismatched_restored_account_cookie(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = self.bindings_mod.SRABindingStore(Path(tmpdir) / "sra_bindings.json")
+            store.bind_account("100000001", "账号1", "sra_100000001_账号1", cookie_valid=True)
+            coord = self.coord_mod.CloudTaskCoordinator()
+            mgr = self.session_mod.SRASessionManager(store, coordinator=coord)
+
+            client = _FakeSRAClient(self.client_mod.SRATaskStatus, self.client_mod.SRAQRCode)
+            client.configs.append("sra_100000001_账号1")
+            poll_step = 0
+
+            async def _status_mismatch():
+                nonlocal poll_step
+                if client.stop_called > 0:
+                    return self.client_mod.SRATaskStatus(status="stopped")
+                poll_step += 1
+                if poll_step == 1:
+                    return self.client_mod.SRATaskStatus(status="idle")
+                client.logs.extend([
+                    "09:10:01 | INFO | 已恢复账号 sra_200000002_账号1 的登录态（17 个 Cookie）",
+                ])
+                return self.client_mod.SRATaskStatus(status="running", unit="StartGameTask")
+
+            client.get_task_status = _status_mismatch
+            pushed = []
+
+            async def _send(p):
+                pushed.append(p)
+
+            sender = self.sender_mod.SessionSender(_send, user_id="100000001", is_group=True)
+            await mgr.start_task(
+                client,
+                user_id="100000001",
+                user_pm=6,
+                selector=None,
+                template_config="Default",
+                send=sender,
+                cmd_prefix="sra",
+                poll_interval=0.01,
+                qr_poll_interval=0.01,
+            )
+            for _ in range(80):
+                if coord.active_entry is None:
+                    break
+                await asyncio.sleep(0.01)
+
+            self.assertIsNone(coord.active_entry)
+            self.assertGreaterEqual(client.stop_called, 1)
+            acc = store.get_active_account("100000001")
+            self.assertIsNotNone(acc)
+            self.assertFalse(acc.cookie_valid)
+            self.assertTrue(
+                any(
+                    isinstance(p, list) and len(p) > 1 and "sra_200000002_账号1" in str(p[1].get("data", ""))
+                    for p in pushed
+                )
+            )
+
+    async def test_qr_login_succeeds_after_real_qr_scan_and_closes_browser(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = self.bindings_mod.SRABindingStore(Path(tmpdir) / "sra_bindings.json")
+            coord = self.coord_mod.CloudTaskCoordinator()
+            mgr = self.session_mod.SRASessionManager(store, coordinator=coord)
+
+            client = _FakeSRAClient(self.client_mod.SRATaskStatus, self.client_mod.SRAQRCode)
+            poll_step = 0
+
+            async def _status_ok_qr():
+                nonlocal poll_step
+                poll_step += 1
+                if poll_step == 1:
+                    return self.client_mod.SRATaskStatus(status="idle")
+                if poll_step == 2:
+                    client.logs.extend([
+                        "09:20:01 | INFO | 打开二维码登录界面...",
+                        "09:20:02 | INFO | 请在 180 秒内使用米游社 App 扫描二维码登录",
+                    ])
+                    client.qr_bytes = b"FRESH-QR"
+                    return self.client_mod.SRATaskStatus(status="running", unit="StartGameTask")
+                if poll_step == 3:
+                    client.logs.extend([
+                        "09:20:10 | INFO | 扫码登录成功",
+                        "09:20:20 | INFO | 已保存账号 sra_100000001_账号1 的登录态",
+                        "09:20:20 | INFO | 登录成功",
+                    ])
+                    return self.client_mod.SRATaskStatus(status="completed")
+                return self.client_mod.SRATaskStatus(status="completed")
+
+            client.get_task_status = _status_ok_qr
+            pushed = []
+
+            async def _send(p):
+                pushed.append(p)
+
+            sender = self.sender_mod.SessionSender(_send, user_id="100000001", is_group=True)
+            await mgr.start_qr_login(
+                client,
+                user_id="100000001",
+                user_pm=6,
+                requested_alias="账号1",
+                template_config="Default",
+                send=sender,
+                cmd_prefix="sra",
+                qr_poll_interval=0.01,
+            )
+            for _ in range(80):
+                if coord.active_entry is None:
+                    break
+                await asyncio.sleep(0.01)
+
+            self.assertIsNone(coord.active_entry)
+            acc = store.get_active_account("100000001")
+            self.assertIsNotNone(acc)
+            self.assertTrue(acc.cookie_valid)
+            # Pre-clean + post-complete exit_game
+            self.assertGreaterEqual(client.exit_called, 2)
+            self.assertTrue(
+                any(
+                    isinstance(p, list) and len(p) > 1 and "扫码登录成功并已进入游戏" in str(p[1].get("data", ""))
+                    for p in pushed
+                )
+            )
