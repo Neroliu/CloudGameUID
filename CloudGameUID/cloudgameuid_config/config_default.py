@@ -41,6 +41,12 @@ CONFIG_DEFAULT: dict[str, GSC] = {
         "全局云游戏总控指令触发词(默认 cg, 例: cg队列 / cg登录 / cg配置 / cg强停 / cg帮助; 修改后需重载插件生效)",
         "cg",
     ),
+    "CGHelpTheme": GsStrConfig(
+        "帮助图配色主题",
+        "CloudGameUID 帮助图配色风格，可在红黑（高级简约红黑）与蓝紫（初版深空蓝紫）之间切换，即时生效",
+        "红黑",
+        options=["红黑", "蓝紫"],
+    ),
     "CGMServerUrl": GsStrConfig(
         "CloudGameManager 服务端地址",
         "CloudGameManager HTTP 地址, 例如 http://127.0.0.1:15080（建议仅监听本机或内网; 填写后自动接管全部云游戏）",

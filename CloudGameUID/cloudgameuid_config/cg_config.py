@@ -43,10 +43,20 @@ def _get_time_pair(key: str, default_hour: int, default_minute: int) -> tuple[in
 
 # ── 全局队列 & CloudGameManager 统一后端 ──
 
+HELP_THEME_RED = "红黑"
+HELP_THEME_BLUE = "蓝紫"
+
 
 def get_cg_trigger() -> str:
     trigger = str(cgconfig.get_config("CGTrigger").data).strip()
     return trigger or "cg"
+
+
+def get_cg_help_theme() -> str:
+    raw = str(cgconfig.get_config("CGHelpTheme").data).strip().lower()
+    if raw in {"蓝紫", "blue", "purple", "v1"}:
+        return HELP_THEME_BLUE
+    return HELP_THEME_RED
 
 
 def get_cgm_server_url() -> str:

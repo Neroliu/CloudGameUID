@@ -158,6 +158,14 @@ async def handle_cg_command(bot: Bot, ev: Event, action: str, rest: str) -> None
     user_pm = getattr(ev, "user_pm", 6)
 
     if action == "help":
+        try:
+            from ..cloudgameuid_help import get_help
+
+            help_img = await get_help(pm=user_pm)
+            await bot.send(help_img)
+            return
+        except Exception as exc:
+            logger.warning(f"[CloudGameUID] 帮助图渲染失败，降级为文本帮助: {exc}")
         await bot.send(_format_cg_help(cmd))
         return
 
