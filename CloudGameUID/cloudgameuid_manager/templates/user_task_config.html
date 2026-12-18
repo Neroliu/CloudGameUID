@@ -124,6 +124,19 @@
       display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px;
       border-radius: 8px; background: var(--card-2); border: 1px solid var(--border); font-size: 12px;
     }
+    .routine-list { display: flex; flex-direction: column; gap: 6px; }
+    .routine-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 10px; border-radius: 8px; background: var(--card-2); border: 1px solid var(--border);
+    }
+    .routine-left { display: flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; flex: 1; }
+    .routine-name { font-size: 13px; color: var(--text); }
+    .routine-tag {
+      font-size: 11px; color: var(--muted); padding: 1px 6px; border-radius: 999px;
+      background: rgba(148,163,184,.12); border: 1px solid rgba(148,163,184,.25);
+    }
+    .routine-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .routine-actions button { padding: 3px 7px; font-size: 11px; }
     .sticky-bar {
       position: fixed; left: 0; right: 0; bottom: 0; z-index: 900;
       display: flex; justify-content: center;
@@ -349,7 +362,7 @@
       $('editorWrap').classList.remove('hidden');
 
       const gameSel = $('gameSelect');
-      gameSel.innerHTML = '';
+      gameSel.textContent = '';
       data.games.forEach((g) => {
         const opt = document.createElement('option');
         opt.value = g.game_id;
@@ -365,7 +378,7 @@
       const g = getCurrentGame();
       if (!g) return;
       const accSel = $('accountSelect');
-      accSel.innerHTML = '';
+      accSel.textContent = '';
       (g.accounts || []).forEach((a) => {
         const opt = document.createElement('option');
         opt.value = a.account_tag;
@@ -427,7 +440,7 @@
 
     function renderExtraOptions() {
       const box = $('extraOptionsBox');
-      box.innerHTML = '';
+      box.textContent = '';
       if (!currentSchema) { box.classList.add('hidden'); return; }
       let hasAny = false;
 
@@ -443,11 +456,11 @@
         emptyOpt.textContent = '（不使用工作流，按勾任务执行）';
         sel.appendChild(emptyOpt);
         currentSchema.workflows.forEach((w) => {
-          const name = typeof w === 'string' ? w : (w.name || w.id || '');
+          const name = typeof w === 'string' ? w : (w && typeof w === 'object' ? (w.name || w.id || '') : '');
           if (!name) return;
           const opt = document.createElement('option');
-          opt.value = name;
-          opt.textContent = name;
+          opt.value = String(name);
+          opt.textContent = String(name);
           sel.appendChild(opt);
         });
         sel.value = draftExtra.workflow_name || '';
@@ -472,7 +485,11 @@
         emptyOpt.value = '';
         emptyOpt.textContent = '（使用默认方案）';
         sel.appendChild(emptyOpt);
-        currentSchema.one_dragon_configs.forEach((name) => {
+        currentSchema.one_dragon_configs.forEach((rawName) => {
+          const name = typeof rawName === 'object' && rawName !== null
+            ? (rawName.name || rawName.label || rawName.value || rawName.id || '')
+            : String(rawName ?? '');
+          if (!name) return;
           const opt = document.createElement('option');
           opt.value = name;
           opt.textContent = name;
@@ -501,12 +518,13 @@
         emptyOpt.textContent = '（不使用计划，按勾选任务执行）';
         sel.appendChild(emptyOpt);
         currentSchema.plans.forEach((p) => {
+          if (!p || typeof p !== 'object') return;
           const pid = p.id || p.plan_id || '';
           const pname = p.name || pid;
           if (!pid) return;
           const opt = document.createElement('option');
-          opt.value = pid;
-          opt.textContent = pname;
+          opt.value = String(pid);
+          opt.textContent = String(pname);
           sel.appendChild(opt);
         });
         sel.value = draftExtra.plan_id || '';
@@ -548,6 +566,135 @@
       if (!draftTaskConfigs[taskId]) draftTaskConfigs[taskId] = {};
       draftTaskConfigs[taskId][key] = val;
       setDirty(true);
+    }
+
+    function formatDisplayScalar(val) {
+      if (val === null || val === undefined) return '';
+      if (typeof val === 'object') {
+        if (!Array.isArray(val)) {
+          const candidate = val.label ?? val.name ?? val.title ?? val.text ?? val.value ?? val.id ?? val.key;
+          if (candidate !== undefined && candidate !== null && typeof candidate !== 'object') {
+            return String(candidate);
+          }
+        }
+        try { return JSON.stringify(val); } catch (_) { return ''; }
+      }
+      return String(val);
+    }
+
+    function resolveOptionValue(opt) {
+      if (opt !== null && typeof opt === 'object' && !Array.isArray(opt)) {
+        if (Object.prototype.hasOwnProperty.call(opt, 'value') && opt.value !== undefined) return opt.value;
+        if (Object.prototype.hasOwnProperty.call(opt, 'id') && opt.id !== undefined) return opt.id;
+        if (Object.prototype.hasOwnProperty.call(opt, 'key') && opt.key !== undefined) return opt.key;
+        if (Object.prototype.hasOwnProperty.call(opt, 'name') && opt.name !== undefined) return opt.name;
+        return '';
+      }
+      return opt;
+    }
+
+    function resolveOptionLabel(field, rawOpt, idx, resolvedVal) {
+      if (rawOpt !== null && typeof rawOpt === 'object' && !Array.isArray(rawOpt)) {
+        const own = rawOpt.label ?? rawOpt.name ?? rawOpt.title ?? rawOpt.text;
+        if (own !== undefined && own !== null && String(own).trim() !== '') {
+          return formatDisplayScalar(own);
+        }
+      }
+      const labels = field && field.option_labels;
+      const valKey = String(resolvedVal);
+      if (labels && typeof labels === 'object') {
+        if (Array.isArray(labels)) {
+          if (idx >= 0 && idx < labels.length && labels[idx] !== undefined && labels[idx] !== null && String(labels[idx]).trim() !== '') {
+            return formatDisplayScalar(labels[idx]);
+          }
+        } else if (Object.prototype.hasOwnProperty.call(labels, valKey) && labels[valKey] !== undefined && labels[valKey] !== null && String(labels[valKey]).trim() !== '') {
+          return formatDisplayScalar(labels[valKey]);
+        }
+      }
+      const rmeta = field && field.routine_meta;
+      if (rmeta && typeof rmeta === 'object' && !Array.isArray(rmeta)) {
+        const info = rmeta[valKey];
+        if (info && typeof info === 'object' && info.label) {
+          return String(info.label);
+        }
+      }
+      return formatDisplayScalar(resolvedVal);
+    }
+
+    function isRoutineItemsList(val) {
+      return Array.isArray(val) && val.length > 0 && val.every((it) =>
+        it !== null && typeof it === 'object' && !Array.isArray(it) &&
+        Object.prototype.hasOwnProperty.call(it, 'id') &&
+        Object.prototype.hasOwnProperty.call(it, 'enabled')
+      );
+    }
+
+    function containsNestedObject(val) {
+      if (val === null || val === undefined) return false;
+      if (Array.isArray(val)) return val.some((it) => it !== null && typeof it === 'object');
+      return typeof val === 'object';
+    }
+
+    function normalizeRoutineItemsForUi(field, currentVal) {
+      const rmeta = (field && field.routine_meta && typeof field.routine_meta === 'object') ? field.routine_meta : {};
+      const items = [];
+      const seen = new Set();
+      const addItem = (id, enabled) => {
+        const sid = String(id ?? '').trim();
+        if (!sid || seen.has(sid)) return;
+        seen.add(sid);
+        items.push({ id: sid, enabled: Boolean(enabled) });
+      };
+
+      if (isRoutineItemsList(currentVal)) {
+        currentVal.forEach((it) => addItem(it.id, it.enabled));
+      } else if (Array.isArray(currentVal) && currentVal.length > 0 && currentVal.every((x) => typeof x === 'string')) {
+        const enabledSet = new Set(currentVal);
+        const canonical = isRoutineItemsList(field.default) ? field.default.map((it) => String(it.id)) : [];
+        canonical.forEach((id) => addItem(id, enabledSet.has(id)));
+        currentVal.forEach((id) => addItem(id, true));
+      } else if (isRoutineItemsList(field.default)) {
+        field.default.forEach((it) => addItem(it.id, it.enabled));
+      }
+
+      if (isRoutineItemsList(field.default)) {
+        field.default.forEach((it) => addItem(it.id, it.enabled));
+      }
+      if (Array.isArray(field.options)) {
+        field.options.forEach((o) => {
+          const v = resolveOptionValue(o);
+          if (v !== '' && v !== null && v !== undefined) addItem(v, false);
+        });
+      }
+      Object.keys(rmeta).forEach((id) => addItem(id, false));
+      return items;
+    }
+
+    function renderJsonTextarea(taskId, field, currentVal, locked) {
+      const ta = document.createElement('textarea');
+      const fallbackVal = Array.isArray(field.default) ? [] : {};
+      try {
+        ta.value = JSON.stringify(currentVal ?? fallbackVal, null, 2);
+      } catch (_) {
+        ta.value = '';
+      }
+      ta.disabled = locked;
+      const fieldId = `${taskId}:${field.key}`;
+      const commitJson = () => {
+        try {
+          const parsed = JSON.parse(ta.value);
+          invalidJsonFields.delete(fieldId);
+          ta.classList.remove('input-invalid');
+          setFieldValue(taskId, field.key, parsed);
+        } catch (_) {
+          invalidJsonFields.add(fieldId);
+          ta.classList.add('input-invalid');
+          setDirty(true);
+        }
+      };
+      ta.oninput = commitJson;
+      ta.onchange = commitJson;
+      return ta;
     }
 
     function renderFieldControl(taskId, field) {
@@ -592,16 +739,111 @@
         row.appendChild(meta);
       }
 
+      if (kind === 'routine_items' || isRoutineItemsList(currentVal) || isRoutineItemsList(field.default)) {
+        const rmeta = (field && field.routine_meta && typeof field.routine_meta === 'object') ? field.routine_meta : {};
+        const items = normalizeRoutineItemsForUi(field, currentVal);
+        const listBox = document.createElement('div');
+        listBox.className = 'routine-list';
+
+        const commitRoutine = () => {
+          setFieldValue(taskId, field.key, items.map((it) => ({ id: it.id, enabled: Boolean(it.enabled) })));
+        };
+
+        const renderRoutineItems = () => {
+          listBox.textContent = '';
+          const chkById = new Map();
+          items.forEach((item, idx) => {
+            const info = (rmeta[item.id] && typeof rmeta[item.id] === 'object') ? rmeta[item.id] : {};
+            const exclGroup = info.exclusive_group || null;
+            const itemRow = document.createElement('div');
+            itemRow.className = 'routine-item';
+
+            const leftLabel = document.createElement('label');
+            leftLabel.className = 'routine-left';
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.checked = Boolean(item.enabled);
+            cb.disabled = locked;
+            chkById.set(item.id, cb);
+            cb.onchange = () => {
+              item.enabled = cb.checked;
+              if (cb.checked && exclGroup) {
+                items.forEach((other) => {
+                  const otherInfo = (rmeta[other.id] && typeof rmeta[other.id] === 'object') ? rmeta[other.id] : {};
+                  if (other.id !== item.id && otherInfo.exclusive_group === exclGroup) {
+                    other.enabled = false;
+                    const otherCb = chkById.get(other.id);
+                    if (otherCb) otherCb.checked = false;
+                  }
+                });
+              }
+              commitRoutine();
+            };
+
+            const nameSpan = document.createElement('span');
+            nameSpan.className = 'routine-name';
+            nameSpan.textContent = resolveOptionLabel(field, item.id, idx, item.id);
+            leftLabel.appendChild(cb);
+            leftLabel.appendChild(nameSpan);
+            if (exclGroup) {
+              const tag = document.createElement('span');
+              tag.className = 'routine-tag';
+              tag.textContent = '互斥';
+              leftLabel.appendChild(tag);
+            }
+
+            const actions = document.createElement('div');
+            actions.className = 'routine-actions';
+            if (!locked && items.length > 1) {
+              const upBtn = document.createElement('button');
+              upBtn.type = 'button';
+              upBtn.className = 'secondary';
+              upBtn.textContent = '↑';
+              upBtn.disabled = idx <= 0;
+              upBtn.onclick = () => {
+                if (idx > 0) {
+                  [items[idx - 1], items[idx]] = [items[idx], items[idx - 1]];
+                  commitRoutine();
+                  renderRoutineItems();
+                }
+              };
+              const dnBtn = document.createElement('button');
+              dnBtn.type = 'button';
+              dnBtn.className = 'secondary';
+              dnBtn.textContent = '↓';
+              dnBtn.disabled = idx >= items.length - 1;
+              dnBtn.onclick = () => {
+                if (idx < items.length - 1) {
+                  [items[idx + 1], items[idx]] = [items[idx], items[idx + 1]];
+                  commitRoutine();
+                  renderRoutineItems();
+                }
+              };
+              actions.appendChild(upBtn);
+              actions.appendChild(dnBtn);
+            }
+
+            itemRow.appendChild(leftLabel);
+            itemRow.appendChild(actions);
+            listBox.appendChild(itemRow);
+          });
+        };
+
+        renderRoutineItems();
+        row.appendChild(listBox);
+        return row;
+      }
+
       const opts = Array.isArray(field.options) ? field.options : [];
       if (kind === 'select' && opts.length > 0) {
         const sel = document.createElement('select');
         sel.disabled = locked;
-        opts.forEach((o) => {
+        opts.forEach((o, idx) => {
           const opt = document.createElement('option');
-          const v = typeof o === 'object' ? o.value : o;
-          const l = typeof o === 'object' ? (o.label || o.value) : o;
+          const v = resolveOptionValue(o);
+          const l = resolveOptionLabel(field, o, idx, v);
           opt.value = JSON.stringify(v);
-          opt.textContent = String(l);
+          opt.textContent = l;
           sel.appendChild(opt);
         });
         const serialized = JSON.stringify(currentVal);
@@ -623,24 +865,24 @@
         const box = document.createElement('div');
         box.className = 'multi-checks';
         const selected = Array.isArray(currentVal) ? [...currentVal] : [];
-        opts.forEach((o) => {
-          const v = typeof o === 'object' ? o.value : o;
-          const l = typeof o === 'object' ? (o.label || o.value) : o;
+        opts.forEach((o, idx) => {
+          const v = resolveOptionValue(o);
+          const l = resolveOptionLabel(field, o, idx, v);
           const chip = document.createElement('label');
           chip.className = 'multi-chip';
           const cb = document.createElement('input');
           cb.type = 'checkbox';
-          cb.checked = selected.includes(v);
+          cb.checked = selected.some((x) => x === v || String(x) === String(v));
           cb.disabled = locked;
           cb.onchange = () => {
             const cur = Array.isArray(getFieldValue(taskId, field)) ? [...getFieldValue(taskId, field)] : [];
-            const idx = cur.indexOf(v);
-            if (cb.checked && idx === -1) cur.push(v);
-            if (!cb.checked && idx !== -1) cur.splice(idx, 1);
+            const matchIdx = cur.findIndex((x) => x === v || String(x) === String(v));
+            if (cb.checked && matchIdx === -1) cur.push(v);
+            if (!cb.checked && matchIdx !== -1) cur.splice(matchIdx, 1);
             setFieldValue(taskId, field.key, cur);
           };
           chip.appendChild(cb);
-          chip.appendChild(document.createTextNode(String(l)));
+          chip.appendChild(document.createTextNode(l));
           box.appendChild(chip);
         });
         row.appendChild(box);
@@ -665,11 +907,15 @@
         return row;
       }
 
-      if (kind === 'list') {
+      if (kind === 'list' || kind === 'multi_selection') {
+        if (containsNestedObject(currentVal)) {
+          row.appendChild(renderJsonTextarea(taskId, field, currentVal, locked));
+          return row;
+        }
         const inp = document.createElement('input');
         inp.type = 'text';
         inp.placeholder = '多项请用英文逗号分隔';
-        inp.value = Array.isArray(currentVal) ? currentVal.join(', ') : '';
+        inp.value = Array.isArray(currentVal) ? currentVal.map((x) => formatDisplayScalar(x)).join(', ') : '';
         inp.disabled = locked;
         const commitList = () => {
           const arr = inp.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
@@ -681,32 +927,27 @@
         return row;
       }
 
-      if (kind === 'json') {
+      if (kind === 'json' || containsNestedObject(currentVal)) {
+        row.appendChild(renderJsonTextarea(taskId, field, currentVal, locked));
+        return row;
+      }
+
+      if (kind === 'multiline') {
         const ta = document.createElement('textarea');
-        ta.value = JSON.stringify(currentVal ?? {}, null, 2);
+        ta.style.fontFamily = 'inherit';
+        ta.style.fontSize = '13px';
+        ta.value = formatDisplayScalar(currentVal);
         ta.disabled = locked;
-        const fieldId = `${taskId}:${field.key}`;
-        const commitJson = () => {
-          try {
-            const parsed = JSON.parse(ta.value);
-            invalidJsonFields.delete(fieldId);
-            ta.classList.remove('input-invalid');
-            setFieldValue(taskId, field.key, parsed);
-          } catch (_) {
-            invalidJsonFields.add(fieldId);
-            ta.classList.add('input-invalid');
-            setDirty(true);
-          }
-        };
-        ta.oninput = commitJson;
-        ta.onchange = commitJson;
+        const commitMulti = () => setFieldValue(taskId, field.key, ta.value);
+        ta.oninput = commitMulti;
+        ta.onchange = commitMulti;
         row.appendChild(ta);
         return row;
       }
 
       const inp = document.createElement('input');
       inp.type = 'text';
-      inp.value = currentVal !== undefined && currentVal !== null ? String(currentVal) : '';
+      inp.value = formatDisplayScalar(currentVal);
       inp.disabled = locked;
       const commitText = () => setFieldValue(taskId, field.key, inp.value);
       inp.oninput = commitText;
@@ -717,7 +958,7 @@
 
     function renderTaskList() {
       const container = $('taskList');
-      container.innerHTML = '';
+      container.textContent = '';
       const tasks = orderedTasks();
       if (!tasks.length) {
         const empty = document.createElement('div');

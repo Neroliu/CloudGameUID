@@ -1390,6 +1390,378 @@ class UnifiedLoginWebController:
 
 # ── Per-User Task Config Web Controller ──
 
+_FALLBACK_TASK_LABELS_ZH: dict[str, str] = {
+    "DailyTask": "每日任务",
+    "DailyRoutineTask": "日常任务",
+    "AnomalyPilgrimage": "异象巡礼",
+    "ActivityRewardTask": "活动奖励",
+    "FarmEchoTask": "刷声骸",
+    "NightmareNestTask": "噩梦巢穴",
+    "one_dragon": "一条龙",
+    "claim_daily_rewards": "领取每日奖励",
+}
+
+_FALLBACK_FIELD_LABELS_ZH: dict[str, str] = {
+    "Exit After Task": "任务完成后退出游戏",
+    "exit after task": "任务完成后退出游戏",
+    "exit_after_task": "任务完成后退出游戏",
+    "Routine Items": "日常执行项目",
+    "routine items": "日常执行项目",
+    "routine_items": "日常执行项目",
+    "enabled": "启用",
+    "_enabled": "启用",
+    "enable": "启用",
+    "Enable": "启用",
+    "Use Stamina": "清理体力",
+    "Check Monthly Card": "检查月卡弹窗",
+    "Monthly Card Time": "月卡弹窗时间(小时)",
+    "EnabledTasks": "一条龙启用项目",
+    "RoundNum": "挑战次数",
+    "DomainName": "秘境名称",
+    "country": "国家/地区",
+    "party_name": "配队名称",
+    "timeout": "超时时间",
+}
+
+_FALLBACK_FIELD_DESCRIPTIONS_ZH: dict[str, str] = {
+    "Exit After Task": "成功执行任务后自动退出游戏和程序",
+    "Exit the Game and the App after Successfully Executing the Task": "成功执行任务后自动退出游戏和程序",
+}
+
+_FALLBACK_OPTION_LABELS_ZH: dict[str, str] = {
+    "Yes": "是",
+    "No": "否",
+    "auto": "自动",
+    "disabled": "禁用",
+    "DefaultRenderDevice": "默认输出设备",
+}
+
+_KIND_ALIAS_MAP: dict[str, str] = {
+    "bool": "boolean",
+    "boolean": "boolean",
+    "checkbox": "boolean",
+    "switch": "boolean",
+    "drop_down": "select",
+    "dropdown": "select",
+    "select": "select",
+    "enum": "select",
+    "multi_selection": "multi_selection",
+    "multiselection": "multi_selection",
+    "multi_select": "multi_selection",
+    "multiselect": "multi_selection",
+    "routine_items": "routine_items",
+    "checklist": "routine_items",
+    "int": "integer",
+    "integer": "integer",
+    "float": "number",
+    "number": "number",
+    "double": "number",
+    "text_edit": "multiline",
+    "textarea": "multiline",
+    "multiline": "multiline",
+    "json": "json",
+    "object": "json",
+    "dict": "json",
+    "list": "list",
+    "array": "list",
+    "str": "text",
+    "string": "text",
+    "text": "text",
+    "line_edit": "text",
+}
+
+
+def _fallback_task_label(task_id: str, raw_label: str) -> str:
+    clean_label = str(raw_label or "").strip()
+    if clean_label and clean_label != task_id:
+        return clean_label
+    return _FALLBACK_TASK_LABELS_ZH.get(task_id, clean_label or task_id)
+
+
+def _fallback_field_label(field_key: str, raw_label: str) -> str:
+    clean_label = str(raw_label or "").strip()
+    if clean_label and clean_label != field_key:
+        return clean_label
+    if field_key in _FALLBACK_FIELD_LABELS_ZH:
+        return _FALLBACK_FIELD_LABELS_ZH[field_key]
+    lower_key = field_key.lower()
+    if lower_key in _FALLBACK_FIELD_LABELS_ZH:
+        return _FALLBACK_FIELD_LABELS_ZH[lower_key]
+    return clean_label or field_key
+
+
+def _fallback_field_description(field_key: str, raw_desc: str) -> str:
+    clean_desc = str(raw_desc or "").strip()
+    if clean_desc in _FALLBACK_FIELD_DESCRIPTIONS_ZH:
+        return _FALLBACK_FIELD_DESCRIPTIONS_ZH[clean_desc]
+    if not clean_desc and field_key in _FALLBACK_FIELD_DESCRIPTIONS_ZH:
+        return _FALLBACK_FIELD_DESCRIPTIONS_ZH[field_key]
+    return clean_desc
+
+
+def _is_routine_items_list(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) > 0
+        and all(isinstance(item, dict) and "id" in item and "enabled" in item for item in value)
+    )
+
+
+def _contains_nested_structure(value: Any) -> bool:
+    if isinstance(value, dict):
+        return True
+    if isinstance(value, list):
+        return any(isinstance(item, (dict, list)) for item in value)
+    return False
+
+
+def _normalize_option_scalar(raw_val: Any) -> Any:
+    if isinstance(raw_val, (bool, int, float, str)):
+        return raw_val
+    if raw_val is None:
+        return ""
+    if isinstance(raw_val, dict):
+        for key in ("value", "id", "key", "name"):
+            if key in raw_val and raw_val[key] is not None:
+                return _normalize_option_scalar(raw_val[key])
+        return json.dumps(raw_val, ensure_ascii=False, sort_keys=True)
+    return str(raw_val)
+
+
+def _normalize_routine_meta(
+    raw_meta: Any,
+    option_labels: dict[str, str],
+    value: Any,
+    default: Any,
+) -> dict[str, dict[str, Any]]:
+    meta_out: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_meta, dict):
+        for k, entry in raw_meta.items():
+            item_id = str(k or "").strip()
+            if not item_id:
+                continue
+            if isinstance(entry, dict):
+                lbl = str(entry.get("label") or entry.get("name") or option_labels.get(item_id) or item_id).strip()
+                excl = entry.get("exclusive_group")
+                meta_out[item_id] = {
+                    "label": lbl or item_id,
+                    "exclusive_group": str(excl).strip() if excl else None,
+                }
+            elif entry is not None:
+                meta_out[item_id] = {"label": str(entry).strip() or item_id, "exclusive_group": None}
+
+    for source in (value, default):
+        if not isinstance(source, list):
+            continue
+        for item in source:
+            if not isinstance(item, dict) or "id" not in item:
+                continue
+            item_id = str(item.get("id") or "").strip()
+            if not item_id:
+                continue
+            if item_id not in meta_out:
+                raw_lbl = item.get("label") or item.get("name") or option_labels.get(item_id) or item_id
+                excl = item.get("exclusive_group")
+                meta_out[item_id] = {
+                    "label": str(raw_lbl).strip() or item_id,
+                    "exclusive_group": str(excl).strip() if excl else None,
+                }
+            elif meta_out[item_id]["label"] == item_id:
+                fallback = item.get("label") or item.get("name") or option_labels.get(item_id)
+                if fallback:
+                    meta_out[item_id]["label"] = str(fallback).strip()
+
+    for opt_key, opt_lbl in option_labels.items():
+        if opt_key not in meta_out and opt_lbl:
+            meta_out[opt_key] = {"label": opt_lbl, "exclusive_group": None}
+    return meta_out
+
+
+def _normalize_field_options(
+    raw_options: Any,
+    raw_option_labels: Any,
+) -> tuple[list[Any], dict[str, str]]:
+    """Normalize dict/primitive options into flat primitive values + {str(val): label} map."""
+    labels_map: dict[str, str] = {}
+    parallel_labels: list[str] | None = None
+    if isinstance(raw_option_labels, dict):
+        for k, v in raw_option_labels.items():
+            if v is None:
+                continue
+            sk = str(k)
+            sv = str(v).strip()
+            if sv:
+                labels_map[sk] = sv
+    elif isinstance(raw_option_labels, list):
+        parallel_labels = [str(x).strip() if x is not None else "" for x in raw_option_labels]
+
+    options_out: list[Any] = []
+    seen: set[tuple[type, Any]] = set()
+    if isinstance(raw_options, (list, tuple)):
+        for idx, opt in enumerate(raw_options):
+            if opt is None:
+                continue
+            dict_label = ""
+            if isinstance(opt, dict):
+                raw_val = None
+                for k in ("value", "id", "key", "name"):
+                    if k in opt and opt[k] is not None:
+                        raw_val = opt[k]
+                        break
+                if raw_val is None:
+                    continue
+                val = _normalize_option_scalar(raw_val)
+                for lk in ("label", "name", "title", "text"):
+                    candidate = opt.get(lk)
+                    if candidate is not None and str(candidate).strip():
+                        dict_label = str(candidate).strip()
+                        break
+            else:
+                val = _normalize_option_scalar(opt)
+
+            dedup_key = (type(val), val)
+            if dedup_key not in seen:
+                seen.add(dedup_key)
+                options_out.append(val)
+
+            val_key = str(val)
+            if dict_label and (val_key not in labels_map or labels_map[val_key] == val_key):
+                labels_map[val_key] = dict_label
+            elif parallel_labels is not None and idx < len(parallel_labels) and parallel_labels[idx]:
+                if val_key not in labels_map or labels_map[val_key] == val_key:
+                    labels_map[val_key] = parallel_labels[idx]
+            elif val_key not in labels_map and val_key in _FALLBACK_OPTION_LABELS_ZH:
+                labels_map[val_key] = _FALLBACK_OPTION_LABELS_ZH[val_key]
+
+    return options_out, labels_map
+
+
+def _normalize_field_kind(
+    *,
+    raw_kind: Any,
+    raw_type: Any,
+    value: Any,
+    default: Any,
+    has_options: bool,
+) -> str:
+    if _is_routine_items_list(value) or _is_routine_items_list(default):
+        return "routine_items"
+
+    kind_str = str(raw_kind or "").strip().lower()
+    type_str = str(raw_type or "").strip().lower()
+    resolved = _KIND_ALIAS_MAP.get(kind_str) or _KIND_ALIAS_MAP.get(type_str) or ""
+
+    if resolved == "routine_items":
+        return "routine_items"
+
+    sample = value if value is not None else default
+    if not resolved:
+        if isinstance(sample, bool):
+            resolved = "boolean"
+        elif isinstance(sample, int):
+            resolved = "integer"
+        elif isinstance(sample, float):
+            resolved = "number"
+        elif isinstance(sample, dict):
+            resolved = "json"
+        elif isinstance(sample, list):
+            resolved = "json" if _contains_nested_structure(sample) else "list"
+        else:
+            resolved = "text"
+
+    if resolved in {"list", "text"} and (
+        _contains_nested_structure(value) or _contains_nested_structure(default)
+    ):
+        return "json"
+    if resolved == "select" and not has_options:
+        if _contains_nested_structure(sample):
+            return "json"
+        return "text"
+    if resolved == "multi_selection" and not has_options:
+        if _contains_nested_structure(sample):
+            return "json"
+        return "list"
+    return resolved
+
+
+def _normalize_field_schema(
+    game_id: str,
+    raw_field: dict[str, Any],
+    *,
+    locked_fields: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Sanitize and normalize a single field schema for safe Chinese rendering with zero [object Object]."""
+    gid = str(game_id or "").strip().lower()
+    locked = locked_fields if locked_fields is not None else dict((DEFAULT_GAME_METADATA.get(gid) or {}).get("locked_task_fields") or {})
+    f_copy = sanitize_task_config_field_schema(gid, raw_field)
+    fkey = str(f_copy.get("key") or "").strip()
+
+    raw_label = str(f_copy.get("label") or f_copy.get("title") or f_copy.get("name") or "").strip()
+    raw_desc = str(f_copy.get("description") or f_copy.get("desc") or "").strip()
+    f_copy["key"] = fkey
+    f_copy["label"] = _fallback_field_label(fkey, raw_label)
+    f_copy["description"] = _fallback_field_description(fkey, raw_desc)
+
+    has_options_key = "options" in f_copy or "option_labels" in f_copy
+    options_out, option_labels = _normalize_field_options(
+        f_copy.get("options"),
+        f_copy.get("option_labels"),
+    )
+
+    val = f_copy.get("value")
+    default_val = f_copy.get("default")
+    kind = _normalize_field_kind(
+        raw_kind=f_copy.get("kind"),
+        raw_type=f_copy.get("type"),
+        value=val,
+        default=default_val,
+        has_options=bool(options_out),
+    )
+    f_copy["kind"] = kind
+
+    if kind == "routine_items":
+        routine_meta = _normalize_routine_meta(
+            f_copy.get("routine_meta"),
+            option_labels,
+            val,
+            default_val,
+        )
+        for item_id, info in routine_meta.items():
+            if info.get("label") and (item_id not in option_labels or option_labels[item_id] == item_id):
+                option_labels[item_id] = str(info["label"])
+        if not options_out:
+            source_ids: list[str] = []
+            for src in (val, default_val):
+                if isinstance(src, list):
+                    for item in src:
+                        if isinstance(item, dict) and item.get("id") is not None:
+                            sid = str(item["id"]).strip()
+                            if sid and sid not in source_ids:
+                                source_ids.append(sid)
+            for rid in routine_meta:
+                if rid not in source_ids:
+                    source_ids.append(rid)
+            options_out = source_ids
+        f_copy["routine_meta"] = routine_meta
+        f_copy["options"] = options_out
+        f_copy["option_labels"] = option_labels
+    elif has_options_key or options_out or option_labels:
+        f_copy["options"] = options_out
+        if option_labels:
+            f_copy["option_labels"] = option_labels
+        elif "option_labels" in f_copy:
+            f_copy["option_labels"] = {}
+
+    if fkey in locked:
+        f_copy["locked"] = True
+        f_copy["value"] = locked[fkey]
+    elif "locked" not in f_copy:
+        f_copy["locked"] = False
+
+    if "visible" not in f_copy:
+        f_copy["visible"] = True
+    return f_copy
+
 
 def normalize_game_schema(
     game_id: str,
@@ -1424,7 +1796,8 @@ def normalize_game_schema(
         tid = str(item.get("class_name") or item.get("id") or item.get("name") or "").strip()
         if not tid or not is_task_allowed_for_game(gid, tid):
             continue
-        label = str(item.get("name_zh") or item.get("display_name") or item.get("name") or tid).strip()
+        raw_label = str(item.get("name_zh") or item.get("display_name") or item.get("name") or tid).strip()
+        label = _fallback_task_label(tid, raw_label)
         tasks_list.append(
             {
                 "id": tid,
@@ -1449,11 +1822,7 @@ def normalize_game_schema(
                 fkey = str(f.get("key") or "").strip()
                 if not fkey or is_task_config_field_hidden(fkey):
                     continue
-                f_copy = sanitize_task_config_field_schema(gid, f)
-                if fkey in locked_fields:
-                    f_copy["locked"] = True
-                    f_copy["value"] = locked_fields[fkey]
-                fields_out.append(f_copy)
+                fields_out.append(_normalize_field_schema(gid, f, locked_fields=locked_fields))
             raw_cfg_map = detail.get("config") if isinstance(detail.get("config"), dict) else {}
             cleaned_cfg_map = {
                 str(k): sanitize_task_config_value(gid, str(k), v)
@@ -1463,7 +1832,7 @@ def normalize_game_schema(
             normalized_configs[tid] = {
                 "mode": "fields",
                 "task_id": tid,
-                "name": str(detail.get("name") or tid),
+                "name": _fallback_task_label(tid, str(detail.get("name") or tid)),
                 "fields": fields_out,
                 "config": cleaned_cfg_map,
             }
@@ -1478,7 +1847,7 @@ def normalize_game_schema(
                 "mode": "json_kv",
                 "task_id": tid,
                 "section": str(detail.get("section") or ""),
-                "name": str(detail.get("name") or tid),
+                "name": _fallback_task_label(tid, str(detail.get("name") or tid)),
                 "fields": _infer_fields_from_dict(cleaned_cfg, locked_fields=locked_fields, game_id=gid),
                 "config": cleaned_cfg,
             }
@@ -1514,36 +1883,48 @@ def _infer_fields_from_dict(
             kind = "integer"
         elif isinstance(val, float):
             kind = "number"
+        elif _is_routine_items_list(val):
+            kind = "routine_items"
         elif isinstance(val, list):
-            kind = "list"
+            kind = "json" if _contains_nested_structure(val) else "list"
         elif isinstance(val, dict):
             kind = "json"
         else:
             kind = "text"
         field_item: dict[str, Any] = {
             "key": k,
-            "label": k,
+            "label": _fallback_field_label(k, k),
+            "description": _fallback_field_description(k, ""),
             "kind": kind,
             "value": locked[k] if k in locked else val,
             "default": val,
             "visible": True,
             "locked": k in locked,
         }
-        if gid:
-            field_item = sanitize_task_config_field_schema(gid, field_item)
+        field_item = _normalize_field_schema(gid, field_item, locked_fields=locked)
         fields.append(field_item)
     return fields
 
 
 def _filter_cached_schema(game_id: str, schema: dict[str, Any]) -> dict[str, Any]:
-    """Ensure even previously cached schemas strictly respect the per-game personal task whitelist."""
+    """Ensure even previously cached schemas strictly respect whitelists, sanitization, and i18n normalization."""
     gid = game_id.strip().lower()
+    meta = DEFAULT_GAME_METADATA.get(gid) or {}
+    locked_fields = dict(meta.get("locked_task_fields") or {})
     out = dict(schema)
     raw_tasks = out.get("tasks")
     if isinstance(raw_tasks, list):
-        out["tasks"] = [
-            t for t in raw_tasks if isinstance(t, dict) and is_task_allowed_for_game(gid, str(t.get("id") or ""))
-        ]
+        filtered_tasks: list[dict[str, Any]] = []
+        for t in raw_tasks:
+            if not isinstance(t, dict):
+                continue
+            tid = str(t.get("id") or "")
+            if not is_task_allowed_for_game(gid, tid):
+                continue
+            t_copy = dict(t)
+            t_copy["name"] = _fallback_task_label(tid, str(t_copy.get("name") or tid))
+            filtered_tasks.append(t_copy)
+        out["tasks"] = filtered_tasks
     raw_cfgs = out.get("task_configs")
     if isinstance(raw_cfgs, dict):
         filtered_cfgs: dict[str, Any] = {}
@@ -1554,7 +1935,7 @@ def _filter_cached_schema(game_id: str, schema: dict[str, Any]) -> dict[str, Any
                 cfg_copy = dict(cfg)
                 if isinstance(cfg_copy.get("fields"), list):
                     cfg_copy["fields"] = [
-                        sanitize_task_config_field_schema(gid, f)
+                        _normalize_field_schema(gid, f, locked_fields=locked_fields)
                         for f in cfg_copy["fields"]
                         if isinstance(f, dict) and not is_task_config_field_hidden(str(f.get("key") or ""))
                     ]

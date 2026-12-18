@@ -2077,7 +2077,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([t["id"] for t in schema["tasks"]], ["DailyTask", "FarmEchoTask"])
         self.assertNotIn("GardenTask", schema["task_configs"])
         add_field = schema["task_configs"]["DailyTask"]["fields"][0]
-        self.assertEqual(add_field["options"], [{"value": "Auto Farm all Nightmare Nest", "label": "自动刷噩梦巢穴"}])
+        self.assertEqual(add_field["options"], ["Auto Farm all Nightmare Nest"])
         self.assertEqual(add_field["option_labels"], {"Auto Farm all Nightmare Nest": "自动刷噩梦巢穴"})
         self.assertEqual(add_field["default"], [])
         self.assertEqual(add_field["value"], ["Auto Farm all Nightmare Nest"])
@@ -2118,7 +2118,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("GardenTask", filtered_cache["task_configs"])
         cf = filtered_cache["task_configs"]["DailyTask"]["fields"][0]
         self.assertEqual(cf["options"], ["Auto Farm all Nightmare Nest"])
-        self.assertEqual(cf["option_labels"], ["自动刷噩梦巢穴"])
+        self.assertEqual(cf["option_labels"], {"Auto Farm all Nightmare Nest": "自动刷噩梦巢穴"})
         self.assertEqual(cf["default"], [])
         self.assertEqual(cf["value"], [])
         self.assertEqual(filtered_cache["task_configs"]["DailyTask"]["config"]["Additional Tasks to Run After Daily Task"], [])
@@ -2305,6 +2305,450 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('id="quotaCard"', tpl)
         self.assertIn("renderCloudQuota", tpl)
         self.assertIn("当前无畅玩卡且可用游戏时长为 0，启动任务将自动停止，请先补充时长。", tpl)
+
+    async def test_schema_i18n_object_options_routine_items_and_zero_object_object_rendering(self) -> None:
+        import asyncio
+        import shutil
+
+        normalize = self.user_web_mod.normalize_game_schema
+        filter_cached = self.user_web_mod._filter_cached_schema
+
+        # 1) OK-NTE: DailyRoutineTask (routine_items + exclusive_group + dict options) & AnomalyPilgrimage (dict options)
+        nte_raw_tasks = [
+            {"class_name": "DailyRoutineTask", "name": "DailyRoutineTask"},
+            {"class_name": "AnomalyPilgrimage", "name": "异象巡礼"},
+        ]
+        nte_routine_val = [
+            {"id": "anomaly_pilgrimage", "enabled": False},
+            {"id": "daily_anomaly", "enabled": True},
+            {"id": "daily_anomaly_hunter", "enabled": False},
+            {"id": "coffee", "enabled": False},
+        ]
+        nte_raw_configs = {
+            "DailyRoutineTask": {
+                "name": "日常任务",
+                "fields": [
+                    {
+                        "key": "Routine Items",
+                        "label": "日常执行项目",
+                        "description": "勾选日常任务中要依次执行的子项目（异象界域与异象追猎互斥）",
+                        "type": "routine_items",
+                        "kind": "routine_items",
+                        "value": nte_routine_val,
+                        "default": nte_routine_val,
+                        "options": [
+                            {"value": "anomaly_pilgrimage", "label": "异象巡礼"},
+                            {"value": "daily_anomaly", "label": "异象界域"},
+                            {"id": "daily_anomaly_hunter", "name": "异象追猎"},
+                            {"value": "coffee", "label": "一咖舍"},
+                        ],
+                        "option_labels": {
+                            "anomaly_pilgrimage": "异象巡礼",
+                            "daily_anomaly": "异象界域",
+                            "daily_anomaly_hunter": "异象追猎",
+                            "coffee": "一咖舍",
+                        },
+                        "routine_meta": {
+                            "anomaly_pilgrimage": {"label": "异象巡礼", "exclusive_group": None},
+                            "daily_anomaly": {"label": "异象界域", "exclusive_group": "daily_anomaly"},
+                            "daily_anomaly_hunter": {"label": "异象追猎", "exclusive_group": "daily_anomaly"},
+                            "coffee": {"label": "一咖舍", "exclusive_group": None},
+                        },
+                    },
+                    {
+                        "key": "Exit After Task",
+                        "label": "Exit After Task",
+                        "description": "Exit the Game and the App after Successfully Executing the Task",
+                        "type": "bool",
+                        "value": False,
+                    },
+                    {
+                        "key": "enabled",
+                        "label": "enabled",
+                        "type": "bool",
+                        "value": True,
+                    },
+                ],
+                "config": {"Routine Items": nte_routine_val, "Exit After Task": False},
+            },
+            "AnomalyPilgrimage": {
+                "name": "异象巡礼",
+                "fields": [
+                    {
+                        "key": "目标",
+                        "label": "目标",
+                        "kind": "multi_selection",
+                        "options": [
+                            {"value": "Good Boy Stamp", "label": "墨菲克斯"},
+                            {"id": "Eternal Memory", "name": "讨债人"},
+                        ],
+                        "option_labels": {"Good Boy Stamp": "墨菲克斯", "Eternal Memory": "讨债人"},
+                        "value": ["Good Boy Stamp"],
+                        "default": ["Good Boy Stamp"],
+                    },
+                ],
+                "config": {"目标": ["Good Boy Stamp"]},
+            },
+        }
+        nte_schema = normalize("oknte", nte_raw_tasks, nte_raw_configs)
+        self.assertEqual([t["name"] for t in nte_schema["tasks"]], ["日常任务", "异象巡礼"])
+
+        routine_fields = {f["key"]: f for f in nte_schema["task_configs"]["DailyRoutineTask"]["fields"]}
+        rf = routine_fields["Routine Items"]
+        self.assertEqual(rf["label"], "日常执行项目")
+        self.assertEqual(rf["kind"], "routine_items")
+        self.assertEqual(rf["options"], ["anomaly_pilgrimage", "daily_anomaly", "daily_anomaly_hunter", "coffee"])
+        self.assertEqual(rf["option_labels"]["coffee"], "一咖舍")
+        self.assertEqual(rf["routine_meta"]["daily_anomaly"]["exclusive_group"], "daily_anomaly")
+        self.assertEqual(rf["routine_meta"]["daily_anomaly_hunter"]["exclusive_group"], "daily_anomaly")
+        self.assertEqual(rf["value"], nte_routine_val)
+
+        # Fallback Chinese labels/descriptions when backend leaves raw English keys
+        exit_f = routine_fields["Exit After Task"]
+        self.assertEqual(exit_f["label"], "任务完成后退出游戏")
+        self.assertEqual(exit_f["description"], "成功执行任务后自动退出游戏和程序")
+        self.assertEqual(exit_f["kind"], "boolean")
+        self.assertTrue(exit_f["locked"])
+        self.assertTrue(exit_f["value"])
+        self.assertEqual(routine_fields["enabled"]["label"], "启用")
+
+        # AnomalyPilgrimage dict options flattened to strings + Chinese option_labels preserved
+        pilgrim_f = nte_schema["task_configs"]["AnomalyPilgrimage"]["fields"][0]
+        self.assertEqual(pilgrim_f["options"], ["Good Boy Stamp", "Eternal Memory"])
+        self.assertEqual(pilgrim_f["option_labels"], {"Good Boy Stamp": "墨菲克斯", "Eternal Memory": "讨债人"})
+
+        # 2) BGI: primitive int & string options + option_labels + nested object arrays as json
+        bgi_schema = normalize(
+            "bgi",
+            [{"id": "one_dragon", "name": "一条龙"}, {"id": "claim_daily_rewards", "name": "领取每日奖励"}],
+            {
+                "one_dragon": {
+                    "name": "一条龙",
+                    "fields": [
+                        {
+                            "key": "EnabledTasks",
+                            "label": "一条龙启用项目",
+                            "kind": "multi_selection",
+                            "options": ["领取邮件", "合成树脂"],
+                            "option_labels": {"领取邮件": "领取邮件", "合成树脂": "合成树脂"},
+                            "value": ["领取邮件"],
+                        },
+                        {
+                            "key": "FishingTimePolicy",
+                            "label": "钓鱼时段",
+                            "kind": "select",
+                            "options": [0, 1, 2],
+                            "option_labels": {"0": "不限时间", "1": "仅白天", "2": "仅夜晚"},
+                            "value": 1,
+                        },
+                        {
+                            "key": "targetItems",
+                            "label": "目标物品",
+                            "kind": "list",
+                            "value": [{"name": "摩拉", "count": 1}],
+                        },
+                    ],
+                    "config": {},
+                },
+                "claim_daily_rewards": {
+                    "name": "领取每日奖励",
+                    "config": {
+                        "country": "枫丹",
+                        "nestedList": [{"id": "x", "v": 1}],
+                        "routineList": [{"id": "coffee", "enabled": True}],
+                    },
+                },
+            },
+        )
+        bgi_od_fields = {f["key"]: f for f in bgi_schema["task_configs"]["one_dragon"]["fields"]}
+        self.assertEqual(bgi_od_fields["FishingTimePolicy"]["options"], [0, 1, 2])
+        self.assertEqual(bgi_od_fields["FishingTimePolicy"]["option_labels"]["1"], "仅白天")
+        # List of non-routine dicts forced to kind="json" (NEVER "list" -> "[object Object]")
+        self.assertEqual(bgi_od_fields["targetItems"]["kind"], "json")
+
+        bgi_kv_fields = {f["key"]: f for f in bgi_schema["task_configs"]["claim_daily_rewards"]["fields"]}
+        self.assertEqual(bgi_kv_fields["country"]["label"], "国家/地区")
+        self.assertEqual(bgi_kv_fields["nestedList"]["kind"], "json")
+        self.assertEqual(bgi_kv_fields["routineList"]["kind"], "routine_items")
+
+        # 3) _filter_cached_schema upgrades stale cached schemas with dict options & untranslated labels
+        stale_cache = {
+            "game_id": "okef",
+            "tasks": [{"id": "DailyTask", "name": "DailyTask"}],
+            "task_configs": {
+                "DailyTask": {
+                    "mode": "fields",
+                    "fields": [
+                        {
+                            "key": "外部命令执行时机",
+                            "label": "外部命令执行时机",
+                            "type": "drop_down",
+                            "options": [{"value": "before", "label": "执行前"}, {"value": "after", "label": "执行后"}],
+                            "value": "after",
+                        },
+                        {
+                            "key": "Exit After Task",
+                            "label": "任务后退出",
+                            "type": "bool",
+                            "value": False,
+                        },
+                    ],
+                    "config": {},
+                }
+            },
+        }
+        upgraded = filter_cached("okef", stale_cache)
+        self.assertEqual(upgraded["tasks"][0]["name"], "每日任务")
+        up_fields = {f["key"]: f for f in upgraded["task_configs"]["DailyTask"]["fields"]}
+        self.assertEqual(up_fields["外部命令执行时机"]["kind"], "select")
+        self.assertEqual(up_fields["外部命令执行时机"]["options"], ["before", "after"])
+        self.assertEqual(up_fields["外部命令执行时机"]["option_labels"], {"before": "执行前", "after": "执行后"})
+        # Preserves backend's explicit Chinese label ("任务后退出") and enforces locked=True
+        self.assertEqual(up_fields["Exit After Task"]["label"], "任务后退出")
+        self.assertTrue(up_fields["Exit After Task"]["locked"])
+        self.assertTrue(up_fields["Exit After Task"]["value"])
+
+        # 4) Round-trip saving oknte Routine Items preserves exact [{"id", "enabled"}] structure on disk
+        with tempfile.TemporaryDirectory() as tmp:
+            bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
+            schedules = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json")
+            cache = self.schedules_mod.CGMSchemaCacheStore(Path(tmp) / "c.json")
+            pin_store = self.pins_mod.CGMUserPinStore(Path(tmp) / "pins.json")
+            pin_store.set_pin("30001", "1234")
+            bindings.bind_account("oknte", "30001", "异环主号", "oknte_30001_main", session_valid=True)
+
+            cfg_store = self.user_web_mod.UserTaskConfigSessionStore()
+            ctrl = self.user_web_mod.UserTaskConfigWebController(
+                store=cfg_store,
+                bindings=bindings,
+                schedules=schedules,
+                schema_cache=cache,
+                client_factory=lambda: None,  # type: ignore[arg-type, return-value]
+                pin_store=pin_store,
+            )
+            sess = cfg_store.create(user_id="30001", initial_game_id="oknte")
+            st_pin, _, claim = ctrl.verify_pin(sess.token, "1234", cookie_val=None)
+            self.assertEqual(st_pin, 200)
+            assert claim is not None
+
+            updated_routine = [
+                {"id": "daily_anomaly", "enabled": False},
+                {"id": "daily_anomaly_hunter", "enabled": True},
+                {"id": "coffee", "enabled": True},
+            ]
+            st_save, body_save = await ctrl.save_account_config(
+                sess.token,
+                {
+                    "game_id": "oknte",
+                    "account_tag": "oknte_30001_main",
+                    "tasks": ["DailyRoutineTask"],
+                    "task_configs": {
+                        "DailyRoutineTask": {
+                            "Routine Items": updated_routine,
+                            "Exit After Task": False,
+                        }
+                    },
+                },
+                cookie_val=claim,
+            )
+            self.assertEqual(st_save, 200)
+            saved_cfg = body_save["account"]["task_configs"]["DailyRoutineTask"]
+            self.assertEqual(saved_cfg["Routine Items"], updated_routine)
+            self.assertTrue(saved_cfg["Exit After Task"])
+
+            reloaded = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json").resolve_account(
+                "oknte", "30001", "oknte_30001_main"
+            )
+            assert reloaded is not None
+            self.assertEqual(reloaded.task_configs["DailyRoutineTask"]["Routine Items"], updated_routine)
+
+        # 5) user_task_config.html template invariants: ZERO innerHTML, option_labels, routine_items, JS rendering check
+        tpl_path = ROOT / "CloudGameUID" / "cloudgameuid_manager" / "templates" / "user_task_config.html"
+        tpl_text = tpl_path.read_text(encoding="utf-8")
+        self.assertNotIn("innerHTML", tpl_text)
+        self.assertIn("option_labels", tpl_text)
+        self.assertIn("routine_items", tpl_text)
+        self.assertIn("exclusive_group", tpl_text)
+        self.assertIn("resolveOptionLabel", tpl_text)
+
+        if shutil.which("node"):
+            m = re.search(r"<script>(.*?)</script>", tpl_text, re.S)
+            assert m is not None
+            script_src = m.group(1).replace("__BOOTSTRAP_JSON__", "{}")
+            harness = r"""
+const vm = require('vm');
+class Elem {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.style = {};
+    this.className = '';
+    this.textContent = '';
+    this.value = '';
+    this.checked = false;
+    this.disabled = false;
+    this.type = '';
+    this.classList = {
+      _set: new Set(),
+      add(c) { this._set.add(c); },
+      remove(c) { this._set.delete(c); },
+      toggle(c, f) { if (f === undefined) { this._set.has(c) ? this._set.delete(c) : this._set.add(c); } else if (f) this._set.add(c); else this._set.delete(c); },
+    };
+  }
+  appendChild(c) { this.children.push(c); return c; }
+  addEventListener() {}
+  focus() {}
+  get options() { return this.children.filter((c) => c.tagName === 'OPTION'); }
+  get selectedIndex() { return this.options.findIndex((o) => o.value === this.value); }
+}
+const elemsById = new Map();
+const document = {
+  createElement: (tag) => new Elem(tag),
+  createTextNode: (txt) => ({ nodeType: 3, textContent: String(txt) }),
+  getElementById: (id) => {
+    if (!elemsById.has(id)) elemsById.set(id, new Elem('div'));
+    return elemsById.get(id);
+  },
+  querySelectorAll: () => [],
+};
+const ctx = {
+  document,
+  window: {},
+  console,
+  setInterval: () => 0,
+  clearInterval: () => {},
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  fetch: async () => ({ status: 200, json: async () => ({ ok: true, games: [] }) }),
+  confirm: () => true,
+  JSON,
+  Array,
+  Object,
+  String,
+  Number,
+  Boolean,
+  Map,
+  Set,
+  Math,
+  Date,
+  encodeURIComponent,
+  parseInt,
+  parseFloat,
+};
+vm.createContext(ctx);
+vm.runInContext(SCRIPT_SRC, ctx);
+
+function collectAllText(node, out = []) {
+  if (!node) return out;
+  if (node.textContent) out.push(String(node.textContent));
+  if (node.value !== undefined && node.value !== '') out.push(String(node.value));
+  if (Array.isArray(node.children)) node.children.forEach((c) => collectAllText(c, out));
+  return out;
+}
+function findAll(node, pred, out = []) {
+  if (!node) return out;
+  if (pred(node)) out.push(node);
+  if (Array.isArray(node.children)) node.children.forEach((c) => findAll(c, pred, out));
+  return out;
+}
+
+// A) routine_items interactive checklist + exclusive_group + save round-trip
+const routineField = {
+  key: 'Routine Items',
+  label: '日常执行项目',
+  kind: 'routine_items',
+  value: [
+    { id: 'daily_anomaly', enabled: true },
+    { id: 'daily_anomaly_hunter', enabled: false },
+    { id: 'coffee', enabled: false },
+  ],
+  options: ['daily_anomaly', 'daily_anomaly_hunter', 'coffee'],
+  option_labels: { daily_anomaly: '异象界域', daily_anomaly_hunter: '异象追猎', coffee: '一咖舍' },
+  routine_meta: {
+    daily_anomaly: { label: '异象界域', exclusive_group: 'daily_anomaly' },
+    daily_anomaly_hunter: { label: '异象追猎', exclusive_group: 'daily_anomaly' },
+    coffee: { label: '一咖舍', exclusive_group: null },
+  },
+};
+const routineRow = ctx.renderFieldControl('DailyRoutineTask', routineField);
+const routineTexts = collectAllText(routineRow).join(' | ');
+if (routineTexts.includes('[object Object]')) throw new Error('Found [object Object] in routine_items: ' + routineTexts);
+if (!routineTexts.includes('异象界域') || !routineTexts.includes('异象追猎') || !routineTexts.includes('一咖舍')) {
+  throw new Error('Missing Chinese routine labels: ' + routineTexts);
+}
+const cbs = findAll(routineRow, (n) => n.tagName === 'INPUT' && n.type === 'checkbox');
+if (cbs.length !== 3 || !cbs[0].checked || cbs[1].checked) throw new Error('Unexpected routine checkbox state');
+// Toggling daily_anomaly_hunter ON must disable exclusive sibling daily_anomaly and save exact [{id, enabled}]
+cbs[1].checked = true;
+cbs[1].onchange();
+if (cbs[0].checked) throw new Error('exclusive_group did not uncheck sibling');
+const savedRoutine = ctx.getFieldValue('DailyRoutineTask', routineField);
+if (JSON.stringify(savedRoutine) !== JSON.stringify([
+  { id: 'daily_anomaly', enabled: false },
+  { id: 'daily_anomaly_hunter', enabled: true },
+  { id: 'coffee', enabled: false },
+])) {
+  throw new Error('Unexpected saved routine items: ' + JSON.stringify(savedRoutine));
+}
+
+// B) select with integer options + option_labels + legacy dict option
+const selectField = {
+  key: 'FishingTimePolicy',
+  label: '钓鱼时段',
+  kind: 'select',
+  options: [0, 1, { id: 2, name: '仅夜晚' }],
+  option_labels: { '0': '不限时间', '1': '仅白天' },
+  value: 1,
+};
+const selectRow = ctx.renderFieldControl('one_dragon', selectField);
+const selectTexts = collectAllText(selectRow).join(' | ');
+if (selectTexts.includes('[object Object]')) throw new Error('Found [object Object] in select: ' + selectTexts);
+if (!selectTexts.includes('不限时间') || !selectTexts.includes('仅白天') || !selectTexts.includes('仅夜晚')) {
+  throw new Error('Missing Chinese select option_labels: ' + selectTexts);
+}
+
+// C) multi_selection with option_labels (AnomalyPilgrimage)
+const multiField = {
+  key: '目标',
+  label: '目标',
+  kind: 'multi_selection',
+  options: ['Good Boy Stamp', { value: 'Eternal Memory', label: '讨债人' }],
+  option_labels: { 'Good Boy Stamp': '墨菲克斯' },
+  value: ['Good Boy Stamp'],
+};
+const multiRow = ctx.renderFieldControl('AnomalyPilgrimage', multiField);
+const multiTexts = collectAllText(multiRow).join(' | ');
+if (multiTexts.includes('[object Object]')) throw new Error('Found [object Object] in multi_selection: ' + multiTexts);
+if (!multiTexts.includes('墨菲克斯') || !multiTexts.includes('讨债人')) {
+  throw new Error('Missing Chinese multi_selection option_labels: ' + multiTexts);
+}
+
+// D) list/text fields receiving nested objects fall back to JSON textarea (NEVER [object Object])
+const nestedRow = ctx.renderFieldControl('one_dragon', {
+  key: 'targetItems',
+  label: '目标物品',
+  kind: 'list',
+  value: [{ name: '摩拉', count: 1 }],
+});
+const nestedTexts = collectAllText(nestedRow).join(' | ');
+if (nestedTexts.includes('[object Object]') || !nestedTexts.includes('"摩拉"')) {
+  throw new Error('Bad nested list fallback: ' + nestedTexts);
+}
+console.log('NODE_DOM_CHECK_OK');
+"""
+            node_code = f"const SCRIPT_SRC = {json.dumps(script_src)};\n" + harness
+            proc = await asyncio.create_subprocess_exec(
+                "node",
+                "-e",
+                node_code,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_bytes, stderr_bytes = await proc.communicate()
+            stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+            stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+            self.assertEqual(proc.returncode, 0, f"Node check failed:\n{stdout_text}\n{stderr_text}")
+            self.assertIn("NODE_DOM_CHECK_OK", stdout_text)
 
 
 if __name__ == "__main__":
