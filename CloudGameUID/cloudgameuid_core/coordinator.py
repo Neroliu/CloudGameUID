@@ -85,8 +85,20 @@ class CloudTaskContext:
             self.entry._startup_payload = payload
             self.entry._started_event.set()
             if self.was_queued and payload is not None:
-                await safe_send(self.entry.send, payload, logger_tag=self.entry.game_label)
+                await self._push(payload)
         elif payload is not None:
+            await self._push(payload)
+
+    async def _push(self, payload: Any) -> None:
+        """Proactively push text payloads with @user in groups (task-start notices); rich payloads as-is."""
+        if isinstance(payload, str):
+            await send_at_user(
+                self.entry.send,
+                self.entry.user_id,
+                payload,
+                logger_tag=self.entry.game_label,
+            )
+        else:
             await safe_send(self.entry.send, payload, logger_tag=self.entry.game_label)
 
     async def skip_game_auto_daily(self, reason: str) -> int:

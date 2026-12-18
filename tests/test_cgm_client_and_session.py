@@ -341,6 +341,329 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await mgr.shutdown()
 
+    # ── Task-start @user notifications & single-task elapsed time ──
+
+    @staticmethod
+    def _fast_sleep():
+        real_sleep = asyncio.sleep
+
+        async def _fast(_delay, *args, **kwargs):
+            await real_sleep(0)
+
+        return _fast
+
+    def _make_tracked(self, *, user_id="9001", is_group=True, is_auto=False, tasks_label="DailyTask, FarmEchoTask"):
+        pushed: list = []
+
+        async def send(payload):
+            pushed.append(payload)
+
+        send.is_group = is_group  # type: ignore[attr-defined]
+        tracked = self.session_mod.TrackedCGMTask(
+            cgm_task_id="t_watch",
+            game_id="okww",
+            game_label="云·鸣潮",
+            kind="run_tasks",
+            user_id=user_id,
+            alias="主号",
+            account_tag="okww_9001_main",
+            send=send,
+            cmd_prefix="okww",
+            is_auto_daily=is_auto,
+            tasks_label=tasks_label,
+        )
+        return tracked, pushed
+
+    async def _watch(self, tracked, snapshots: list[dict]) -> None:
+        class _FakeClient:
+            def __init__(self, seq):
+                self.seq = list(seq)
+                self.calls = 0
+
+            async def get_task(self, _task_id):
+                self.calls += 1
+                return self.seq.pop(0) if len(self.seq) > 1 else self.seq[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = self.session_mod.CGMSessionManager(
+                bindings=self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json"),
+                schedules=self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json"),
+            )
+            from unittest.mock import patch
+
+            with patch.object(self.session_mod.asyncio, "sleep", self._fast_sleep()):
+                await asyncio.wait_for(
+                    mgr._watch_execution_task(_FakeClient(snapshots), tracked, poll_interval=0.01),
+                    timeout=5,
+                )
+
+    async def test_start_notice_mentions_user_once_on_queued_to_running_and_elapsed_excludes_queue_wait(self) -> None:
+        tracked, pushed = self._make_tracked(is_group=True)
+        # Simulate 20 minutes of queue wait before execution actually begins.
+        tracked.started_at -= 1200
+        await self._watch(
+            tracked,
+            [
+                {"status": "queued"},
+                {"status": "queued"},
+                {"status": "preparing", "started_at": "2026-01-01T10:20:00+00:00"},
+                {"status": "running", "started_at": "2026-01-01T10:20:00+00:00"},
+                {"status": "running", "started_at": "2026-01-01T10:20:00+00:00"},
+                {
+                    "status": "completed",
+                    "started_at": "2026-01-01T10:20:00+00:00",
+                    "finished_at": "2026-01-01T10:23:05+00:00",
+                },
+            ],
+        )
+        self.assertEqual(len(pushed), 2, pushed)  # exactly one start notice + one completion notice
+        start, done = pushed
+        self.assertEqual(start[0], {"type": "at", "data": "9001"})
+        start_text = start[1]["data"]
+        for expected in ("任务开始执行", "云·鸣潮", "主号", "DailyTask, FarmEchoTask", "#t_watch"):
+            self.assertIn(expected, start_text)
+        self.assertNotIn("耗时", start_text)
+        self.assertEqual(done[0], {"type": "at", "data": "9001"})
+        self.assertIn("任务执行完成", done[1]["data"])
+        self.assertIn("耗时 3分5秒", done[1]["data"])  # single-task time, NOT 20min queue wait + run
+
+    async def test_start_notice_in_private_chat_is_plain_text_without_at(self) -> None:
+        tracked, pushed = self._make_tracked(is_group=False)
+        await self._watch(
+            tracked,
+            [
+                {"status": "running"},
+                {"status": "completed", "started_at": "2026-01-01T00:00:00+00:00", "finished_at": "2026-01-01T00:00:42+00:00"},
+            ],
+        )
+        self.assertEqual(len(pushed), 2)
+        self.assertIsInstance(pushed[0], str)
+        self.assertIn("任务开始执行", pushed[0])
+        self.assertIn("主号", pushed[0])
+        self.assertIn("耗时 42秒", pushed[1])
+
+    async def test_auto_daily_start_notice_is_tagged_and_not_repeated(self) -> None:
+        tracked, pushed = self._make_tracked(is_auto=True, tasks_label="DailyTask")
+        await self._watch(
+            tracked,
+            [{"status": "queued"}] + [{"status": "running"}] * 6 + [{"status": "failed", "error": "boom"}],
+        )
+        starts = [p for p in pushed if "任务开始执行" in p[1]["data"]]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0][0], {"type": "at", "data": "9001"})
+        self.assertIn("[自动每日]", starts[0][1]["data"])
+        self.assertIn("DailyTask", starts[0][1]["data"])
+        self.assertIn("执行失败", pushed[-1][1]["data"])
+
+    async def test_elapsed_falls_back_to_first_running_observation_not_submit_time(self) -> None:
+        tracked, pushed = self._make_tracked()
+        tracked.started_at -= 3600  # submitted an hour ago, waited in queue
+        await self._watch(tracked, [{"status": "queued"}, {"status": "running"}, {"status": "completed"}])
+        self.assertIn("耗时 0秒", pushed[-1][1]["data"])
+        self.assertNotIn("小时", pushed[-1][1]["data"])
+
+    async def test_fast_task_without_observed_start_sends_only_completion_with_backend_elapsed(self) -> None:
+        tracked, pushed = self._make_tracked()
+        tracked.started_at -= 900
+        await self._watch(
+            tracked,
+            [
+                {"status": "queued"},
+                {
+                    "status": "completed",
+                    "started_at": "2026-01-01T00:00:00+00:00",
+                    "finished_at": "2026-01-01T00:01:30+00:00",
+                },
+            ],
+        )
+        self.assertEqual(len(pushed), 1)
+        self.assertIn("耗时 1分30秒", pushed[0][1]["data"])
+
+        tracked2, pushed2 = self._make_tracked()
+        tracked2.started_at -= 900
+        await self._watch(tracked2, [{"status": "queued"}, {"status": "completed"}])
+        self.assertEqual(len(pushed2), 1)
+        self.assertIn("耗时 未知", pushed2[0][1]["data"])
+
+    async def test_two_consecutive_tasks_report_independent_durations(self) -> None:
+        durations = []
+        for end in ("00:02:00", "00:00:30"):
+            tracked, pushed = self._make_tracked()
+            await self._watch(
+                tracked,
+                [
+                    {"status": "running"},
+                    {
+                        "status": "completed",
+                        "started_at": "2026-01-01T00:00:00+00:00",
+                        "finished_at": f"2026-01-01T{end}+00:00",
+                    },
+                ],
+            )
+            durations.append(pushed[-1][1]["data"])
+        self.assertIn("耗时 2分0秒", durations[0])
+        self.assertIn("耗时 30秒", durations[1])
+
+    async def test_completed_task_with_nonfatal_warning_keeps_success_notice_and_appends_warning(self) -> None:
+        tracked, pushed = self._make_tracked(is_group=True)
+        await self._watch(
+            tracked,
+            [
+                {"status": "running"},
+                {
+                    "status": "completed",
+                    "started_at": "2026-01-01T00:00:00+00:00",
+                    "finished_at": "2026-01-01T00:02:15+00:00",
+                    "result": {
+                        "steps_finished": True,
+                        "last_exit_code": 0,
+                        "last_result": "completed_with_warnings",
+                        "warning": "兑换码未完成；日常准备未完成",
+                    },
+                },
+            ],
+        )
+        self.assertEqual(len(pushed), 2, pushed)
+        done_msg = pushed[-1][1]["data"]
+        self.assertIn("✅", done_msg)
+        self.assertIn("任务执行完成", done_msg)
+        self.assertIn("耗时 2分15秒", done_msg)
+        self.assertNotIn("❌", done_msg)
+        self.assertNotIn("执行失败", done_msg)
+        self.assertIn("⚠️ 部分非致命步骤提示：兑换码未完成；日常准备未完成", done_msg)
+
+        # Fallback to last_warning, collapse whitespace/newlines, and truncate to max 200 chars
+        long_warning = "  第一行\n\t" + ("警" * 240)
+        tracked2, pushed2 = self._make_tracked(is_group=False)
+        await self._watch(
+            tracked2,
+            [
+                {
+                    "status": "completed",
+                    "started_at": "2026-01-01T00:00:00+00:00",
+                    "finished_at": "2026-01-01T00:00:10+00:00",
+                    "result": {
+                        "last_result": "completed_with_warnings",
+                        "warning": "   ",
+                        "last_warning": long_warning,
+                    },
+                },
+            ],
+        )
+        self.assertEqual(len(pushed2), 1)
+        done_msg2 = pushed2[0]
+        self.assertTrue(done_msg2.startswith("✅"))
+        self.assertNotIn("❌", done_msg2)
+        lines = done_msg2.splitlines()
+        self.assertEqual(len(lines), 2)
+        prefix = "⚠️ 部分非致命步骤提示："
+        self.assertTrue(lines[1].startswith(prefix))
+        warning_text = lines[1][len(prefix) :]
+        self.assertLessEqual(len(warning_text), 200)
+        self.assertTrue(warning_text.startswith("第一行 "))
+        self.assertTrue(warning_text.endswith("…"))
+
+        # Clean completion without warnings omits the warning line
+        tracked3, pushed3 = self._make_tracked(is_group=False)
+        await self._watch(
+            tracked3,
+            [
+                {
+                    "status": "completed",
+                    "started_at": "2026-01-01T00:00:00+00:00",
+                    "finished_at": "2026-01-01T00:00:05+00:00",
+                    "result": {"last_result": "ok", "warning": ""},
+                },
+            ],
+        )
+        self.assertEqual(len(pushed3), 1)
+        self.assertIn("✅", pushed3[0])
+        self.assertNotIn("⚠️", pushed3[0])
+
+    async def test_manual_and_auto_daily_submission_track_start_notices_end_to_end(self) -> None:
+        polls: dict[str, int] = {}
+
+        def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+            _ = params, headers
+            if path == "/api/health":
+                return _FakeResponse(200, {"success": True, "data": {"status": "ok"}})
+            if path == "/api/queue/tasks" and method == "POST":
+                tid = "t_auto_1" if (body or {}).get("source") == "scheduler" else "t_man_1"
+                return _FakeResponse(202, {"success": True, "data": {"task": {"task_id": tid}, "position": 2}})
+            if path.startswith("/api/queue/tasks/"):
+                tid = path.rsplit("/", 1)[-1]
+                polls[tid] = polls.get(tid, 0) + 1
+                n = polls[tid]
+                stamp = {"started_at": "2026-01-01T00:00:00+00:00", "finished_at": "2026-01-01T00:04:10+00:00"}
+                if n == 1:
+                    return _FakeResponse(200, {"success": True, "data": {"task_id": tid, "status": "queued"}})
+                if n == 2:
+                    return _FakeResponse(200, {"success": True, "data": {"task_id": tid, "status": "running"}})
+                return _FakeResponse(200, {"success": True, "data": {"task_id": tid, "status": "completed", **stamp}})
+            return _FakeResponse(200, {"success": True, "data": {}})
+
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
+            schedules = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json")
+            bindings.bind_account("okww", "5555", "主号", "okww_5555_main", session_valid=True)
+            bindings.set_auto_daily("okww", "5555", "主号", enabled=True)
+            mgr = self.session_mod.CGMSessionManager(bindings=bindings, schedules=schedules)
+            client = self.client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
+            manual_msgs: list = []
+            auto_msgs: list = []
+
+            async def manual_send(payload):
+                manual_msgs.append(payload)
+
+            manual_send.is_group = True  # type: ignore[attr-defined]
+
+            async def auto_send(payload):
+                auto_msgs.append(payload)
+
+            auto_send.is_group = False  # type: ignore[attr-defined]
+
+            async def resolver(_gid, _uid, _acc):
+                return auto_send
+
+            try:
+                with patch.object(self.session_mod.asyncio, "sleep", self._fast_sleep()):
+                    reply = await mgr.start_task(
+                        client,
+                        game_id="okww",
+                        user_id="5555",
+                        selector=None,
+                        send=manual_send,
+                        cmd_prefix="okww",
+                        poll_interval=0.01,
+                    )
+                    self.assertIn("开始执行与执行完成时将自动 @ 通知你", reply)
+                    self.assertIn("任务：DailyTask", reply)
+                    summaries = await mgr.enqueue_auto_daily_game(
+                        client,
+                        game_id="okww",
+                        cmd_prefix="okww",
+                        poll_interval=0.01,
+                        send_resolver=resolver,
+                    )
+                    self.assertTrue(summaries[0].startswith("✅"), summaries)
+                    bg = [t.bg_task for t in mgr._tracked.values() if t.bg_task is not None]
+                    await asyncio.wait_for(asyncio.gather(*bg), timeout=5)
+            finally:
+                await mgr.shutdown()
+
+        self.assertEqual(len(manual_msgs), 2)
+        self.assertEqual(manual_msgs[0][0], {"type": "at", "data": "5555"})
+        self.assertIn("任务开始执行", manual_msgs[0][1]["data"])
+        self.assertIn("DailyTask", manual_msgs[0][1]["data"])
+        self.assertIn("耗时 4分10秒", manual_msgs[1][1]["data"])
+        self.assertEqual(len(auto_msgs), 2)
+        self.assertIsInstance(auto_msgs[0], str)  # private chat -> direct message, no @ segment
+        self.assertIn("[自动每日]", auto_msgs[0])
+        self.assertIn("任务开始执行", auto_msgs[0])
+        self.assertIn("耗时 4分10秒", auto_msgs[1])
+
     async def test_dual_queue_format_stop_cancel_and_clear_all(self) -> None:
         recorded_calls: list[tuple[str, str, Any]] = []
         dual_snap = {
@@ -435,6 +758,116 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("任务与登录", clear_msg)
             self.assertIn(("POST", "/api/queue/clear", {"pool": "all"}), recorded_calls)
             self.assertIn(("POST", "/api/queue/stop-current", {"pool": "all"}), recorded_calls)
+
+    async def test_per_game_timeout_seconds_propagated_for_manual_and_auto_daily(self) -> None:
+        submitted_bodies: list[dict] = []
+        counter = {"n": 0}
+
+        def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+            _ = params, headers
+            if path == "/api/health":
+                return _FakeResponse(200, {"success": True, "data": {"status": "ok"}})
+            if path == "/api/queue/tasks" and method == "POST":
+                counter["n"] += 1
+                tid = f"t_to_{counter['n']}"
+                submitted_bodies.append(dict(body or {}))
+                return _FakeResponse(
+                    202,
+                    {"success": True, "data": {"task": {"task_id": tid, "status": "queued"}, "position": 1}},
+                )
+            if path.startswith("/api/queue/tasks/"):
+                tid = path.rsplit("/", 1)[-1]
+                return _FakeResponse(200, {"success": True, "data": {"task_id": tid, "status": "completed"}})
+            return _FakeResponse(200, {"success": True, "data": {}})
+
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
+            schedules = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json")
+            bindings.bind_account("okww", "8881", "鸣潮主号", "okww_8881_main", session_valid=True)
+            bindings.set_auto_daily("okww", "8881", "鸣潮主号", enabled=True)
+            bindings.bind_account("okef", "8881", "终末地主号", "okef_8881_main", session_valid=True)
+            bindings.set_auto_daily("okef", "8881", "终末地主号", enabled=True)
+
+            # Custom timeout on okef (25 min -> 1500s), default timeout on okww (30 min -> 1800s)
+            schedules.update("okef", {"task_timeout_minutes": 25})
+            mgr = self.session_mod.CGMSessionManager(bindings=bindings, schedules=schedules)
+            client = self.client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
+
+            async def _noop_send(_payload):
+                return None
+
+            async def _resolver(_gid, _uid, _acc):
+                return _noop_send
+
+            try:
+                with patch.object(self.session_mod.asyncio, "sleep", self._fast_sleep()):
+                    # 1) Manual run_tasks on okww (default 30 min -> 1800s)
+                    await mgr.start_task(
+                        client,
+                        game_id="okww",
+                        user_id="8881",
+                        selector=None,
+                        send=_noop_send,
+                        cmd_prefix="okww",
+                        poll_interval=0.01,
+                    )
+                    # 2) Manual single_task on okef (25 min -> 1500s)
+                    await mgr.start_task(
+                        client,
+                        game_id="okef",
+                        user_id="8881",
+                        selector=None,
+                        send=_noop_send,
+                        cmd_prefix="okef",
+                        poll_interval=0.01,
+                        single_task_name="DailyTask",
+                    )
+                    # 3) Auto-daily on okww (30 min -> 1800s)
+                    await mgr.enqueue_auto_daily_game(
+                        client,
+                        game_id="okww",
+                        cmd_prefix="okww",
+                        poll_interval=0.01,
+                        send_resolver=_resolver,
+                    )
+                    # 4) Auto-daily on okef (25 min -> 1500s)
+                    await mgr.enqueue_auto_daily_game(
+                        client,
+                        game_id="okef",
+                        cmd_prefix="okef",
+                        poll_interval=0.01,
+                        send_resolver=_resolver,
+                    )
+                    bg = [t.bg_task for t in mgr._tracked.values() if t.bg_task is not None]
+                    await asyncio.wait_for(asyncio.gather(*bg), timeout=5)
+            finally:
+                await mgr.shutdown()
+
+            okww_expected = schedules.get("okww").task_timeout_minutes * 60
+            okef_expected = schedules.get("okef").task_timeout_minutes * 60
+
+        self.assertEqual(len(submitted_bodies), 4)
+        self.assertEqual(submitted_bodies[0]["game_id"], "okww")
+        self.assertEqual(submitted_bodies[0]["source"], "cloudgameuid")
+        self.assertEqual(submitted_bodies[0]["timeout_sec"], okww_expected)
+        self.assertEqual(submitted_bodies[0]["timeout_sec"], 1800)
+
+        self.assertEqual(submitted_bodies[1]["game_id"], "okef")
+        self.assertEqual(submitted_bodies[1]["kind"], "single_task")
+        self.assertEqual(submitted_bodies[1]["timeout_sec"], okef_expected)
+        self.assertEqual(submitted_bodies[1]["timeout_sec"], 1500)
+
+        self.assertEqual(submitted_bodies[2]["game_id"], "okww")
+        self.assertEqual(submitted_bodies[2]["source"], "scheduler")
+        self.assertEqual(submitted_bodies[2]["timeout_sec"], okww_expected)
+        self.assertEqual(submitted_bodies[2]["timeout_sec"], 1800)
+
+        self.assertEqual(submitted_bodies[3]["game_id"], "okef")
+        self.assertEqual(submitted_bodies[3]["source"], "scheduler")
+        self.assertEqual(submitted_bodies[3]["timeout_sec"], okef_expected)
+        self.assertEqual(submitted_bodies[3]["timeout_sec"], 1500)
 
 
 if __name__ == "__main__":

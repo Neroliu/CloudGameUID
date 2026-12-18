@@ -142,24 +142,6 @@ async def _resolve_auto_daily_sender(game_id: str, _user_id: str, account: CGMBo
     return None
 
 
-async def _sync_auto_daily_from_web(
-    game_id: str,
-    user_id: str,
-    account: CGMBoundAccount,
-    enabled: bool,
-    origin_event: Any = None,
-) -> None:
-    if enabled:
-        if origin_event is not None:
-            await _register_auto_daily_subscribe(origin_event, game_id, account)
-        else:
-            logger.warning(
-                f"[CloudGameManager] 网页开启自动每日缺少来源事件，无法注册推送订阅({game_id}/{account.account_tag})"
-            )
-    else:
-        await _remove_auto_daily_subscribe(origin_event, game_id, account, user_id=user_id)
-
-
 async def run_scheduled_auto_daily_for_game(game_id: str) -> list[str]:
     gid = game_id.strip().lower()
     if not is_cgm_enabled():
@@ -251,7 +233,6 @@ _CONFIG_CONTROLLER = UserTaskConfigWebController(
     schema_cache=_SCHEMA_CACHE,
     client_factory=_build_client,
     pin_store=_PIN_STORE,
-    auto_daily_sync=_sync_auto_daily_from_web,
 )
 _ADMIN_CONTROLLER = CGMAdminController(
     schedules=_SCHEDULE_STORE,

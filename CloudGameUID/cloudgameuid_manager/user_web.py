@@ -25,6 +25,7 @@ from .schedules import (
     filter_allowed_task_configs,
     filter_allowed_tasks,
     is_task_allowed_for_game,
+    is_task_config_field_hidden,
 )
 from ..utils.sender import mask_user_id, sanitize_token
 
@@ -1246,29 +1247,36 @@ def normalize_game_schema(
                 if not isinstance(f, dict):
                     continue
                 fkey = str(f.get("key") or "").strip()
-                if not fkey:
+                if not fkey or is_task_config_field_hidden(fkey):
                     continue
                 f_copy = dict(f)
                 if fkey in locked_fields:
                     f_copy["locked"] = True
                     f_copy["value"] = locked_fields[fkey]
                 fields_out.append(f_copy)
+            raw_cfg_map = detail.get("config") if isinstance(detail.get("config"), dict) else {}
+            cleaned_cfg_map = {
+                str(k): v for k, v in raw_cfg_map.items() if not is_task_config_field_hidden(str(k))
+            }
             normalized_configs[tid] = {
                 "mode": "fields",
                 "task_id": tid,
                 "name": str(detail.get("name") or tid),
                 "fields": fields_out,
-                "config": detail.get("config") if isinstance(detail.get("config"), dict) else {},
+                "config": cleaned_cfg_map,
             }
         else:
             raw_cfg = detail.get("config") if isinstance(detail.get("config"), dict) else {}
+            cleaned_cfg = {
+                str(k): v for k, v in raw_cfg.items() if not is_task_config_field_hidden(str(k))
+            }
             normalized_configs[tid] = {
                 "mode": "json_kv",
                 "task_id": tid,
                 "section": str(detail.get("section") or ""),
                 "name": str(detail.get("name") or tid),
-                "fields": _infer_fields_from_dict(raw_cfg, locked_fields=locked_fields),
-                "config": raw_cfg,
+                "fields": _infer_fields_from_dict(cleaned_cfg, locked_fields=locked_fields),
+                "config": cleaned_cfg,
             }
 
     return {
@@ -1291,6 +1299,8 @@ def _infer_fields_from_dict(
     fields: list[dict[str, Any]] = []
     for key, val in cfg.items():
         k = str(key)
+        if is_task_config_field_hidden(k):
+            continue
         if isinstance(val, bool):
             kind = "boolean"
         elif isinstance(val, int):
@@ -1328,9 +1338,28 @@ def _filter_cached_schema(game_id: str, schema: dict[str, Any]) -> dict[str, Any
         ]
     raw_cfgs = out.get("task_configs")
     if isinstance(raw_cfgs, dict):
-        out["task_configs"] = {
-            tid: cfg for tid, cfg in raw_cfgs.items() if is_task_allowed_for_game(gid, str(tid))
-        }
+        filtered_cfgs: dict[str, Any] = {}
+        for tid, cfg in raw_cfgs.items():
+            if not is_task_allowed_for_game(gid, str(tid)):
+                continue
+            if isinstance(cfg, dict):
+                cfg_copy = dict(cfg)
+                if isinstance(cfg_copy.get("fields"), list):
+                    cfg_copy["fields"] = [
+                        f
+                        for f in cfg_copy["fields"]
+                        if isinstance(f, dict) and not is_task_config_field_hidden(str(f.get("key") or ""))
+                    ]
+                if isinstance(cfg_copy.get("config"), dict):
+                    cfg_copy["config"] = {
+                        str(k): v
+                        for k, v in cfg_copy["config"].items()
+                        if not is_task_config_field_hidden(str(k))
+                    }
+                filtered_cfgs[tid] = cfg_copy
+            else:
+                filtered_cfgs[tid] = cfg
+        out["task_configs"] = filtered_cfgs
     return out
 
 
@@ -1512,6 +1541,7 @@ class UserTaskConfigWebController:
                 {
                     "game_id": gid,
                     "display_name": sched.display_name,
+                    "trigger": sched.trigger,
                     "auto_daily_time": sched.auto_daily_time,
                     "auto_daily_enabled": sched.auto_daily_enabled,
                     "task_timeout_minutes": sched.task_timeout_minutes,
@@ -1635,9 +1665,9 @@ class UserTaskConfigWebController:
 
         raw_extra = payload.get("extra_options")
         extra_options = dict(raw_extra) if isinstance(raw_extra, dict) else None
-        auto_daily = payload.get("auto_daily")
-        auto_daily_bool = bool(auto_daily) if isinstance(auto_daily, bool) else None
 
+        # Per-user web config does NOT mutate auto_daily or gs_subscribe; users configure daily
+        # auto-execution exclusively via CloudGameUID chat commands (e.g. `<游戏触发词>开启自动每日`).
         updated, code = self.bindings.update_task_profile(
             gid,
             sess.user_id,
@@ -1645,18 +1675,10 @@ class UserTaskConfigWebController:
             tasks=tasks,
             task_configs=task_configs,
             extra_options=extra_options,
-            auto_daily=auto_daily_bool,
+            auto_daily=None,
         )
         if code == "not_found" or updated is None:
             return 404, {"ok": False, "message": "未找到属于你的对应绑定账号"}
-        if code == "session_invalid":
-            return 400, {"ok": False, "message": "该账号当前登录态已失效，请先重新登录后再开启自动每日"}
-
-        if auto_daily_bool is not None and self.auto_daily_sync is not None:
-            try:
-                await self.auto_daily_sync(gid, sess.user_id, updated, auto_daily_bool, sess.origin_event)
-            except Exception as exc:
-                logger.warning(f"[CloudGameManager] 同步自动每日订阅失败({gid}/{updated.account_tag}): {exc}")
 
         return 200, {
             "ok": True,

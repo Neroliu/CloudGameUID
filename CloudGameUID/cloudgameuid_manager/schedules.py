@@ -135,6 +135,27 @@ PERSONAL_TASK_PREFIX_WHITELIST: dict[str, tuple[str, ...]] = {
     "bgi": ("one_dragon:",),
 }
 
+# Game-internal auto-daily / scheduler keys hidden from per-user task config UI & overrides.
+# Daily auto-execution must be configured exclusively via CloudGameUID commands (`<游戏触发词>开启自动每日`).
+HIDDEN_TASK_CONFIG_FIELDS: frozenset[str] = frozenset(
+    {
+        "scheduled_tasks",  # M7A (`main` -> page="run"): 定时计划
+        "auto_daily",
+        "auto_daily_enabled",
+        "auto_daily_time",
+        "daily_schedule",
+        "daily_scheduler",
+        "scheduler",
+        "scheduler_enabled",
+    }
+)
+
+
+def is_task_config_field_hidden(field_key: str) -> bool:
+    """Return True if a task-config field key belongs to a game-internal auto-daily/scheduler option."""
+    clean = str(field_key or "").strip().lower()
+    return bool(clean) and clean in HIDDEN_TASK_CONFIG_FIELDS
+
 
 def is_task_allowed_for_game(game_id: str, task_id: str) -> bool:
     """Return True if task_id is permitted in per-user daily/weekly task config for game_id."""
@@ -167,12 +188,18 @@ def filter_allowed_task_configs(
     game_id: str,
     task_configs: dict[str, dict[str, Any]] | None,
 ) -> dict[str, dict[str, Any]]:
-    """Keep only task_config override entries for whitelisted task IDs."""
+    """Keep only task_config override entries for whitelisted task IDs, stripping hidden scheduler keys."""
     out: dict[str, dict[str, Any]] = {}
     for raw_tid, cfg in (task_configs or {}).items():
         tid = str(raw_tid or "").strip()
         if tid and isinstance(cfg, dict) and is_task_allowed_for_game(game_id, tid):
-            out[tid] = deepcopy(cfg)
+            cleaned = {
+                str(k): deepcopy(v)
+                for k, v in cfg.items()
+                if not is_task_config_field_hidden(str(k))
+            }
+            if cleaned or not cfg:
+                out[tid] = cleaned
     return out
 
 

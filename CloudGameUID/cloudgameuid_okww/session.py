@@ -39,7 +39,6 @@ from ..utils.sender import (
     format_duration,
     is_bot_owner,
     mask_user_id,
-    safe_send,
     send_at_user,
 )
 
@@ -819,8 +818,9 @@ class OKWWSessionManager:
                     )
                     self._active = session
                     ctx.set_abort(self._build_abort_callback(client, session))
-                    await safe_send(
+                    await send_at_user(
                         _send,
+                        _uid,
                         f"🌅 [自动每日 {_idx}/{total}] 已开始执行 OK-WW 账号【{_acc.alias}】的每日任务（{', '.join(_tasks)}）...",
                         logger_tag="OK-WW",
                     )

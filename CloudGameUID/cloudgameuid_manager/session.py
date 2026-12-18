@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 import time
 from typing import Any
@@ -37,8 +38,11 @@ from ..utils.sender import (
 QueueSendResolver = Callable[[str, str, CGMBoundAccount], Awaitable[SendFunc | None]]
 
 _TERMINAL_QUEUE_STATES = frozenset({"completed", "failed", "timeout", "cancelled"})
+# CloudGameManager statuses meaning the task left the queue and is executing (browser lease + game run).
+_EXECUTING_QUEUE_STATES = frozenset({"preparing", "running"})
 EXIT_MAINTENANCE = 20
 EXIT_LOGIN_REQUIRED = 21
+_MAX_COMPLETION_WARNING_LEN = 200
 
 
 def _is_login_required_result(task: dict[str, Any]) -> bool:
@@ -59,6 +63,58 @@ def _is_login_required_result(task: dict[str, Any]) -> bool:
     return any(k in combined for k in ("login_required", "登录态", "未登录", "重新登录", "need_login"))
 
 
+def _extract_completion_warning(task: dict[str, Any], *, max_len: int = _MAX_COMPLETION_WARNING_LEN) -> str:
+    """Extract and sanitize a non-fatal completion warning from ``task['result']``."""
+    res = task.get("result")
+    if not isinstance(res, dict):
+        return ""
+    raw = ""
+    for key in ("warning", "last_warning"):
+        val = res.get(key)
+        if val is None:
+            continue
+        if isinstance(val, (list, tuple)):
+            text = "；".join(part for item in val if (part := " ".join(str(item).split())))
+        else:
+            text = " ".join(str(val).split())
+        if text:
+            raw = text
+            break
+    if not raw:
+        return ""
+    if len(raw) > max_len:
+        return raw[: max(1, max_len - 1)].rstrip() + "…"
+    return raw
+
+
+def _parse_iso_timestamp(value: Any) -> float | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def compute_task_elapsed(task: dict[str, Any], tracked: TrackedCGMTask) -> float | None:
+    """Single-task execution seconds (queue-wait excluded), or None when it is unknown.
+
+    Prefers CloudGameManager's own ``started_at`` / ``finished_at`` (set when the task leaves the queue and
+    when it terminates); falls back to the moment this watcher first observed the task executing.
+    """
+    started = _parse_iso_timestamp(task.get("started_at"))
+    finished = _parse_iso_timestamp(task.get("finished_at"))
+    if started is not None and finished is not None and finished >= started:
+        return finished - started
+    if tracked.running_since is not None:
+        return max(0.0, time.monotonic() - tracked.running_since)
+    return None
+
+
 @dataclass(slots=True)
 class TrackedCGMTask:
     cgm_task_id: str
@@ -71,7 +127,10 @@ class TrackedCGMTask:
     send: SendFunc | None
     cmd_prefix: str
     is_auto_daily: bool = False
-    started_at: float = field(default_factory=time.monotonic)
+    tasks_label: str = ""
+    started_at: float = field(default_factory=time.monotonic)  # submit time (includes queue wait)
+    running_since: float | None = None  # monotonic time execution was first observed (excludes queue wait)
+    start_notified: bool = False
     login_token: str = ""
     bg_task: asyncio.Task[None] | None = None
 
@@ -651,6 +710,7 @@ class CGMSessionManager:
         cgm_task_id = str(task_obj.get("task_id") or "").strip()
         pos = int(enq.get("position") or 0)
 
+        tasks_label = ", ".join(payload.get("tasks") or ([payload["task"]] if "task" in payload else []))
         tracked = TrackedCGMTask(
             cgm_task_id=cgm_task_id,
             game_id=gid,
@@ -662,6 +722,7 @@ class CGMSessionManager:
             send=send,
             cmd_prefix=cmd_prefix,
             is_auto_daily=False,
+            tasks_label=tasks_label or desc,
         )
         tracked.bg_task = asyncio.create_task(
             self._watch_execution_task(client, tracked, poll_interval=poll_interval)
@@ -669,13 +730,12 @@ class CGMSessionManager:
         async with self._lock:
             self._tracked[cgm_task_id] = tracked
 
-        tasks_label = ", ".join(payload.get("tasks") or ([payload["task"]] if "task" in payload else []))
         override_note = "（已应用你的个人专属配置）" if payload.get("task_config_overrides") else ""
         return (
             f"🚀 已提交 [{sched.display_name}] {desc}{override_note}\n"
-            f"账号：{account.alias} | 任务：{tasks_label or desc} | 队列号：#{cgm_task_id}"
+            f"账号：{account.alias} | 任务：{tracked.tasks_label} | 队列号：#{cgm_task_id}"
             + (f"（排队第 {pos} 位）" if pos > 1 else "")
-            + f"\n执行完成后将自动 @ 通知你（单次上限 {format_duration(timeout_sec)}）。"
+            + f"\n开始执行与执行完成时将自动 @ 通知你（单次上限 {format_duration(timeout_sec)}）。"
         )
 
     async def enqueue_auto_daily_game(
@@ -702,7 +762,7 @@ class CGMSessionManager:
         timeout_sec = sched.task_timeout_seconds
         for uid, account in queue:
             send = await send_resolver(gid, uid, account)
-            kind, payload, _ = self.build_task_payload(
+            kind, payload, desc = self.build_task_payload(
                 gid,
                 account,
                 default_tasks=sched.default_tasks,
@@ -734,6 +794,7 @@ class CGMSessionManager:
                 send=send,
                 cmd_prefix=cmd_prefix,
                 is_auto_daily=True,
+                tasks_label=", ".join(payload.get("tasks") or ([payload["task"]] if "task" in payload else [])) or desc,
             )
             tracked.bg_task = asyncio.create_task(
                 self._watch_execution_task(client, tracked, poll_interval=poll_interval)
@@ -742,6 +803,21 @@ class CGMSessionManager:
                 self._tracked[cgm_task_id] = tracked
             summaries.append(f"✅ {account.alias} -> #{cgm_task_id}")
         return summaries
+
+    async def _notify_task_started(self, tracked: TrackedCGMTask) -> None:
+        """Send exactly one @user notice when the task leaves the queue and begins executing."""
+        if tracked.start_notified:
+            return
+        tracked.start_notified = True
+        tracked.running_since = time.monotonic()
+        auto_tag = "[自动每日] " if tracked.is_auto_daily else ""
+        await send_at_user(
+            tracked.send,
+            tracked.user_id,
+            f"▶️ {auto_tag}[{tracked.game_label}] 账号【{tracked.alias}】任务开始执行\n"
+            f"任务：{tracked.tasks_label} | 队列号：#{tracked.cgm_task_id}",
+            logger_tag=tracked.game_label,
+        )
 
     async def _watch_execution_task(
         self,
@@ -771,13 +847,20 @@ class CGMSessionManager:
                     continue
 
                 st = str(task.get("status") or "")
+                if st in _EXECUTING_QUEUE_STATES:
+                    await self._notify_task_started(tracked)
+                    continue
                 if st not in _TERMINAL_QUEUE_STATES:
                     continue
 
-                elapsed = format_duration(time.monotonic() - tracked.started_at)
+                elapsed_sec = compute_task_elapsed(task, tracked)
+                elapsed = format_duration(elapsed_sec) if elapsed_sec is not None else "未知"
                 auto_tag = "[自动每日] " if tracked.is_auto_daily else ""
                 if st == "completed":
                     msg = f"✅ {auto_tag}[{tracked.game_label}] 账号【{tracked.alias}】任务执行完成！（耗时 {elapsed}）"
+                    warning = _extract_completion_warning(task)
+                    if warning:
+                        msg += f"\n⚠️ 部分非致命步骤提示：{warning}"
                 elif st == "timeout":
                     msg = (
                         f"⏰ {auto_tag}[{tracked.game_label}] 账号【{tracked.alias}】执行超时已自动中止"

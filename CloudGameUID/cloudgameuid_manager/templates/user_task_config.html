@@ -206,10 +206,11 @@
         </div>
         <div class="switch-row" style="margin-top:12px;">
           <div>
-            <div style="font-size:14px;font-weight:600;">⏰ 开启自动每日执行</div>
+            <div style="font-size:14px;font-weight:600;">⏰ 自动每日执行状态</div>
+            <div id="autoDailyCmdHint" class="sub">自动每日状态：未开启（请通过 QQ 命令「&lt;游戏触发词&gt;开启自动每日 / &lt;游戏触发词&gt;关闭自动每日」配置）</div>
             <div id="scheduleHint" class="sub">每天按管理员设定的调度时间自动排队执行</div>
           </div>
-          <input id="autoDailyToggle" type="checkbox" />
+          <span id="autoDailyStatusBadge" class="badge">未开启</span>
         </div>
 
         <!-- Game-specific extra selectors (M7A workflow / BGI one_dragon & plan) -->
@@ -386,7 +387,17 @@
       const g = getCurrentGame();
       const acc = getCurrentAccount();
       if (!g || !acc) return;
-      $('autoDailyToggle').checked = Boolean(acc.auto_daily);
+      const autoEnabled = Boolean(acc.auto_daily);
+      const statusBadge = $('autoDailyStatusBadge');
+      if (statusBadge) {
+        statusBadge.textContent = autoEnabled ? '已开启' : '未开启';
+        statusBadge.className = autoEnabled ? 'badge ok' : 'badge';
+      }
+      const cmdHint = $('autoDailyCmdHint');
+      if (cmdHint) {
+        const trig = g.trigger || g.game_id || '<游戏触发词>';
+        cmdHint.textContent = `自动每日状态：${autoEnabled ? '已开启' : '未开启'}（请通过 QQ 命令「${trig}开启自动每日 / ${trig}关闭自动每日」配置）`;
+      }
       draftTasks = Array.isArray(acc.tasks) && acc.tasks.length ? [...acc.tasks] : [...(g.default_tasks || [])];
       draftTaskConfigs = JSON.parse(JSON.stringify(acc.task_configs || {}));
       draftExtra = JSON.parse(JSON.stringify(acc.extra_options || {}));
@@ -848,8 +859,6 @@
       if (idx !== -1) g.accounts[idx] = accountObj;
     }
 
-    $('autoDailyToggle').onchange = () => setDirty(true);
-
     $('gameSelect').onchange = async () => {
       const nextGame = $('gameSelect').value;
       if (isDirty && nextGame !== currentGameId) {
@@ -905,7 +914,6 @@
         body: JSON.stringify({
           game_id: currentGameId,
           account_tag: currentAccountTag,
-          auto_daily: $('autoDailyToggle').checked,
           tasks: draftTasks,
           task_configs: draftTaskConfigs,
           extra_options: draftExtra,

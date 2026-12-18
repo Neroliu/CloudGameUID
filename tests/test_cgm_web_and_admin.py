@@ -295,9 +295,41 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                     200,
                     {
                         "success": True,
-                        "data": {"task_id": "one_dragon", "section": "AutoDomain", "config": {"RoundNum": 4, "Enable": True}},
+                        "data": {
+                            "task_id": "one_dragon",
+                            "section": "AutoDomain",
+                            "config": {"RoundNum": 4, "Enable": True, "auto_daily": True, "scheduler_enabled": True},
+                        },
                     },
                 )
+            if path == "/api/games/m7a/api/tasks":
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": [
+                            {"id": "main", "name": "日常总览"},
+                            {"id": "daily", "name": "每日实训"},
+                        ],
+                    },
+                )
+            if path == "/api/games/m7a/api/tasks/main/config":
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": {
+                            "id": "main",
+                            "name": "日常总览",
+                            "fields": [
+                                {"key": "scheduled_tasks", "title": "定时计划", "type": "json", "value": []},
+                                {"key": "power_enable", "title": "启用清体力", "type": "boolean", "value": True},
+                            ],
+                        },
+                    },
+                )
+            if path == "/api/games/m7a/api/workflows":
+                return _FakeResponse(200, {"success": True, "data": []})
             return _FakeResponse(404, {"success": False, "message": "not found"})
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -310,6 +342,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
 
             bindings.bind_account("okww", "10001", "鸣潮1", "okww_10001_1", session_valid=True)
             bindings.bind_account("bgi", "10001", "原神1", "bgi_10001_1", session_valid=True)
+            bindings.bind_account("m7a", "10001", "星铁1", "m7a_10001_1", session_valid=True)
             bindings.bind_account("okww", "20002", "他人号", "okww_20002_1", session_valid=True)
 
             sync_events: list[tuple[str, str, str, bool, Any]] = []
@@ -345,6 +378,11 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sess.claim_id, "")
                 self.assertIn("1***1", html_p1)
                 self.assertIn('"pin_is_set": true', html_p1)
+                # Editable auto-daily toggle removed; replaced with read-only status + QQ command hint
+                self.assertNotIn("autoDailyToggle", html_p1)
+                self.assertIn("autoDailyStatusBadge", html_p1)
+                self.assertIn("autoDailyCmdHint", html_p1)
+                self.assertIn("开启自动每日", html_p1)
 
             # Blocked before PIN verify
             st_pre, body_pre = await ctrl.get_state(sess.token, cookie_val=None)
@@ -369,12 +407,14 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(st_other_api, 403)
             self.assertTrue(body_other_api.get("claim_conflict"))
 
-            # State only exposes user 10001's accounts (never 20002)
+            # State only exposes user 10001's accounts (never 20002) and includes per-game trigger
             st, state_body = await ctrl.get_state(sess.token, cookie_val=cfg_claim)
             self.assertEqual(st, 200)
             all_tags = [a["account_tag"] for g in state_body["games"] for a in g["accounts"]]
             self.assertIn("okww_10001_1", all_tags)
             self.assertNotIn("okww_20002_1", all_tags)
+            okww_state = next(g for g in state_body["games"] if g["game_id"] == "okww")
+            self.assertEqual(okww_state["trigger"], "okww")
 
             # Fetch OK-WW schema: strictly whitelisted to the 4 allowed tasks (TacetTask/MergeEchoTask stripped!)
             st_okww, okww_schema = await ctrl.get_game_schema(sess.token, "okww", refresh=True, cookie_val=cfg_claim)
@@ -386,6 +426,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(exit_field["locked"])
 
             # Fetch BGI schema: keeps one_dragon, one_dragon:*, claim_daily_rewards; strips auto_domain/auto_fishing
+            # AND strips hidden game-internal scheduler keys (auto_daily / scheduler_enabled)
             st_bgi, bgi_schema = await ctrl.get_game_schema(sess.token, "bgi", refresh=True, cookie_val=cfg_claim)
             self.assertEqual(st_bgi, 200)
             bgi_ids = [t["id"] for t in bgi_schema["schema"]["tasks"]]
@@ -393,6 +434,39 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bgi_schema["schema"]["one_dragon_configs"], ["方案A", "方案B"])
             bgi_fields = bgi_schema["schema"]["task_configs"]["one_dragon"]["fields"]
             self.assertEqual({f["key"] for f in bgi_fields}, {"RoundNum", "Enable"})
+            self.assertNotIn("auto_daily", bgi_schema["schema"]["task_configs"]["one_dragon"]["config"])
+
+            # Fetch M7A schema: strips game-internal `scheduled_tasks` (定时计划) both on fresh fetch and cached read
+            st_m7a, m7a_schema = await ctrl.get_game_schema(sess.token, "m7a", refresh=True, cookie_val=cfg_claim)
+            self.assertEqual(st_m7a, 200)
+            m7a_field_keys = {f["key"] for f in m7a_schema["schema"]["task_configs"]["main"]["fields"]}
+            self.assertEqual(m7a_field_keys, {"power_enable"})
+            self.assertNotIn("scheduled_tasks", m7a_field_keys)
+            # Simulate a pre-existing stale cache containing `scheduled_tasks` and verify `_filter_cached_schema` strips it
+            cache.set(
+                "m7a",
+                {
+                    "game_id": "m7a",
+                    "tasks": [{"id": "main", "name": "日常总览"}],
+                    "task_configs": {
+                        "main": {
+                            "mode": "fields",
+                            "fields": [
+                                {"key": "scheduled_tasks", "title": "定时计划"},
+                                {"key": "power_enable", "title": "启用清体力"},
+                            ],
+                            "config": {"scheduled_tasks": [{"time": "05:00"}], "power_enable": True},
+                        }
+                    },
+                },
+            )
+            st_m7a_cached, m7a_cached = await ctrl.get_game_schema(sess.token, "m7a", refresh=False, cookie_val=cfg_claim)
+            self.assertEqual(st_m7a_cached, 200)
+            self.assertEqual(
+                {f["key"] for f in m7a_cached["schema"]["task_configs"]["main"]["fields"]},
+                {"power_enable"},
+            )
+            self.assertNotIn("scheduled_tasks", m7a_cached["schema"]["task_configs"]["main"]["config"])
 
             # Disallowed task rejected on PUT /account with HTTP 400
             st_forbid, body_forbid = await ctrl.save_account_config(
@@ -411,7 +485,8 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(st_cross, 404)
 
-            # Save own config cleanly (enforcing locked field AND syncing gs_subscribe with origin_ev on auto_daily=True)
+            # Save own config cleanly: enforces locked field, strips hidden scheduler keys,
+            # and IGNORES/PRESERVES `auto_daily` (does NOT enable auto_daily or call auto_daily_sync!)
             st_save, saved_body = await ctrl.save_account_config(
                 sess.token,
                 {
@@ -419,25 +494,55 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                     "account_tag": "okww_10001_1",
                     "auto_daily": True,
                     "tasks": ["DailyTask"],
-                    "task_configs": {"DailyTask": {"Exit After Task": False, "Use Stamina": False}},
+                    "task_configs": {
+                        "DailyTask": {"Exit After Task": False, "Use Stamina": False, "scheduled_tasks": [{"t": 1}]}
+                    },
                     "extra_options": {"workflow_name": "daily_flow"},
                 },
                 cookie_val=cfg_claim,
             )
             self.assertEqual(st_save, 200)
+            self.assertFalse(saved_body["account"]["auto_daily"])
             self.assertTrue(saved_body["account"]["task_configs"]["DailyTask"]["Exit After Task"])
             self.assertFalse(saved_body["account"]["task_configs"]["DailyTask"]["Use Stamina"])
-            self.assertEqual(sync_events, [("okww", "10001", "okww_10001_1", True, origin_ev)])
+            self.assertNotIn("scheduled_tasks", saved_body["account"]["task_configs"]["DailyTask"])
+            self.assertEqual(sync_events, [])
 
             # Verify disk persistence survives a brand-new CGMBindingStore reload
             reloaded_bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
             reloaded_acc = reloaded_bindings.resolve_account("okww", "10001", "okww_10001_1")
             assert reloaded_acc is not None
-            self.assertTrue(reloaded_acc.auto_daily)
+            self.assertFalse(reloaded_acc.auto_daily)
             self.assertEqual(reloaded_acc.tasks, ["DailyTask"])
             self.assertFalse(reloaded_acc.task_configs["DailyTask"]["Use Stamina"])
             self.assertTrue(reloaded_acc.task_configs["DailyTask"]["Exit After Task"])
+            self.assertNotIn("scheduled_tasks", reloaded_acc.task_configs["DailyTask"])
             self.assertEqual(reloaded_acc.extra_options.get("workflow_name"), "daily_flow")
+
+            # Conversely, when auto_daily is enabled via CloudGameUID chat command (`set_auto_daily`),
+            # saving web personal config with `auto_daily: False` MUST preserve auto_daily=True & order!
+            bindings.set_auto_daily("okww", "10001", "okww_10001_1", enabled=True)
+            before_acc = bindings.resolve_account("okww", "10001", "okww_10001_1")
+            assert before_acc is not None
+            self.assertTrue(before_acc.auto_daily)
+            orig_order = before_acc.auto_daily_order
+            self.assertGreater(orig_order, 0)
+
+            st_preserve, preserve_body = await ctrl.save_account_config(
+                sess.token,
+                {
+                    "game_id": "okww",
+                    "account_tag": "okww_10001_1",
+                    "auto_daily": False,
+                    "tasks": ["DailyTask", "FarmEchoTask"],
+                },
+                cookie_val=cfg_claim,
+            )
+            self.assertEqual(st_preserve, 200)
+            self.assertTrue(preserve_body["account"]["auto_daily"])
+            self.assertEqual(preserve_body["account"]["auto_daily_order"], orig_order)
+            self.assertEqual(preserve_body["account"]["tasks"], ["DailyTask", "FarmEchoTask"])
+            self.assertEqual(sync_events, [])
 
             # HTTPS cookie detection helper
             class _Req:

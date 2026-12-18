@@ -120,7 +120,11 @@ class CoordinatorAndSenderTests(unittest.IsolatedAsyncioTestCase):
         release_sra.set()
         await asyncio.wait_for(okww_entry.done_event.wait(), timeout=2.0)
         self.assertEqual(events, ["sra_start", "sra_end", "okww_start", "okww_end"])
-        self.assertIn("OKWW开始执行", okww_msgs)
+        # Queued task start is pushed with an @mention of the owning user (group chat).
+        self.assertIn(
+            [{"type": "at", "data": "10002"}, {"type": "text", "data": "\nOKWW开始执行"}],
+            okww_msgs,
+        )
         self.assertIsNone(coord.active_entry)
         self.assertEqual(coord.pending_entries, [])
 
@@ -320,3 +324,98 @@ class CoordinatorAndSenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(coord.active_entry)
         self.assertEqual(coord.pending_entries, [])
         self.assertEqual(e2.stop_reason, "shutdown")
+
+    async def test_queued_start_notice_mentions_user_in_group_but_not_in_private_or_immediate(self):
+        coord = self.coord_mod.CloudTaskCoordinator()
+        release = asyncio.Event()
+        group_msgs: list = []
+        direct_msgs: list = []
+
+        async def _g(p):
+            group_msgs.append(p)
+
+        async def _d(p):
+            direct_msgs.append(p)
+
+        g_send = self.sender_mod.SessionSender(_g, user_id="20002", is_group=True)
+        d_send = self.sender_mod.SessionSender(_d, user_id="20003", is_group=False)
+
+        async def exec_first(ctx):
+            self.assertFalse(ctx.was_queued)
+            await ctx.report_started("立即开始")
+            await release.wait()
+
+        async def exec_group(ctx):
+            await ctx.report_started("▶️ 排队已轮到你！\n🚀 已启动")
+
+        async def exec_direct(ctx):
+            await ctx.report_started("▶️ 排队已轮到你！\n🚀 已启动")
+
+        def _entry(game_id, uid, key, fn, send):
+            return self.coord_mod.CloudTaskEntry(
+                game_id=game_id,
+                game_label=game_id,
+                session_type="task",
+                session_label="每日任务",
+                user_id=uid,
+                alias="主号",
+                account_key=key,
+                execute=fn,
+                send=send,
+            )
+
+        first = _entry("sra", "20001", "k1", exec_first, None)
+        grp = _entry("okww", "20002", "k2", exec_group, g_send)
+        prv = _entry("okef", "20003", "k3", exec_direct, d_send)
+
+        r1 = await coord.enqueue(first)
+        self.assertEqual(r1.reply, "立即开始")  # immediate start -> direct reply only, no extra push
+        await coord.enqueue(grp)
+        await coord.enqueue(prv)
+        self.assertEqual(group_msgs, [])
+        release.set()
+        await asyncio.wait_for(prv.done_event.wait(), timeout=2.0)
+
+        self.assertEqual(len(group_msgs), 1)
+        self.assertEqual(group_msgs[0][0], {"type": "at", "data": "20002"})
+        self.assertIn("排队已轮到你", group_msgs[0][1]["data"])
+        self.assertEqual(len(direct_msgs), 1)
+        self.assertIsInstance(direct_msgs[0], str)
+        self.assertIn("排队已轮到你", direct_msgs[0])
+
+    async def test_report_started_keeps_rich_payloads_unwrapped(self):
+        coord = self.coord_mod.CloudTaskCoordinator()
+        release = asyncio.Event()
+        got: list = []
+
+        async def _s(p):
+            got.append(p)
+
+        send = self.sender_mod.SessionSender(_s, user_id="30002", is_group=True)
+
+        async def blocker(ctx):
+            await ctx.report_started("busy")
+            await release.wait()
+
+        async def rich(ctx):
+            await ctx.report_started([{"type": "text", "data": "login-link"}])
+
+        def _entry(uid, key, fn, snd):
+            return self.coord_mod.CloudTaskEntry(
+                game_id="okww",
+                game_label="okww",
+                session_type="task",
+                session_label="x",
+                user_id=uid,
+                alias="a",
+                account_key=key,
+                execute=fn,
+                send=snd,
+            )
+
+        await coord.enqueue(_entry("30001", "a", blocker, None))
+        queued = _entry("30002", "b", rich, send)
+        await coord.enqueue(queued)
+        release.set()
+        await asyncio.wait_for(queued.done_event.wait(), timeout=2.0)
+        self.assertEqual(got, [[{"type": "text", "data": "login-link"}]])
