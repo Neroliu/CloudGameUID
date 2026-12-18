@@ -2378,16 +2378,39 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                         "key": "目标",
                         "label": "目标",
                         "kind": "multi_selection",
+                        "allow_duplication": True,
                         "options": [
                             {"value": "Good Boy Stamp", "label": "墨菲克斯"},
                             {"id": "Eternal Memory", "name": "讨债人"},
                         ],
                         "option_labels": {"Good Boy Stamp": "墨菲克斯", "Eternal Memory": "讨债人"},
-                        "value": ["Good Boy Stamp"],
-                        "default": ["Good Boy Stamp"],
+                        "value": ["Good Boy Stamp", "Good Boy Stamp", "Eternal Memory"],
+                        "default": [],
+                    },
+                    {
+                        "key": "每周开始运行日",
+                        "label": "每周开始运行日",
+                        "type": "drop_down",
+                        "kind": "select",
+                        "options": [{"value": d, "label": d} for d in ("周一", "周二", "周三", "周四", "周五", "周六", "周日")],
+                        "option_labels": {d: d for d in ("周一", "周二", "周三", "周四", "周五", "周六", "周日")},
+                        "value": "周五",
+                        "default": "周五",
+                    },
+                    {
+                        "key": "轮换起始日期",
+                        "label": "轮换起始日期",
+                        "type": "str",
+                        "kind": "string",
+                        "value": "2026-12-14",
+                        "default": "",
                     },
                 ],
-                "config": {"目标": ["Good Boy Stamp"]},
+                "config": {
+                    "目标": ["Good Boy Stamp", "Good Boy Stamp", "Eternal Memory"],
+                    "每周开始运行日": "周五",
+                    "轮换起始日期": "2026-12-14",
+                },
             },
         }
         nte_schema = normalize("oknte", nte_raw_tasks, nte_raw_configs)
@@ -2412,10 +2435,22 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(exit_f["value"])
         self.assertEqual(routine_fields["enabled"]["label"], "启用")
 
-        # AnomalyPilgrimage dict options flattened to strings + Chinese option_labels preserved
-        pilgrim_f = nte_schema["task_configs"]["AnomalyPilgrimage"]["fields"][0]
+        # AnomalyPilgrimage dict options flattened to strings + Chinese option_labels + allow_duplication & ordered duplicates preserved
+        pilgrim_fields = {f["key"]: f for f in nte_schema["task_configs"]["AnomalyPilgrimage"]["fields"]}
+        pilgrim_f = pilgrim_fields["目标"]
+        self.assertEqual(pilgrim_f["kind"], "multi_selection")
+        self.assertTrue(pilgrim_f["allow_duplication"])
         self.assertEqual(pilgrim_f["options"], ["Good Boy Stamp", "Eternal Memory"])
         self.assertEqual(pilgrim_f["option_labels"], {"Good Boy Stamp": "墨菲克斯", "Eternal Memory": "讨债人"})
+        self.assertEqual(pilgrim_f["value"], ["Good Boy Stamp", "Good Boy Stamp", "Eternal Memory"])
+        self.assertEqual(pilgrim_fields["每周开始运行日"]["kind"], "select")
+        self.assertEqual(pilgrim_fields["每周开始运行日"]["options"], ["周一", "周二", "周三", "周四", "周五", "周六", "周日"])
+        self.assertEqual(pilgrim_fields["轮换起始日期"]["kind"], "text")
+        # Cached schema normalization preserves allow_duplication & ordered duplicates
+        re_filtered_nte = filter_cached("oknte", nte_schema)
+        re_pilgrim_f = {f["key"]: f for f in re_filtered_nte["task_configs"]["AnomalyPilgrimage"]["fields"]}["目标"]
+        self.assertTrue(re_pilgrim_f["allow_duplication"])
+        self.assertEqual(re_pilgrim_f["value"], ["Good Boy Stamp", "Good Boy Stamp", "Eternal Memory"])
 
         # 2) BGI: primitive int & string options + option_labels + nested object arrays as json
         bgi_schema = normalize(
@@ -2536,17 +2571,23 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 {"id": "daily_anomaly_hunter", "enabled": True},
                 {"id": "coffee", "enabled": True},
             ]
+            ordered_dup_targets = ["Good Boy Stamp", "Good Boy Stamp", "Eternal Memory"]
             st_save, body_save = await ctrl.save_account_config(
                 sess.token,
                 {
                     "game_id": "oknte",
                     "account_tag": "oknte_30001_main",
-                    "tasks": ["DailyRoutineTask"],
+                    "tasks": ["DailyRoutineTask", "AnomalyPilgrimage"],
                     "task_configs": {
                         "DailyRoutineTask": {
                             "Routine Items": updated_routine,
                             "Exit After Task": False,
-                        }
+                        },
+                        "AnomalyPilgrimage": {
+                            "目标": ordered_dup_targets,
+                            "每周开始运行日": "周五",
+                            "轮换起始日期": "2026-12-14",
+                        },
                     },
                 },
                 cookie_val=claim,
@@ -2555,14 +2596,19 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             saved_cfg = body_save["account"]["task_configs"]["DailyRoutineTask"]
             self.assertEqual(saved_cfg["Routine Items"], updated_routine)
             self.assertTrue(saved_cfg["Exit After Task"])
+            saved_ap_cfg = body_save["account"]["task_configs"]["AnomalyPilgrimage"]
+            self.assertEqual(saved_ap_cfg["目标"], ordered_dup_targets)
+            self.assertEqual(saved_ap_cfg["每周开始运行日"], "周五")
+            self.assertEqual(saved_ap_cfg["轮换起始日期"], "2026-12-14")
 
             reloaded = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json").resolve_account(
                 "oknte", "30001", "oknte_30001_main"
             )
             assert reloaded is not None
             self.assertEqual(reloaded.task_configs["DailyRoutineTask"]["Routine Items"], updated_routine)
+            self.assertEqual(reloaded.task_configs["AnomalyPilgrimage"]["目标"], ordered_dup_targets)
 
-        # 5) user_task_config.html template invariants: ZERO innerHTML, option_labels, routine_items, JS rendering check
+        # 5) user_task_config.html template invariants: ZERO innerHTML, option_labels, routine_items, allow_duplication, JS rendering check
         tpl_path = ROOT / "CloudGameUID" / "cloudgameuid_manager" / "templates" / "user_task_config.html"
         tpl_text = tpl_path.read_text(encoding="utf-8")
         self.assertNotIn("innerHTML", tpl_text)
@@ -2570,6 +2616,10 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("routine_items", tpl_text)
         self.assertIn("exclusive_group", tpl_text)
         self.assertIn("resolveOptionLabel", tpl_text)
+        self.assertIn("allow_duplication", tpl_text)
+        self.assertIn("--cg-", tpl_text)
+        self.assertIn("暂未添加目标，请从下方选择添加；可重复添加同一目标", tpl_text)
+        self.assertIn("+ 添加目标", tpl_text)
 
         if shutil.which("node"):
             m = re.search(r"<script>(.*?)</script>", tpl_text, re.S)
@@ -2583,7 +2633,7 @@ class Elem {
     this.children = [];
     this.style = {};
     this.className = '';
-    this.textContent = '';
+    this._textContent = '';
     this.value = '';
     this.checked = false;
     this.disabled = false;
@@ -2595,6 +2645,8 @@ class Elem {
       toggle(c, f) { if (f === undefined) { this._set.has(c) ? this._set.delete(c) : this._set.add(c); } else if (f) this._set.add(c); else this._set.delete(c); },
     };
   }
+  get textContent() { return this._textContent; }
+  set textContent(v) { this._textContent = String(v ?? ''); this.children = []; }
   appendChild(c) { this.children.push(c); return c; }
   addEventListener() {}
   focus() {}
@@ -2707,7 +2759,7 @@ if (!selectTexts.includes('不限时间') || !selectTexts.includes('仅白天') 
   throw new Error('Missing Chinese select option_labels: ' + selectTexts);
 }
 
-// C) multi_selection with option_labels (AnomalyPilgrimage)
+// C) regular multi_selection (allow_duplication falsy) keeps deduplicated checkbox grid
 const multiField = {
   key: '目标',
   label: '目标',
@@ -2721,6 +2773,67 @@ const multiTexts = collectAllText(multiRow).join(' | ');
 if (multiTexts.includes('[object Object]')) throw new Error('Found [object Object] in multi_selection: ' + multiTexts);
 if (!multiTexts.includes('墨菲克斯') || !multiTexts.includes('讨债人')) {
   throw new Error('Missing Chinese multi_selection option_labels: ' + multiTexts);
+}
+const regularMultiCbs = findAll(multiRow, (n) => n.tagName === 'INPUT' && n.type === 'checkbox');
+if (regularMultiCbs.length !== 2) throw new Error('Regular multi_selection must render checkbox grid');
+
+// C2) allow_duplication=true multi_selection renders ordered duplicate-capable queue editor
+const dupField = {
+  key: '目标',
+  label: '目标',
+  kind: 'multi_selection',
+  allow_duplication: true,
+  options: ['Good Boy Stamp', { value: 'Eternal Memory', label: '讨债人' }],
+  option_labels: { 'Good Boy Stamp': '墨菲克斯', 'Eternal Memory': '讨债人' },
+  value: [],
+};
+const dupRow = ctx.renderFieldControl('AnomalyPilgrimage', dupField);
+const dupInitialTexts = collectAllText(dupRow).join(' | ');
+if (!dupInitialTexts.includes('暂未添加目标，请从下方选择添加；可重复添加同一目标')) {
+  throw new Error('Missing empty-state hint in allow_duplication editor: ' + dupInitialTexts);
+}
+if (findAll(dupRow, (n) => n.tagName === 'INPUT' && n.type === 'checkbox').length !== 0) {
+  throw new Error('allow_duplication editor must not render checkbox grid');
+}
+const addSelect = findAll(dupRow, (n) => n.tagName === 'SELECT')[0];
+const addBtn = findAll(dupRow, (n) => n.tagName === 'BUTTON' && n.textContent === '+ 添加目标')[0];
+if (!addSelect || !addBtn) throw new Error('Missing selector or + 添加目标 button');
+// Add Good Boy Stamp twice, then Eternal Memory once
+addSelect.value = JSON.stringify('Good Boy Stamp');
+addBtn.onclick();
+addBtn.onclick();
+addSelect.value = JSON.stringify('Eternal Memory');
+addBtn.onclick();
+let dupSaved = ctx.getFieldValue('AnomalyPilgrimage', dupField);
+if (JSON.stringify(dupSaved) !== JSON.stringify(['Good Boy Stamp', 'Good Boy Stamp', 'Eternal Memory'])) {
+  throw new Error('Duplicates/order not preserved after add: ' + JSON.stringify(dupSaved));
+}
+const dupAfterAddTexts = collectAllText(dupRow).join(' | ');
+if (!dupAfterAddTexts.includes('1.') || !dupAfterAddTexts.includes('2.') || !dupAfterAddTexts.includes('3.') ||
+    !dupAfterAddTexts.includes('墨菲克斯') || !dupAfterAddTexts.includes('讨债人')) {
+  throw new Error('Missing numbered rows or Chinese labels in allow_duplication queue: ' + dupAfterAddTexts);
+}
+// Move 3rd item (Eternal Memory) up -> ['Good Boy Stamp', 'Eternal Memory', 'Good Boy Stamp']
+const upBtns = findAll(dupRow, (n) => n.tagName === 'BUTTON' && n.textContent === '↑');
+if (upBtns.length !== 3 || !upBtns[0].disabled || upBtns[2].disabled) throw new Error('Bad ↑ button state');
+upBtns[2].onclick();
+dupSaved = ctx.getFieldValue('AnomalyPilgrimage', dupField);
+if (JSON.stringify(dupSaved) !== JSON.stringify(['Good Boy Stamp', 'Eternal Memory', 'Good Boy Stamp'])) {
+  throw new Error('Move up failed: ' + JSON.stringify(dupSaved));
+}
+// Move 1st item down -> ['Eternal Memory', 'Good Boy Stamp', 'Good Boy Stamp']
+const dnBtns = findAll(dupRow, (n) => n.tagName === 'BUTTON' && n.textContent === '↓');
+dnBtns[0].onclick();
+dupSaved = ctx.getFieldValue('AnomalyPilgrimage', dupField);
+if (JSON.stringify(dupSaved) !== JSON.stringify(['Eternal Memory', 'Good Boy Stamp', 'Good Boy Stamp'])) {
+  throw new Error('Move down failed: ' + JSON.stringify(dupSaved));
+}
+// Remove 2nd item -> ['Eternal Memory', 'Good Boy Stamp']
+const rmBtns = findAll(dupRow, (n) => n.tagName === 'BUTTON' && n.textContent === '×');
+rmBtns[1].onclick();
+dupSaved = ctx.getFieldValue('AnomalyPilgrimage', dupField);
+if (JSON.stringify(dupSaved) !== JSON.stringify(['Eternal Memory', 'Good Boy Stamp'])) {
+  throw new Error('Remove failed: ' + JSON.stringify(dupSaved));
 }
 
 // D) list/text fields receiving nested objects fall back to JSON textarea (NEVER [object Object])

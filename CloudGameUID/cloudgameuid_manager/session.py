@@ -16,7 +16,9 @@ from .bindings import CGMBindingStore, CGMBoundAccount, enforce_locked_task_conf
 from .client import CGMClientError, CGMMaintenanceError, CloudGameManagerClient
 from .schedules import (
     DEFAULT_GAME_METADATA,
+    PERSONAL_TASK_WHITELIST,
     CGMGameScheduleStore,
+    CGMSchemaCacheStore,
     apply_required_task_config_defaults,
     filter_allowed_task_configs,
     filter_allowed_tasks,
@@ -27,6 +29,7 @@ from .user_web import (
     UnifiedLoginSession,
     UnifiedLoginSessionStore,
     build_login_link_message,
+    resolve_task_key_alias,
 )
 from ..utils.sender import (
     SendFunc,
@@ -214,14 +217,47 @@ class CGMSessionManager:
         bindings: CGMBindingStore,
         schedules: CGMGameScheduleStore,
         login_store: UnifiedLoginSessionStore | None = None,
+        schema_cache: CGMSchemaCacheStore | None = None,
         quota_grace_seconds: float = DEFAULT_QUOTA_GRACE_SECONDS,
     ) -> None:
         self.bindings = bindings
         self.schedules = schedules
         self.login_store = login_store or CGM_LOGIN_STORE
+        self.schema_cache = schema_cache
         self.quota_grace_seconds = max(0.0, float(quota_grace_seconds))
         self._tracked: dict[str, TrackedCGMTask] = {}
         self._lock = asyncio.Lock()
+
+    def resolve_single_task_key(
+        self,
+        game_id: str,
+        raw_task_name: str,
+        *,
+        account: CGMBoundAccount | None = None,
+        catalog_tasks: Any = None,
+    ) -> str:
+        """Resolve a user-supplied single_task name or Chinese display label to its canonical task key."""
+        gid = str(game_id or "").strip().lower()
+        raw = str(raw_task_name or "").strip()
+        if not raw:
+            return ""
+        cached_schema = (
+            self.schema_cache.get(gid, allow_stale=True)
+            if self.schema_cache is not None
+            else None
+        )
+        known_keys = (
+            list(account.task_configs.keys())
+            if (account is not None and account.task_configs)
+            else None
+        )
+        return resolve_task_key_alias(
+            gid,
+            raw,
+            catalog_tasks=catalog_tasks,
+            schema=cached_schema,
+            known_keys=known_keys,
+        )
 
     def build_task_payload(
         self,
@@ -230,6 +266,7 @@ class CGMSessionManager:
         *,
         default_tasks: list[str],
         single_task_name: str | None = None,
+        catalog_tasks: Any = None,
     ) -> tuple[str, dict[str, Any], str]:
         """Build CloudGameManager /api/queue/tasks payload including per-user task_config_overrides."""
         gid = game_id.strip().lower()
@@ -243,18 +280,24 @@ class CGMSessionManager:
 
         if single_task_name:
             kind = "single_task"
-            overrides = apply_required_task_config_defaults(gid, [single_task_name], overrides)
+            resolved_task = self.resolve_single_task_key(
+                gid,
+                single_task_name,
+                account=account,
+                catalog_tasks=catalog_tasks,
+            )
+            overrides = apply_required_task_config_defaults(gid, [resolved_task], overrides)
             overrides = enforce_locked_task_configs(gid, overrides)
             payload: dict[str, Any] = {
-                "task": single_task_name,
+                "task": resolved_task,
                 "exit_browser_after": True,
                 "notify": False,
             }
-            if single_task_name in overrides:
-                payload["task_config_overrides"] = {single_task_name: overrides[single_task_name]}
+            if resolved_task in overrides:
+                payload["task_config_overrides"] = {resolved_task: overrides[resolved_task]}
             elif overrides:
                 payload["task_config_overrides"] = overrides
-            desc = f"单任务【{single_task_name}】"
+            desc = f"单任务【{resolved_task}】"
         else:
             kind = "run_tasks"
             sanitized_user_tasks = (
@@ -797,11 +840,25 @@ class CGMSessionManager:
                 f"请先发送 {cmd_prefix}重新登录 {account.alias}。"
             )
 
+        catalog_tasks: Any = None
+        if single_task_name:
+            raw_single = single_task_name.strip()
+            local_resolved = self.resolve_single_task_key(gid, raw_single, account=account)
+            known_local = (
+                local_resolved != raw_single
+                or raw_single in (PERSONAL_TASK_WHITELIST.get(gid) or ())
+                or raw_single in (account.task_configs or {})
+            )
+            if not known_local and hasattr(client, "list_game_tasks"):
+                with suppress(CGMClientError, Exception):
+                    catalog_tasks = await client.list_game_tasks(gid, auto_wake=False)
+
         kind, payload, desc = self.build_task_payload(
             gid,
             account,
             default_tasks=sched.default_tasks,
             single_task_name=single_task_name,
+            catalog_tasks=catalog_tasks,
         )
         timeout_sec = sched.task_timeout_seconds
 

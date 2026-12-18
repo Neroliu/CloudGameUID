@@ -72,6 +72,7 @@ _SESSION_MANAGER = CGMSessionManager(
     bindings=_BINDING_STORE,
     schedules=_SCHEDULE_STORE,
     login_store=CGM_LOGIN_STORE,
+    schema_cache=_SCHEMA_CACHE,
 )
 
 _AUTO_DAILY_SUB_PREFIX = "[云游戏CGM自动每日]"
@@ -620,7 +621,7 @@ async def handle_game_command(bot: Bot, ev: Event, game_id: str, action: str, re
     if action == "single":
         parts = rest.strip().split(maxsplit=1)
         if not parts or not parts[0]:
-            await bot.send(f"用法：{cmd}单任务 <任务ID> [账号别名]")
+            await bot.send(f"用法：{cmd}单任务 <任务ID或中文名> [账号别名]")
             return
         task_name = parts[0]
         selector = parts[1].strip() if len(parts) > 1 else None

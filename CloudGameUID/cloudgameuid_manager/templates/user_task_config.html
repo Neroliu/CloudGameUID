@@ -19,6 +19,28 @@
       --success: #16a34a;
       --warn: #f59e0b;
       --danger: #ef4444;
+      --cg-card-bg: #1c273b;
+      --cg-subtle-bg: #111827;
+      --cg-border: #334666;
+      --cg-fg: #e8effa;
+      --cg-muted-fg: #a6b7d4;
+      --cg-input-bg: #0d131d;
+      --cg-index-bg: rgba(59,130,246,.2);
+      --cg-index-border: rgba(96,165,250,.45);
+      --cg-index-fg: #bfdbfe;
+    }
+    html.light,
+    html[data-theme="light"] {
+      color-scheme: light;
+      --cg-card-bg: #ffffff;
+      --cg-subtle-bg: #f1f5f9;
+      --cg-border: #cbd5e1;
+      --cg-fg: #0f172a;
+      --cg-muted-fg: #475569;
+      --cg-input-bg: #ffffff;
+      --cg-index-bg: #dbeafe;
+      --cg-index-border: #93c5fd;
+      --cg-index-fg: #1d4ed8;
     }
     * { box-sizing: border-box; }
     body {
@@ -124,6 +146,32 @@
       display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px;
       border-radius: 8px; background: var(--card-2); border: 1px solid var(--border); font-size: 12px;
     }
+    .dup-queue-editor { display: flex; flex-direction: column; gap: 8px; }
+    .dup-queue-list { display: flex; flex-direction: column; gap: 6px; }
+    .dup-queue-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 10px; border-radius: 8px;
+      background: var(--cg-card-bg); border: 1px solid var(--cg-border); color: var(--cg-fg);
+    }
+    .dup-queue-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+    .dup-queue-index {
+      display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+      min-width: 26px; padding: 2px 6px; border-radius: 6px; font-size: 12px; font-weight: 700;
+      background: var(--cg-index-bg); border: 1px solid var(--cg-index-border); color: var(--cg-index-fg);
+    }
+    .dup-queue-label { font-size: 13px; font-weight: 500; color: var(--cg-fg); word-break: break-word; }
+    .dup-queue-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .dup-queue-actions button { padding: 3px 8px; font-size: 12px; }
+    .dup-queue-empty {
+      padding: 10px 12px; border-radius: 8px; font-size: 12px; line-height: 1.5;
+      background: var(--cg-subtle-bg); border: 1px dashed var(--cg-border); color: var(--cg-muted-fg);
+    }
+    .dup-queue-add-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .dup-queue-add-row select {
+      flex: 1 1 200px; min-width: 0;
+      background: var(--cg-input-bg); border-color: var(--cg-border); color: var(--cg-fg);
+    }
+    .dup-queue-add-row button { flex: 0 0 auto; white-space: nowrap; padding: 9px 14px; font-size: 13px; }
     .routine-list { display: flex; flex-direction: column; gap: 6px; }
     .routine-item {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -858,6 +906,146 @@
           try { setFieldValue(taskId, field.key, JSON.parse(sel.value)); } catch (_) {}
         };
         row.appendChild(sel);
+        return row;
+      }
+
+      if (kind === 'multi_selection' && opts.length > 0 && Boolean(field.allow_duplication)) {
+        const normalizedOpts = opts.map((o, idx) => {
+          const v = resolveOptionValue(o);
+          const l = resolveOptionLabel(field, o, idx, v);
+          return { raw: o, value: v, label: l };
+        });
+        const labelForValue = (val) => {
+          const matched = normalizedOpts.find((entry) => entry.value === val || String(entry.value) === String(val));
+          if (matched) return matched.label;
+          return resolveOptionLabel(field, val, -1, val);
+        };
+
+        const queue = Array.isArray(currentVal) ? [...currentVal] : [];
+        const editor = document.createElement('div');
+        editor.className = 'dup-queue-editor';
+        const listBox = document.createElement('div');
+        listBox.className = 'dup-queue-list';
+
+        const commitQueue = () => {
+          setFieldValue(taskId, field.key, [...queue]);
+        };
+
+        const renderQueue = () => {
+          listBox.textContent = '';
+          if (queue.length === 0) {
+            const emptyHint = document.createElement('div');
+            emptyHint.className = 'dup-queue-empty';
+            emptyHint.textContent = '暂未添加目标，请从下方选择添加；可重复添加同一目标';
+            listBox.appendChild(emptyHint);
+            return;
+          }
+          queue.forEach((val, idx) => {
+            const itemRow = document.createElement('div');
+            itemRow.className = 'dup-queue-item';
+
+            const leftBox = document.createElement('div');
+            leftBox.className = 'dup-queue-left';
+            const idxBadge = document.createElement('span');
+            idxBadge.className = 'dup-queue-index';
+            idxBadge.textContent = `${idx + 1}.`;
+            const lblSpan = document.createElement('span');
+            lblSpan.className = 'dup-queue-label';
+            lblSpan.textContent = labelForValue(val);
+            leftBox.appendChild(idxBadge);
+            leftBox.appendChild(lblSpan);
+            itemRow.appendChild(leftBox);
+
+            if (!locked) {
+              const actions = document.createElement('div');
+              actions.className = 'dup-queue-actions';
+
+              const upBtn = document.createElement('button');
+              upBtn.type = 'button';
+              upBtn.className = 'secondary';
+              upBtn.textContent = '↑';
+              upBtn.title = '上移';
+              upBtn.disabled = idx <= 0;
+              upBtn.onclick = () => {
+                if (idx > 0) {
+                  [queue[idx - 1], queue[idx]] = [queue[idx], queue[idx - 1]];
+                  commitQueue();
+                  renderQueue();
+                }
+              };
+
+              const dnBtn = document.createElement('button');
+              dnBtn.type = 'button';
+              dnBtn.className = 'secondary';
+              dnBtn.textContent = '↓';
+              dnBtn.title = '下移';
+              dnBtn.disabled = idx >= queue.length - 1;
+              dnBtn.onclick = () => {
+                if (idx < queue.length - 1) {
+                  [queue[idx + 1], queue[idx]] = [queue[idx], queue[idx + 1]];
+                  commitQueue();
+                  renderQueue();
+                }
+              };
+
+              const rmBtn = document.createElement('button');
+              rmBtn.type = 'button';
+              rmBtn.className = 'danger';
+              rmBtn.textContent = '×';
+              rmBtn.title = '移除';
+              rmBtn.onclick = () => {
+                queue.splice(idx, 1);
+                commitQueue();
+                renderQueue();
+              };
+
+              actions.appendChild(upBtn);
+              actions.appendChild(dnBtn);
+              actions.appendChild(rmBtn);
+              itemRow.appendChild(actions);
+            }
+
+            listBox.appendChild(itemRow);
+          });
+        };
+
+        renderQueue();
+        editor.appendChild(listBox);
+
+        if (!locked) {
+          const addRow = document.createElement('div');
+          addRow.className = 'dup-queue-add-row';
+
+          const addSel = document.createElement('select');
+          normalizedOpts.forEach((entry) => {
+            const opt = document.createElement('option');
+            opt.value = JSON.stringify(entry.value);
+            opt.textContent = entry.label;
+            addSel.appendChild(opt);
+          });
+          if (normalizedOpts.length > 0) {
+            addSel.value = JSON.stringify(normalizedOpts[0].value);
+          }
+
+          const addBtn = document.createElement('button');
+          addBtn.type = 'button';
+          addBtn.textContent = '+ 添加目标';
+          addBtn.onclick = () => {
+            let chosen = normalizedOpts[0].value;
+            if (addSel.value !== '') {
+              try { chosen = JSON.parse(addSel.value); } catch (_) { chosen = addSel.value; }
+            }
+            queue.push(chosen);
+            commitQueue();
+            renderQueue();
+          };
+
+          addRow.appendChild(addSel);
+          addRow.appendChild(addBtn);
+          editor.appendChild(addRow);
+        }
+
+        row.appendChild(editor);
         return row;
       }
 

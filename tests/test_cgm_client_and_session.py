@@ -1307,6 +1307,168 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(acc_after_stop.session_valid)
             self.assertTrue(acc_after_stop.last_cloud_quota.get("exhausted"))
 
+    async def test_single_task_chinese_alias_resolves_canonical_key_and_override(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
+            schedules = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json")
+            cache = self.schedules_mod.CGMSchemaCacheStore(Path(tmp) / "c.json")
+            mgr = self.session_mod.CGMSessionManager(
+                bindings=bindings,
+                schedules=schedules,
+                schema_cache=cache,
+            )
+
+            acc = bindings.bind_account("oknte", "7771", "异环主号", "oknte_7771_main", session_valid=True)
+            ordered_targets = ["Good Boy Stamp", "Good Boy Stamp", "Eternal Memory"]
+            acc, _ = bindings.update_task_profile(
+                "oknte",
+                "7771",
+                "oknte_7771_main",
+                tasks=["DailyRoutineTask", "AnomalyPilgrimage"],
+                task_configs={
+                    "DailyRoutineTask": {
+                        "Routine Items": [{"id": "coffee", "enabled": True}],
+                        "Exit After Task": False,
+                    },
+                    "AnomalyPilgrimage": {
+                        "目标": ordered_targets,
+                        "每周开始运行日": "周五",
+                        "轮换起始日期": "2026-12-14",
+                    },
+                },
+            )
+            assert acc is not None
+
+            # 1) Chinese display alias "异象巡礼" resolves to canonical "AnomalyPilgrimage"
+            #    and injects ONLY AnomalyPilgrimage's override (not DailyRoutineTask's!)
+            kind_zh, payload_zh, desc_zh = mgr.build_task_payload(
+                "oknte",
+                acc,
+                default_tasks=["DailyRoutineTask"],
+                single_task_name="异象巡礼",
+            )
+            self.assertEqual(kind_zh, "single_task")
+            self.assertEqual(payload_zh["task"], "AnomalyPilgrimage")
+            self.assertEqual(desc_zh, "单任务【AnomalyPilgrimage】")
+            self.assertEqual(
+                payload_zh["task_config_overrides"],
+                {
+                    "AnomalyPilgrimage": {
+                        "目标": ordered_targets,
+                        "每周开始运行日": "周五",
+                        "轮换起始日期": "2026-12-14",
+                    }
+                },
+            )
+
+            # 2) Direct canonical name and case-insensitive key match identically
+            kind_en, payload_en, desc_en = mgr.build_task_payload(
+                "oknte",
+                acc,
+                default_tasks=["DailyRoutineTask"],
+                single_task_name="AnomalyPilgrimage",
+            )
+            self.assertEqual((kind_en, payload_en, desc_en), (kind_zh, payload_zh, desc_zh))
+
+            kind_ci, payload_ci, _ = mgr.build_task_payload(
+                "oknte",
+                acc,
+                default_tasks=["DailyRoutineTask"],
+                single_task_name="anomalypilgrimage",
+            )
+            self.assertEqual(kind_ci, "single_task")
+            self.assertEqual(payload_ci["task"], "AnomalyPilgrimage")
+            self.assertEqual(payload_ci["task_config_overrides"], payload_zh["task_config_overrides"])
+
+            # 3) okww Chinese alias "每日任务" resolves to "DailyTask" and enforces required defaults
+            okww_acc = bindings.bind_account("okww", "7771", "鸣潮主号", "okww_7771_main", session_valid=True)
+            _, okww_payload, _ = mgr.build_task_payload(
+                "okww",
+                okww_acc,
+                default_tasks=["DailyTask"],
+                single_task_name="每日任务",
+            )
+            self.assertEqual(okww_payload["task"], "DailyTask")
+            self.assertEqual(
+                okww_payload["task_config_overrides"],
+                {"DailyTask": {"Additional Tasks to Run After Daily Task": []}},
+            )
+
+            # 4) start_task with live catalog resolves non-fallback Chinese task names too
+            submitted: list[dict[str, Any]] = []
+            list_calls: list[str] = []
+
+            class _FakeSingleClient:
+                async def list_game_tasks(self, game_id: str, *, auto_wake: bool = False) -> dict[str, Any]:
+                    list_calls.append(game_id)
+                    return {
+                        "tasks": [
+                            {"class_name": "AnomalyPilgrimage", "name": "异象巡礼"},
+                            {"class_name": "AnomalyHunter", "name": "异象追猎"},
+                        ]
+                    }
+
+                async def submit_task(self, **kwargs: Any) -> dict[str, Any]:
+                    submitted.append(kwargs)
+                    return {"task": {"task_id": f"single_{len(submitted)}"}, "position": 1}
+
+                async def get_task(self, task_id: str) -> dict[str, Any]:
+                    return {"task_id": task_id, "status": "completed"}
+
+            async def _noop_send(_msg: Any) -> None:
+                return None
+
+            try:
+                with patch.object(self.session_mod.asyncio, "sleep", self._fast_sleep()):
+                    # "异象巡礼" resolves immediately via _FALLBACK_TASK_LABELS_ZH (no live catalog roundtrip needed)
+                    reply_ap = await mgr.start_task(
+                        _FakeSingleClient(),  # type: ignore[arg-type]
+                        game_id="oknte",
+                        user_id="7771",
+                        selector=None,
+                        send=_noop_send,
+                        cmd_prefix="oknte",
+                        poll_interval=0.01,
+                        single_task_name="异象巡礼",
+                    )
+                    self.assertIn("AnomalyPilgrimage", reply_ap)
+                    self.assertEqual(list_calls, [])
+
+                    # "异象追猎" is not in static fallback -> falls back to live catalog lookup
+                    reply_ah = await mgr.start_task(
+                        _FakeSingleClient(),  # type: ignore[arg-type]
+                        game_id="oknte",
+                        user_id="7771",
+                        selector=None,
+                        send=_noop_send,
+                        cmd_prefix="oknte",
+                        poll_interval=0.01,
+                        single_task_name="异象追猎",
+                    )
+                    self.assertIn("AnomalyHunter", reply_ah)
+                    self.assertEqual(list_calls, ["oknte"])
+
+                    bg = [t.bg_task for t in mgr._tracked.values() if t.bg_task is not None]
+                    await asyncio.wait_for(asyncio.gather(*bg), timeout=5)
+            finally:
+                await mgr.shutdown()
+
+            self.assertEqual(len(submitted), 2)
+            self.assertEqual(submitted[0]["payload"]["task"], "AnomalyPilgrimage")
+            self.assertEqual(
+                submitted[0]["payload"]["task_config_overrides"],
+                {
+                    "AnomalyPilgrimage": {
+                        "目标": ordered_targets,
+                        "每周开始运行日": "周五",
+                        "轮换起始日期": "2026-12-14",
+                    }
+                },
+            )
+            self.assertEqual(submitted[1]["payload"]["task"], "AnomalyHunter")
+
 
 if __name__ == "__main__":
     unittest.main()

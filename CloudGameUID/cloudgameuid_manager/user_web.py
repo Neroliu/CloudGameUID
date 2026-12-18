@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
 import hmac
@@ -20,6 +20,7 @@ from .client import CGMClientError, CGMMaintenanceError, CloudGameManagerClient
 from .pins import CGMUserPinStore, is_valid_pin_format
 from .schedules import (
     DEFAULT_GAME_METADATA,
+    PERSONAL_TASK_WHITELIST,
     CGMGameScheduleStore,
     CGMSchemaCacheStore,
     filter_allowed_task_configs,
@@ -1478,6 +1479,117 @@ def _fallback_task_label(task_id: str, raw_label: str) -> str:
     return _FALLBACK_TASK_LABELS_ZH.get(task_id, clean_label or task_id)
 
 
+def resolve_task_key_alias(
+    game_id: str,
+    raw_task_name: str,
+    *,
+    catalog_tasks: Any = None,
+    schema: dict[str, Any] | None = None,
+    known_keys: Iterable[str] | None = None,
+) -> str:
+    """Resolve a user-supplied task name or Chinese display alias to its canonical task key.
+
+    Supports:
+    - Exact / case-insensitive canonical task keys (whitelist, live catalog, cached schema, overrides)
+    - Live catalog / cached schema display labels (name_zh / display_name / name / raw_name / label)
+    - Static Chinese fallback labels (_FALLBACK_TASK_LABELS_ZH), prioritizing tasks allowed for game_id
+    """
+    raw = str(raw_task_name or "").strip()
+    if not raw:
+        return ""
+    gid = str(game_id or "").strip().lower()
+    needle = raw.lower()
+
+    catalog_entries: list[tuple[str, list[str]]] = []
+    seen_ids: set[str] = set()
+
+    def _collect_items(source: Any) -> None:
+        items = source.get("tasks") if isinstance(source, dict) else source
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("class_name") or item.get("id") or item.get("name") or "").strip()
+            if not tid:
+                continue
+            labels = [
+                str(item.get(k) or "").strip()
+                for k in ("name_zh", "display_name", "name", "raw_name", "label")
+                if str(item.get(k) or "").strip()
+            ]
+            if tid not in seen_ids:
+                seen_ids.add(tid)
+                catalog_entries.append((tid, labels))
+            else:
+                for existing_tid, existing_labels in catalog_entries:
+                    if existing_tid == tid:
+                        for lbl in labels:
+                            if lbl not in existing_labels:
+                                existing_labels.append(lbl)
+                        break
+
+    _collect_items(catalog_tasks)
+    if isinstance(schema, dict):
+        _collect_items(schema)
+        raw_cfgs = schema.get("task_configs")
+        if isinstance(raw_cfgs, dict):
+            for tid_raw, detail in raw_cfgs.items():
+                tid = str(tid_raw or "").strip()
+                if not tid:
+                    continue
+                lbl = str(detail.get("name") or "").strip() if isinstance(detail, dict) else ""
+                if tid not in seen_ids:
+                    seen_ids.add(tid)
+                    catalog_entries.append((tid, [lbl] if lbl else []))
+                elif lbl:
+                    for existing_tid, existing_labels in catalog_entries:
+                        if existing_tid == tid and lbl not in existing_labels:
+                            existing_labels.append(lbl)
+                            break
+
+    whitelist = PERSONAL_TASK_WHITELIST.get(gid) or ()
+    extra_keys = [str(k).strip() for k in (known_keys or ()) if str(k).strip()]
+
+    # 1. Exact canonical key match
+    if raw in whitelist:
+        return raw
+    for tid, _ in catalog_entries:
+        if tid == raw:
+            return tid
+    if raw in extra_keys:
+        return raw
+
+    # 2. Case-insensitive canonical key match
+    for tid in whitelist:
+        if tid.lower() == needle:
+            return tid
+    for tid, _ in catalog_entries:
+        if tid.lower() == needle:
+            return tid
+    for key in extra_keys:
+        if key.lower() == needle:
+            return key
+
+    # 3. Display-name / Chinese alias match from live catalog & cached schema
+    for require_allowed in (True, False):
+        for tid, labels in catalog_entries:
+            if require_allowed and not is_task_allowed_for_game(gid, tid):
+                continue
+            if any(lbl.lower() == needle for lbl in labels):
+                return tid
+
+    # 4. Static Chinese fallback label map (_FALLBACK_TASK_LABELS_ZH)
+    for require_allowed in (True, False):
+        for tid, zh_label in _FALLBACK_TASK_LABELS_ZH.items():
+            if require_allowed and not is_task_allowed_for_game(gid, tid):
+                continue
+            if zh_label.strip().lower() == needle:
+                return tid
+
+    return raw
+
+
 def _fallback_field_label(field_key: str, raw_label: str) -> str:
     clean_label = str(raw_label or "").strip()
     if clean_label and clean_label != field_key:
@@ -1673,6 +1785,8 @@ def _normalize_field_kind(
         _contains_nested_structure(value) or _contains_nested_structure(default)
     ):
         return "json"
+    if resolved == "list" and has_options:
+        return "multi_selection"
     if resolved == "select" and not has_options:
         if _contains_nested_structure(sample):
             return "json"
@@ -1702,9 +1816,10 @@ def _normalize_field_schema(
     f_copy["label"] = _fallback_field_label(fkey, raw_label)
     f_copy["description"] = _fallback_field_description(fkey, raw_desc)
 
-    has_options_key = "options" in f_copy or "option_labels" in f_copy
+    has_options_key = "options" in f_copy or "options_available" in f_copy or "option_labels" in f_copy
+    raw_options = f_copy.get("options") if f_copy.get("options") is not None else f_copy.get("options_available")
     options_out, option_labels = _normalize_field_options(
-        f_copy.get("options"),
+        raw_options,
         f_copy.get("option_labels"),
     )
 
@@ -1751,6 +1866,9 @@ def _normalize_field_schema(
             f_copy["option_labels"] = option_labels
         elif "option_labels" in f_copy:
             f_copy["option_labels"] = {}
+
+    if "allow_duplication" in f_copy:
+        f_copy["allow_duplication"] = bool(f_copy.get("allow_duplication"))
 
     if fkey in locked:
         f_copy["locked"] = True
