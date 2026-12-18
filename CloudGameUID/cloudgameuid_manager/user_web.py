@@ -344,7 +344,6 @@ class UserTaskConfigSession:
     user_id: str
     initial_game_id: str
     source_is_group: bool = False
-    origin_event: Any = None
     created_at: float = field(default_factory=time.time)
     expires_at: float = 0.0
     pin_verified: bool = False
@@ -371,7 +370,6 @@ class UserTaskConfigSessionStore:
         initial_game_id: str = "",
         ttl_seconds: float = 600.0,
         source_is_group: bool = False,
-        origin_event: Any = None,
     ) -> UserTaskConfigSession:
         now = time.time()
         uid = str(user_id)
@@ -381,7 +379,6 @@ class UserTaskConfigSessionStore:
             user_id=uid,
             initial_game_id=initial_game_id.strip().lower(),
             source_is_group=bool(source_is_group),
-            origin_event=origin_event,
             created_at=now,
             expires_at=now + max(60.0, min(3600.0, float(ttl_seconds))),
             pin_verified=False,

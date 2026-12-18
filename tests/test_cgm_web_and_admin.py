@@ -350,7 +350,6 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             async def _on_auto_daily_sync(gid, uid, acc, enabled, origin_ev):
                 sync_events.append((gid, uid, acc.account_tag, enabled, origin_ev))
 
-            origin_ev = {"event": "fake_group_event", "user_id": "10001"}
             client = self.client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
             ctrl = self.user_web_mod.UserTaskConfigWebController(
                 store=cfg_store,
@@ -367,8 +366,8 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 initial_game_id="okww",
                 ttl_seconds=600,
                 source_is_group=True,
-                origin_event=origin_ev,
             )
+            self.assertFalse(hasattr(sess, "origin_event"))
 
             # Config link: crawler/preview GETs MUST NOT claim or lock out the user
             for _ in range(3):

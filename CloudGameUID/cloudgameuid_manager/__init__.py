@@ -426,7 +426,6 @@ async def issue_user_config_link(bot: Bot, ev: Event, game_id: str = "") -> None
         initial_game_id=target_gid,
         ttl_seconds=ttl,
         source_is_group=is_group,
-        origin_event=ev,
     )
     config_url = f"{public_url}{CGM_USER_ROUTE_PREFIX}/config/{sess.token}"
     sched = _SCHEDULE_STORE.get(target_gid)

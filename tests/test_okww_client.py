@@ -1,3 +1,4 @@
+import asyncio
 import json
 import unittest
 
@@ -374,3 +375,27 @@ class OKWWClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertIn("注入", msg)
         self.assertEqual(data["cuid"], "10086")
+
+    async def test_shared_client_eviction_closes_evicted_client(self):
+        closed_clients: list[str] = []
+
+        class _TrackingClient:
+            def __init__(self, timeout: float = 10.0) -> None:
+                self.timeout = timeout
+                self.is_closed = False
+
+            async def aclose(self) -> None:
+                self.is_closed = True
+                closed_clients.append("closed")
+
+        orig_cls = self.mod.httpx.AsyncClient
+        self.mod.httpx.AsyncClient = _TrackingClient
+        self.mod._SHARED_OKWW_CLIENTS.clear()
+        try:
+            for idx in range(self.mod._MAX_SHARED_CLIENTS + 1):
+                self.mod._get_shared_okww_client(f"http://127.0.0.1:{17000 + idx}", 10.0)
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(closed_clients), 1)
+        finally:
+            await self.mod.close_okww_http_clients()
+            self.mod.httpx.AsyncClient = orig_cls

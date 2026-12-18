@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -10,7 +11,18 @@ from urllib.parse import quote
 import httpx
 
 _SHARED_OKWW_CLIENTS: dict[str, httpx.AsyncClient] = {}
+_PENDING_CLOSE_TASKS: set[asyncio.Task[Any]] = set()
 _MAX_SHARED_CLIENTS = 4
+
+
+def _schedule_client_close(client: httpx.AsyncClient) -> None:
+    if getattr(client, "is_closed", False):
+        return
+    with suppress(RuntimeError, Exception):
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(client.aclose())
+        _PENDING_CLOSE_TASKS.add(task)
+        task.add_done_callback(_PENDING_CLOSE_TASKS.discard)
 
 
 def _get_shared_okww_client(base_url: str, timeout: float) -> httpx.AsyncClient:
@@ -18,7 +30,9 @@ def _get_shared_okww_client(base_url: str, timeout: float) -> httpx.AsyncClient:
     if client is None or getattr(client, "is_closed", False):
         if len(_SHARED_OKWW_CLIENTS) >= _MAX_SHARED_CLIENTS:
             oldest_key = next(iter(_SHARED_OKWW_CLIENTS))
-            _SHARED_OKWW_CLIENTS.pop(oldest_key, None)
+            evicted = _SHARED_OKWW_CLIENTS.pop(oldest_key, None)
+            if evicted is not None:
+                _schedule_client_close(evicted)
         client = httpx.AsyncClient(timeout=timeout)
         _SHARED_OKWW_CLIENTS[base_url] = client
     return client
