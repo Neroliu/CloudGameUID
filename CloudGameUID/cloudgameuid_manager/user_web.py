@@ -821,6 +821,11 @@ class UnifiedLoginWebController:
             session.sms_send_count += 1
         return None
 
+    def _refund_sms_rate_limit(self, session: UnifiedLoginSession, prev_sent_at: float) -> None:
+        with self.store._lock:
+            session.sms_send_count = max(0, session.sms_send_count - 1)
+            session.last_sms_sent_at = prev_sent_at
+
     def _record_verify_failure(
         self,
         auth_token: str,
@@ -880,8 +885,9 @@ class UnifiedLoginWebController:
         allow_complete: bool = True,
     ) -> tuple[int, dict[str, Any]]:
         ok, msg, data = self._extract_step_data(resp)
+        has_logged_in = "logged_in" in data
         logged_in = bool(data.get("logged_in", False))
-        if not logged_in:
+        if has_logged_in and not logged_in:
             session.saw_not_logged_in = True
         if allow_complete and ok and logged_in and session.saw_not_logged_in:
             return 200, self._complete_or_hold_login(auth_token, session)
@@ -890,9 +896,15 @@ class UnifiedLoginWebController:
         captcha = (
             dict(captcha_raw)
             if isinstance(captcha_raw, dict)
-            else {"active": bool(data.get("captcha_required", False)), "box": None, "hint": ""}
+            else {
+                "active": bool(data.get("captcha_required", False)),
+                "box": None,
+                "type": "",
+                "hint": "",
+                "slider": None,
+            }
         )
-        return (200 if ok else 400), {
+        out: dict[str, Any] = {
             "ok": ok,
             "done": False,
             "logged_in": logged_in,
@@ -907,6 +919,9 @@ class UnifiedLoginWebController:
             "login_dialog_visible": bool(data.get("login_dialog_visible", False)),
             "message": msg or str(data.get("message") or ""),
         }
+        if "qrcode_available" in data:
+            out["qrcode_available"] = bool(data.get("qrcode_available"))
+        return (200 if ok else 400), out
 
     async def get_status(
         self,
@@ -945,8 +960,9 @@ class UnifiedLoginWebController:
             return 502, {"ok": False, "done": False, "logged_in": False, "message": exc.message}
 
         _ok, _msg, data = self._extract_step_data(resp)
+        has_logged_in = "logged_in" in data
         logged_in = bool(data.get("logged_in", False))
-        if not logged_in:
+        if has_logged_in and not logged_in:
             session.saw_not_logged_in = True
         if logged_in and (session.saw_not_logged_in or manual):
             return 200, self._complete_or_hold_login(auth_token, session)
@@ -1171,8 +1187,8 @@ class UnifiedLoginWebController:
         session, err = self._require_ready_session(auth_token, cookie_val)
         if err is not None or session is None:
             return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
-        if str(action or "").strip().lower() not in {"drag", "clicks", "refresh"}:
-            return 400, {"ok": False, "message": "仅支持 drag / clicks / refresh 人机验证交互"}
+        if str(action or "").strip().lower() not in {"drag", "slide", "clicks", "click", "refresh"}:
+            return 400, {"ok": False, "message": "仅支持 drag / slide / clicks / click / refresh 人机验证交互"}
         safe_wait, valid = _clamp_wait_after(wait_after)
         if not valid:
             return 400, {"ok": False, "message": "wait_after 参数无效，必须为数字"}
@@ -1186,6 +1202,137 @@ class UnifiedLoginWebController:
         except CGMClientError as exc:
             return 502, {"ok": False, "logged_in": False, "message": exc.message}
         return self._format_step_response(auth_token, session, resp, allow_complete=True)
+
+    async def login_wanmei_prepare(
+        self,
+        auth_token: str,
+        *,
+        session_id: str = "",
+        cookie_val: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        session, err = self._require_ready_session(auth_token, cookie_val)
+        if err is not None or session is None:
+            return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
+        try:
+            resp = await session.client.login_wanmei_prepare(session.game_id, session_id=session_id)
+        except CGMClientError as exc:
+            return 502, {"ok": False, "logged_in": False, "message": exc.message}
+        ok_top, msg, data = self._extract_step_data(resp)
+        ok = ok_top and bool(data.get("ok", True))
+        area_codes = data.get("area_codes") if isinstance(data.get("area_codes"), list) else []
+        return (200 if ok else 400), {
+            "ok": ok,
+            "done": False,
+            "logged_in": False,
+            "stage": str(data.get("stage") or ""),
+            "message": msg or str(data.get("message") or ""),
+            "session_id": str(data.get("session_id") or session_id),
+            "app_id": str(data.get("app_id") or ""),
+            "captcha_script_url": str(data.get("captcha_script_url") or ""),
+            "area_codes": area_codes,
+            "cap_ticket": str(data.get("cap_ticket") or ""),
+            "sms_countdown": int(data.get("sms_countdown") or 0),
+        }
+
+    async def login_wanmei_sms_send(
+        self,
+        auth_token: str,
+        *,
+        session_id: str,
+        phone: str,
+        cap_ticket: str,
+        sec_code: str,
+        area_code_id: int = 1,
+        app_id: str = "",
+        cookie_val: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        session, err = self._require_ready_session(auth_token, cookie_val)
+        if err is not None or session is None:
+            return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
+        with self.store._lock:
+            prev_sent_at = session.last_sms_sent_at
+        limited = self._check_sms_rate_limit(session)
+        if limited is not None:
+            return limited
+        try:
+            resp = await session.client.login_wanmei_sms_send(
+                session.game_id,
+                session_id=session_id,
+                phone=phone,
+                cap_ticket=cap_ticket,
+                sec_code=sec_code,
+                area_code_id=area_code_id,
+                app_id=app_id,
+            )
+        except CGMClientError as exc:
+            self._refund_sms_rate_limit(session, prev_sent_at)
+            return 502, {"ok": False, "logged_in": False, "message": exc.message}
+        ok_top, msg, data = self._extract_step_data(resp)
+        ok = ok_top and bool(data.get("ok", True))
+        if not ok:
+            self._refund_sms_rate_limit(session, prev_sent_at)
+        return (200 if ok else 400), {
+            "ok": ok,
+            "done": False,
+            "logged_in": False,
+            "stage": str(data.get("stage") or ""),
+            "message": msg or str(data.get("message") or ""),
+            "session_id": str(data.get("session_id") or session_id),
+            "phone_masked": str(data.get("phone_masked") or ""),
+            "sms_countdown": int(data.get("sms_countdown") or 0),
+            "need_refresh_captcha": bool(data.get("need_refresh_captcha", False)),
+            "error_message": str(data.get("error_message") or ""),
+        }
+
+    async def login_wanmei_submit(
+        self,
+        auth_token: str,
+        *,
+        session_id: str,
+        phone: str,
+        sms_code: str,
+        cap_ticket: str,
+        sec_code: str,
+        area_code_id: int = 1,
+        app_id: str = "",
+        cookie_val: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        session, err = self._require_ready_session(auth_token, cookie_val)
+        if err is not None or session is None:
+            return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
+        try:
+            resp = await session.client.login_wanmei_submit(
+                session.game_id,
+                session_id=session_id,
+                phone=phone,
+                sms_code=sms_code,
+                cap_ticket=cap_ticket,
+                sec_code=sec_code,
+                account_tag=session.account_tag,
+                area_code_id=area_code_id,
+                app_id=app_id,
+                auto_start=True,
+            )
+        except CGMClientError as exc:
+            return 502, {"ok": False, "logged_in": False, "message": exc.message}
+        ok_top, msg, data = self._extract_step_data(resp)
+        ok = ok_top and bool(data.get("ok", True))
+        logged_in = bool(data.get("logged_in", False))
+        if ok and logged_in:
+            return 200, self._complete_or_hold_login(auth_token, session)
+        locked = self._record_verify_failure(auth_token, session)
+        if locked is not None:
+            return locked
+        return 400, {
+            "ok": False,
+            "done": False,
+            "logged_in": False,
+            "stage": str(data.get("stage") or ""),
+            "message": msg or str(data.get("message") or ""),
+            "need_refresh_captcha": bool(data.get("need_refresh_captcha", False)),
+            "error_message": str(data.get("error_message") or ""),
+            "session_id": str(data.get("session_id") or session_id),
+        }
 
 
 # ── Per-User Task Config Web Controller ──
@@ -1893,6 +2040,54 @@ def register_cgm_user_routes(
             str(body.get("action") or ""),
             params,
             wait_after=wait_after,
+            cookie_val=_login_cookie(request),
+        )
+        return JSONResponse(data, status_code=status)
+
+    def _safe_area_code_id(raw: Any) -> int:
+        try:
+            val = int(raw)
+            return val if val >= 1 else 1
+        except (TypeError, ValueError):
+            return 1
+
+    @target_app.post(f"{prefix}/api/login/{{auth_token}}/wanmei/prepare")
+    async def _cgm_login_wanmei_prepare(auth_token: str, request: Request) -> JSONResponse:
+        body = await _read_dict(request)
+        status, data = await login_controller.login_wanmei_prepare(
+            auth_token,
+            session_id=str(body.get("session_id") or ""),
+            cookie_val=_login_cookie(request),
+        )
+        return JSONResponse(data, status_code=status)
+
+    @target_app.post(f"{prefix}/api/login/{{auth_token}}/wanmei/sms/send")
+    async def _cgm_login_wanmei_sms_send(auth_token: str, request: Request) -> JSONResponse:
+        body = await _read_dict(request)
+        status, data = await login_controller.login_wanmei_sms_send(
+            auth_token,
+            session_id=str(body.get("session_id") or ""),
+            phone=str(body.get("phone") or ""),
+            cap_ticket=str(body.get("cap_ticket") or body.get("capTicket") or ""),
+            sec_code=str(body.get("sec_code") or body.get("secCode") or ""),
+            area_code_id=_safe_area_code_id(body.get("area_code_id") or body.get("areaCodeId")),
+            app_id=str(body.get("app_id") or body.get("appId") or ""),
+            cookie_val=_login_cookie(request),
+        )
+        return JSONResponse(data, status_code=status)
+
+    @target_app.post(f"{prefix}/api/login/{{auth_token}}/wanmei/submit")
+    async def _cgm_login_wanmei_submit(auth_token: str, request: Request) -> JSONResponse:
+        body = await _read_dict(request)
+        status, data = await login_controller.login_wanmei_submit(
+            auth_token,
+            session_id=str(body.get("session_id") or ""),
+            phone=str(body.get("phone") or ""),
+            sms_code=str(body.get("sms_code") or body.get("smsCode") or body.get("code") or ""),
+            cap_ticket=str(body.get("cap_ticket") or body.get("capTicket") or ""),
+            sec_code=str(body.get("sec_code") or body.get("secCode") or ""),
+            area_code_id=_safe_area_code_id(body.get("area_code_id") or body.get("areaCodeId")),
+            app_id=str(body.get("app_id") or body.get("appId") or ""),
             cookie_val=_login_cookie(request),
         )
         return JSONResponse(data, status_code=status)

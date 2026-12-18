@@ -869,6 +869,225 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(submitted_bodies[3]["timeout_sec"], okef_expected)
         self.assertEqual(submitted_bodies[3]["timeout_sec"], 1500)
 
+    async def test_manager_self_update_client_methods(self) -> None:
+        recorded: list[tuple[str, str, Any]] = []
+        busy_mode = {"busy": False}
+
+        def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+            _ = params, headers
+            recorded.append((method, path, body))
+            if path == "/api/manager/update/status" and method == "GET":
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": {
+                            "current_version": "1.3.0",
+                            "current_sha": "aaa111222333444",
+                            "remote_sha": "bbb555666777888",
+                            "update_available": True,
+                            "mode": "docker_overlay",
+                            "active_job": None,
+                        },
+                    },
+                )
+            if path == "/api/manager/update/check" and method == "POST":
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "message": "发现新版本",
+                        "data": {
+                            "current_version": "1.3.0",
+                            "current_sha": "aaa111222333444",
+                            "remote_sha": "ccc999888777666",
+                            "update_available": True,
+                            "commits": [{"sha": "ccc999888777", "message": "feat: test"}],
+                        },
+                    },
+                )
+            if path == "/api/manager/update/apply" and method == "POST":
+                if busy_mode["busy"]:
+                    return _FakeResponse(
+                        409,
+                        {"success": False, "code": "QUEUE_BUSY", "message": "任务队列正在执行"},
+                    )
+                return _FakeResponse(
+                    202,
+                    {
+                        "success": True,
+                        "data": {
+                            "job_id": "selfupd001",
+                            "game_id": "cloudgame-manager",
+                            "action": "self_update",
+                            "status": "pending",
+                            "progress": 0,
+                        },
+                    },
+                )
+            return _FakeResponse(404, {"success": False, "message": "not found"})
+
+        client = self.client_mod.CloudGameManagerClient(
+            "http://127.0.0.1:15080",
+            access_token="tok-upd",
+            http_client=_FakeAsyncClient(handler),
+        )
+        st = await client.get_manager_update_status()
+        self.assertEqual(st["current_version"], "1.3.0")
+        self.assertTrue(st["update_available"])
+
+        chk = await client.check_manager_update()
+        self.assertEqual(chk["remote_sha"], "ccc999888777666")
+        self.assertEqual(len(chk["commits"]), 1)
+
+        job = await client.apply_manager_update(restart=True, force=False, update_webui=True)
+        self.assertEqual(job["job_id"], "selfupd001")
+        self.assertEqual(
+            recorded,
+            [
+                ("GET", "/api/manager/update/status", None),
+                ("POST", "/api/manager/update/check", {}),
+                ("POST", "/api/manager/update/apply", {"restart": True, "force": False, "update_webui": True}),
+            ],
+        )
+
+        busy_mode["busy"] = True
+        with self.assertRaises(self.client_mod.CGMClientError) as ctx:
+            await client.apply_manager_update()
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertEqual(ctx.exception.code, "QUEUE_BUSY")
+
+    async def test_oknte_wanmei_sms_client_and_400_payload_unwrap(self) -> None:
+        self.assertEqual(
+            self.schedules_mod.DEFAULT_GAME_METADATA["oknte"]["login_modes"],
+            ["wanmei_sms", "phone_sms", "captcha"],
+        )
+        calls: list[tuple[str, str, Any]] = []
+        fail_flags = {"sms": False, "submit": False}
+
+        def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+            _ = params, headers
+            calls.append((method, path, body))
+            if path == "/api/games/oknte/api/cloudgame/login/wanmei/prepare":
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": {
+                            "ok": True,
+                            "session_id": "wm_s1",
+                            "app_id": "20047",
+                            "cap_ticket": "tk_abc",
+                            "area_codes": [{"areaCodeId": 1, "areaName": "中国大陆", "areaCode": "86"}],
+                            "captcha_script_url": "https://cstatic.games.wanmei.com/captchas/ai/js/wanmeiCaptcha.min.js",
+                        },
+                    },
+                )
+            if path == "/api/games/oknte/api/cloudgame/login/wanmei/sms/send":
+                if fail_flags["sms"]:
+                    return _FakeResponse(
+                        400,
+                        {
+                            "success": False,
+                            "message": "滑块票据已过期",
+                            "data": {"ok": False, "need_refresh_captcha": True, "session_id": "wm_s1"},
+                        },
+                    )
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "message": "短信已发送",
+                        "data": {"ok": True, "session_id": "wm_s1", "phone_masked": "138****0000", "sms_countdown": 60},
+                    },
+                )
+            if path == "/api/games/oknte/api/cloudgame/login/wanmei/submit":
+                if fail_flags["submit"]:
+                    return _FakeResponse(
+                        400,
+                        {
+                            "success": False,
+                            "message": "短信验证码错误",
+                            "data": {"ok": False, "logged_in": False, "need_refresh_captcha": True},
+                        },
+                    )
+                return _FakeResponse(
+                    200,
+                    {"success": True, "message": "登录成功", "data": {"ok": True, "logged_in": True}},
+                )
+            if path == "/api/games/oknte/api/cloudgame/login/captcha/interact":
+                return _FakeResponse(
+                    400,
+                    {
+                        "success": False,
+                        "message": "滑块验证未通过，请重试",
+                        "data": {"ok": False, "captcha_required": True, "captcha": {"active": True, "type": "slider"}},
+                    },
+                )
+            return _FakeResponse(404, {"success": False, "message": "not found"})
+
+        client = self.client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
+        prep = await client.login_wanmei_prepare("oknte", session_id="wm_0")
+        self.assertEqual(prep["data"]["cap_ticket"], "tk_abc")
+
+        fail_flags["sms"] = True
+        sms_fail = await client.login_wanmei_sms_send(
+            "oknte",
+            session_id="wm_s1",
+            phone="13800138000",
+            cap_ticket="tk_abc",
+            sec_code="sec_1",
+            area_code_id=1,
+            app_id="20047",
+        )
+        self.assertFalse(sms_fail["success"])
+        self.assertTrue(sms_fail["data"]["need_refresh_captcha"])
+
+        fail_flags["sms"] = False
+        sms_ok = await client.login_wanmei_sms_send(
+            "oknte",
+            session_id="wm_s1",
+            phone="13800138000",
+            cap_ticket="tk_abc",
+            sec_code="sec_2",
+        )
+        self.assertTrue(sms_ok["success"])
+        self.assertEqual(sms_ok["data"]["sms_countdown"], 60)
+
+        fail_flags["submit"] = True
+        sub_fail = await client.login_wanmei_submit(
+            "oknte",
+            session_id="wm_s1",
+            phone="13800138000",
+            sms_code="000000",
+            cap_ticket="tk_abc",
+            sec_code="sec_2",
+            account_tag="oknte_1001_main",
+        )
+        self.assertFalse(sub_fail["success"])
+        self.assertTrue(sub_fail["data"]["need_refresh_captcha"])
+
+        fail_flags["submit"] = False
+        sub_ok = await client.login_wanmei_submit(
+            "oknte",
+            session_id="wm_s1",
+            phone="13800138000",
+            sms_code="123456",
+            cap_ticket="tk_abc",
+            sec_code="sec_3",
+            account_tag="oknte_1001_main",
+            area_code_id=1,
+            app_id="20047",
+            auto_start=True,
+        )
+        self.assertTrue(sub_ok["data"]["logged_in"])
+        self.assertEqual(calls[-1][2]["account_tag"], "oknte_1001_main")
+        self.assertTrue(calls[-1][2]["auto_start"])
+
+        cap_res = await client.login_captcha_interact("oknte", "slide", {"distance_ratio": 0.55}, wait_after=2.0)
+        self.assertFalse(cap_res["success"])
+        self.assertEqual(cap_res["data"]["captcha"]["type"], "slider")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,12 @@
   let overview = null;
   let accountsData = null;
   let activeJobTimer = null;
+  let mgrUpdateJobTimer = null;
+  let mgrReconnectTimer = null;
+  let mgrActiveJobId = '';
+  let mgrUpdateChecking = false;
+  let mgrUpdateApplying = false;
+  let mgrReconnecting = false;
   let toastTimer = null;
   let activeSchedGameId = '';
   let schedDirty = false;
@@ -60,6 +66,165 @@
     }
   }
 
+  function stopMgrUpdateJobPolling() {
+    if (mgrUpdateJobTimer) {
+      clearInterval(mgrUpdateJobTimer);
+      mgrUpdateJobTimer = null;
+    }
+    mgrActiveJobId = '';
+  }
+
+  function stopMgrReconnectPolling() {
+    if (mgrReconnectTimer) {
+      clearTimeout(mgrReconnectTimer);
+      mgrReconnectTimer = null;
+    }
+    mgrReconnecting = false;
+  }
+
+  function shortSha(sha) {
+    const clean = String(sha || '').trim();
+    return clean ? clean.slice(0, 12) : '';
+  }
+
+  function formatIsoTime(isoStr) {
+    const raw = String(isoStr || '').trim();
+    if (!raw) return '';
+    try {
+      const dt = new Date(raw);
+      if (Number.isNaN(dt.getTime())) return raw;
+      return dt.toLocaleString();
+    } catch (_) {
+      return raw;
+    }
+  }
+
+  function setMgrUpdateMsg(msg, kind) {
+    const el = $('mgrUpdateMsg');
+    if (!el) return;
+    el.textContent = msg || '';
+    el.className = 'muted inline-msg' + (kind ? ' ' + kind : '');
+  }
+
+  function renderManagerUpdate() {
+    const box = $('mgrUpdateBox');
+    if (!box) return;
+    const connected = Boolean(overview && overview.connected);
+    const st = overview && overview.manager_update && typeof overview.manager_update === 'object'
+      ? overview.manager_update
+      : null;
+
+    if (!connected && !mgrReconnecting && !mgrActiveJobId) {
+      box.classList.add('hidden');
+      return;
+    }
+    box.classList.remove('hidden');
+
+    const unsupportedEl = $('mgrUpdateUnsupportedHint');
+    const detailsEl = $('mgrUpdateDetails');
+    const badge = $('mgrUpdateBadge');
+
+    if (!st && !mgrReconnecting && !mgrActiveJobId) {
+      if (unsupportedEl) unsupportedEl.classList.remove('hidden');
+      if (detailsEl) detailsEl.classList.add('hidden');
+      if (badge) {
+        badge.className = 'pill muted-pill';
+        badge.textContent = t('mgrUpdate.badgeUnsupported');
+      }
+      return;
+    }
+
+    if (unsupportedEl) unsupportedEl.classList.add('hidden');
+    if (detailsEl) detailsEl.classList.remove('hidden');
+
+    const info = st || {};
+    const activeJob = info.active_job && ['pending', 'running'].includes(info.active_job.status)
+      ? info.active_job
+      : null;
+    const isUpdating = Boolean(mgrUpdateApplying || mgrActiveJobId || activeJob);
+
+    const ver = info.current_version || (overview && overview.manager_version) || '';
+    const curSha = shortSha(info.current_sha);
+    const remSha = shortSha(info.remote_sha);
+    const modeLabel = info.mode === 'docker_overlay'
+      ? t('mgrUpdate.modeOverlay')
+      : (info.mode === 'host_git' ? t('mgrUpdate.modeHostGit') : (info.mode || '-'));
+    const branch = info.branch || 'main';
+
+    $('mgrCurrentVersionText').textContent = ver
+      ? (curSha ? `v${ver} (${curSha})` : `v${ver}`)
+      : (curSha || '-');
+    $('mgrRemoteShaText').textContent = remSha || t('mgrUpdate.notCheckedYet');
+    $('mgrModeBranchText').textContent = `${modeLabel} · ${branch}`;
+    $('mgrLastCheckedText').textContent = formatIsoTime(info.last_checked_at) || t('mgrUpdate.notCheckedYet');
+
+    const errEl = $('mgrUpdateErrorText');
+    if (errEl) {
+      const lastErr = String(info.last_error || '').trim();
+      errEl.textContent = lastErr;
+      errEl.classList.toggle('hidden', !lastErr);
+    }
+
+    const commitsWrap = $('mgrUpdateCommitsWrap');
+    const commitsList = $('mgrUpdateCommitsList');
+    const commits = Array.isArray(info.commits) ? info.commits.slice(0, 5) : [];
+    if (commitsWrap && commitsList) {
+      commitsList.replaceChildren();
+      if (commits.length && info.update_available) {
+        commitsWrap.classList.remove('hidden');
+        commits.forEach((c) => {
+          const li = document.createElement('li');
+          li.className = 'mgr-commit-item';
+          const shaSpan = document.createElement('span');
+          shaSpan.className = 'mgr-commit-sha';
+          shaSpan.textContent = shortSha(c.sha || '') || 'commit';
+          const msgSpan = document.createElement('span');
+          msgSpan.textContent = String(c.message || '');
+          li.append(shaSpan, msgSpan);
+          commitsList.appendChild(li);
+        });
+      } else {
+        commitsWrap.classList.add('hidden');
+      }
+    }
+
+    if (badge) {
+      if (mgrReconnecting) {
+        badge.className = 'pill warn';
+        badge.textContent = t('mgrUpdate.badgeRestarting');
+      } else if (isUpdating) {
+        badge.className = 'pill warn';
+        const pct = activeJob ? Number(activeJob.progress || 0) : 0;
+        badge.textContent = pct > 0 ? `${t('mgrUpdate.badgeUpdating')} (${pct}%)` : t('mgrUpdate.badgeUpdating');
+      } else if (info.update_available) {
+        badge.className = 'pill warn';
+        badge.textContent = t('mgrUpdate.badgeAvailable');
+      } else if (remSha) {
+        badge.className = 'pill ok';
+        badge.textContent = t('mgrUpdate.badgeUpToDate');
+      } else {
+        badge.className = 'pill muted-pill';
+        badge.textContent = t('mgrUpdate.badgeUnchecked');
+      }
+    }
+
+    const checkBtn = $('checkMgrUpdateBtn');
+    const applyBtn = $('applyMgrUpdateBtn');
+    if (checkBtn) {
+      checkBtn.disabled = !connected || mgrUpdateChecking || isUpdating || mgrReconnecting;
+      checkBtn.textContent = mgrUpdateChecking ? t('mgrUpdate.checking') : t('mgrUpdate.check');
+    }
+    if (applyBtn) {
+      applyBtn.disabled = !connected || mgrUpdateChecking || isUpdating || mgrReconnecting;
+      applyBtn.textContent = (isUpdating || mgrReconnecting) ? t('mgrUpdate.applying') : t('mgrUpdate.apply');
+      applyBtn.classList.toggle('is-dirty', Boolean(info.update_available && !isUpdating && !mgrReconnecting));
+    }
+
+    if (activeJob && activeJob.job_id && !mgrActiveJobId && !mgrReconnecting) {
+      startMgrUpdateJobPolling(activeJob.job_id, String(info.current_sha || ''));
+    }
+  }
+
   function getCatalogItem(gameId) {
     return ((overview && overview.catalog) || []).find((c) => c.spec && c.spec.id === gameId) || null;
   }
@@ -103,6 +268,7 @@
     }
 
     $('migrateLegacyBtn').classList.toggle('hidden', !(overview && overview.has_legacy_okww_bindings));
+    renderManagerUpdate();
   }
 
   function renderStoreDropdown() {
@@ -696,6 +862,105 @@
     activeJobTimer = setInterval(() => pollJobOnce(jobId), 2000);
   }
 
+  function startMgrReconnectPolling(preUpdateSha, initialSawDisconnect) {
+    stopMgrUpdateJobPolling();
+    stopMgrReconnectPolling();
+    mgrUpdateApplying = false;
+    mgrReconnecting = true;
+    renderManagerUpdate();
+
+    const panel = $('mgrUpdateJobPanel');
+    if (panel) panel.classList.remove('hidden');
+    if ($('mgrUpdateJobTitle')) $('mgrUpdateJobTitle').textContent = t('mgrUpdate.restarting');
+    if ($('mgrUpdateJobProgressText')) $('mgrUpdateJobProgressText').textContent = t('mgrUpdate.badgeRestarting');
+    if ($('mgrUpdateJobProgressBar')) $('mgrUpdateJobProgressBar').style.width = '100%';
+    setMgrUpdateMsg(t('mgrUpdate.restarting'), '');
+
+    const maxAttempts = 45;
+    let attempts = 0;
+    let sawDisconnect = Boolean(initialSawDisconnect);
+
+    async function probe() {
+      if (!mgrReconnecting) return;
+      attempts += 1;
+      try {
+        const st = await api('/manager/update');
+        const newSha = String((st && st.current_sha) || '').trim();
+        const shaChanged = Boolean(preUpdateSha && newSha && newSha !== preUpdateSha);
+        if (sawDisconnect || shaChanged || attempts >= 3) {
+          stopMgrReconnectPolling();
+          const verLabel = (st && st.current_version ? `v${st.current_version}` : '')
+            + (shortSha(newSha) ? ` (${shortSha(newSha)})` : '');
+          const okMsg = t('mgrUpdate.reconnected', { version: verLabel.trim() || 'OK' });
+          if ($('mgrUpdateJobTitle')) $('mgrUpdateJobTitle').textContent = okMsg;
+          if ($('mgrUpdateJobProgressText')) $('mgrUpdateJobProgressText').textContent = `100% (${t('job.succeeded')})`;
+          setMgrUpdateMsg(okMsg, 'ok');
+          showToast(okMsg, false);
+          await refreshOverview();
+          return;
+        }
+      } catch (_) {
+        sawDisconnect = true;
+      }
+
+      if (attempts >= maxAttempts) {
+        stopMgrReconnectPolling();
+        const timeoutMsg = t('mgrUpdate.reconnectTimeout');
+        setMgrUpdateMsg(timeoutMsg, 'err');
+        showToast(timeoutMsg, true);
+        renderManagerUpdate();
+        return;
+      }
+
+      const waitMsg = t('mgrUpdate.reconnecting', { attempt: attempts });
+      if ($('mgrUpdateJobTitle')) $('mgrUpdateJobTitle').textContent = waitMsg;
+      setMgrUpdateMsg(waitMsg, '');
+      mgrReconnectTimer = setTimeout(probe, 2000);
+    }
+
+    mgrReconnectTimer = setTimeout(probe, sawDisconnect ? 1500 : 2500);
+  }
+
+  async function pollMgrUpdateJobOnce(jobId, preUpdateSha) {
+    try {
+      const data = await api(`/jobs/${encodeURIComponent(jobId)}`);
+      const job = data.job || {};
+      const logs = data.logs || [];
+      $('mgrUpdateJobPanel').classList.remove('hidden');
+      $('mgrUpdateJobTitle').textContent = `[CloudGameManager] ${job.stage || job.status || 'updating'}`;
+      const pct = Math.max(0, Math.min(100, Number(job.progress || 0)));
+      $('mgrUpdateJobProgressText').textContent = `${pct}% (${job.status || 'running'})`;
+      $('mgrUpdateJobProgressBar').style.width = `${pct}%`;
+      const logEl = $('mgrUpdateJobLogs');
+      logEl.textContent = logs.map((e) => `[${e.level || 'INFO'}] ${e.message || ''}`).join('\n');
+      logEl.scrollTop = logEl.scrollHeight;
+
+      if (job.status === 'succeeded') {
+        startMgrReconnectPolling(preUpdateSha, false);
+        return;
+      }
+      if (job.status && !['pending', 'running'].includes(job.status)) {
+        stopMgrUpdateJobPolling();
+        mgrUpdateApplying = false;
+        const failText = `CloudGameManager ${t('job.failed')}: ${job.error || job.status}`;
+        setMgrUpdateMsg(failText, 'err');
+        showToast(failText, true);
+        await refreshOverview();
+      }
+    } catch (_) {
+      // Connection dropped during/after self-update -> CloudGameManager is likely restarting
+      startMgrReconnectPolling(preUpdateSha, true);
+    }
+  }
+
+  function startMgrUpdateJobPolling(jobId, preUpdateSha) {
+    stopMgrUpdateJobPolling();
+    mgrActiveJobId = String(jobId || '');
+    renderManagerUpdate();
+    pollMgrUpdateJobOnce(jobId, preUpdateSha);
+    mgrUpdateJobTimer = setInterval(() => pollMgrUpdateJobOnce(jobId, preUpdateSha), 2000);
+  }
+
   async function runGameAction(action) {
     const gid = $('storeGameSelect').value;
     if (!gid) return;
@@ -785,6 +1050,63 @@
         showToast(err.message || 'Migrate failed', true);
       }
     };
+
+    if ($('checkMgrUpdateBtn')) {
+      $('checkMgrUpdateBtn').onclick = async () => {
+        if (mgrUpdateChecking || mgrUpdateApplying || mgrReconnecting) return;
+        mgrUpdateChecking = true;
+        setMgrUpdateMsg(t('mgrUpdate.checking'), '');
+        renderManagerUpdate();
+        try {
+          const data = await api('/manager/update/check', { method: 'POST' });
+          if (overview) overview.manager_update = data;
+          const msg = data && data.update_available
+            ? t('mgrUpdate.checkFound', { sha: shortSha(data.remote_sha) || 'latest' })
+            : t('mgrUpdate.checkLatest');
+          setMgrUpdateMsg(msg, 'ok');
+          showToast(msg, false);
+        } catch (err) {
+          const msg = (err && err.message) || t('mgrUpdate.checkFailed');
+          setMgrUpdateMsg(msg, 'err');
+          showToast(msg, true);
+        } finally {
+          mgrUpdateChecking = false;
+          renderManagerUpdate();
+        }
+      };
+    }
+
+    if ($('applyMgrUpdateBtn')) {
+      $('applyMgrUpdateBtn').onclick = async () => {
+        if (mgrUpdateChecking || mgrUpdateApplying || mgrReconnecting || mgrActiveJobId) return;
+        if (!confirm(t('mgrUpdate.confirmApply'))) return;
+        const preSha = String((overview && overview.manager_update && overview.manager_update.current_sha) || '').trim();
+        mgrUpdateApplying = true;
+        setMgrUpdateMsg(t('mgrUpdate.applying'), '');
+        renderManagerUpdate();
+        try {
+          const data = await api('/manager/update/apply', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ restart: true, force: false, update_webui: true }),
+          });
+          if (data && data.job_id) {
+            const msg = t('mgrUpdate.applyStarted', { job: data.job_id });
+            setMgrUpdateMsg(msg, '');
+            showToast(msg, false);
+            startMgrUpdateJobPolling(data.job_id, preSha);
+          } else {
+            startMgrReconnectPolling(preSha, false);
+          }
+        } catch (err) {
+          mgrUpdateApplying = false;
+          const msg = (err && err.message) || t('mgrUpdate.applyFailed');
+          setMgrUpdateMsg(msg, 'err');
+          showToast(msg, true);
+          renderManagerUpdate();
+        }
+      };
+    }
 
     $('installGameBtn').onclick = () => runGameAction('install');
     $('updateGameBtn').onclick = () => runGameAction('update');

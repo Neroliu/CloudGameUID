@@ -47,11 +47,18 @@ async def close_cgm_http_clients() -> None:
 class CGMClientError(Exception):
     """Error raised when communicating with CloudGameManager or a proxied child game backend."""
 
-    def __init__(self, message: str, status_code: int | None = None, code: str = "") -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        code: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
         self.code = code
+        self.payload = payload if isinstance(payload, dict) else None
 
 
 class CGMAuthError(CGMClientError):
@@ -157,6 +164,7 @@ class CloudGameManagerClient:
                 msg or f"CloudGameManager 返回 HTTP {resp.status_code}",
                 status_code=resp.status_code,
                 code=code,
+                payload=payload if isinstance(payload, dict) else None,
             )
 
         if not isinstance(payload, dict):
@@ -213,6 +221,33 @@ class CloudGameManagerClient:
 
     async def get_system_info(self) -> dict[str, Any]:
         payload = await self._request_json("GET", "/api/manager/system-info")
+        return payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    async def get_manager_update_status(self) -> dict[str, Any]:
+        payload = await self._request_json("GET", "/api/manager/update/status", timeout=15.0)
+        return payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    async def check_manager_update(self) -> dict[str, Any]:
+        payload = await self._request_json("POST", "/api/manager/update/check", json_body={}, timeout=30.0)
+        return payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    async def apply_manager_update(
+        self,
+        *,
+        restart: bool = True,
+        force: bool = False,
+        update_webui: bool = True,
+    ) -> dict[str, Any]:
+        payload = await self._request_json(
+            "POST",
+            "/api/manager/update/apply",
+            json_body={
+                "restart": bool(restart),
+                "force": bool(force),
+                "update_webui": bool(update_webui),
+            },
+            timeout=30.0,
+        )
         return payload.get("data") if isinstance(payload.get("data"), dict) else {}
 
     async def list_catalog(self) -> list[dict[str, Any]]:
@@ -599,13 +634,110 @@ class CloudGameManagerClient:
         *,
         wait_after: float = 1.5,
     ) -> dict[str, Any]:
-        return await self.game_json(
-            game_id,
-            "POST",
-            "/api/cloudgame/login/captcha/interact",
-            json_body={"action": action, "params": params, "wait_after": wait_after},
-            require_success=False,
-        )
+        try:
+            return await self.game_json(
+                game_id,
+                "POST",
+                "/api/cloudgame/login/captcha/interact",
+                json_body={"action": action, "params": params, "wait_after": wait_after},
+                require_success=False,
+            )
+        except CGMClientError as err:
+            if err.status_code == 400 and isinstance(err.payload, dict):
+                return {**err.payload, "success": False}
+            raise
+
+    async def login_wanmei_prepare(
+        self,
+        game_id: str,
+        *,
+        session_id: str = "",
+    ) -> dict[str, Any]:
+        try:
+            return await self.game_json(
+                game_id,
+                "POST",
+                "/api/cloudgame/login/wanmei/prepare",
+                json_body={"session_id": session_id},
+                require_success=False,
+            )
+        except CGMClientError as err:
+            if err.status_code == 400 and isinstance(err.payload, dict):
+                return {**err.payload, "success": False}
+            raise
+
+    async def login_wanmei_sms_send(
+        self,
+        game_id: str,
+        *,
+        session_id: str,
+        phone: str,
+        cap_ticket: str,
+        sec_code: str,
+        area_code_id: int = 1,
+        app_id: str = "",
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "session_id": session_id,
+            "phone": phone,
+            "cap_ticket": cap_ticket,
+            "sec_code": sec_code,
+            "area_code_id": int(area_code_id),
+        }
+        if app_id:
+            body["app_id"] = app_id
+        try:
+            return await self.game_json(
+                game_id,
+                "POST",
+                "/api/cloudgame/login/wanmei/sms/send",
+                json_body=body,
+                require_success=False,
+            )
+        except CGMClientError as err:
+            if err.status_code == 400 and isinstance(err.payload, dict):
+                return {**err.payload, "success": False}
+            raise
+
+    async def login_wanmei_submit(
+        self,
+        game_id: str,
+        *,
+        session_id: str,
+        phone: str,
+        sms_code: str,
+        cap_ticket: str,
+        sec_code: str,
+        account_tag: str,
+        area_code_id: int = 1,
+        app_id: str = "",
+        auto_start: bool = True,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "session_id": session_id,
+            "phone": phone,
+            "sms_code": sms_code,
+            "cap_ticket": cap_ticket,
+            "sec_code": sec_code,
+            "account_tag": account_tag,
+            "area_code_id": int(area_code_id),
+            "auto_start": bool(auto_start),
+        }
+        if app_id:
+            body["app_id"] = app_id
+        try:
+            return await self.game_json(
+                game_id,
+                "POST",
+                "/api/cloudgame/login/wanmei/submit",
+                json_body=body,
+                timeout=max(self.timeout, 60.0),
+                require_success=False,
+            )
+        except CGMClientError as err:
+            if err.status_code == 400 and isinstance(err.payload, dict):
+                return {**err.payload, "success": False}
+            raise
 
     async def login_qrcode_start(self, game_id: str, *, account_tag: str = "") -> dict[str, Any]:
         # m7a & bgi expose POST /api/cloudgame/login/qrcode/start;

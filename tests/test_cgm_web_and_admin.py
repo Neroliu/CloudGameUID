@@ -1412,6 +1412,625 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(bindings.has_any_auto_daily("okww", "10001"))
             self.assertEqual(len(sub_rows), 0)
 
+    async def test_admin_manager_self_update_routes_and_overview_graceful_degrade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res_root = Path(tmp) / "CloudGameUID"
+            res_root.mkdir(parents=True, exist_ok=True)
+            registered_admin_routes: list[tuple[str, str, Any]] = []
+            state = {"support_update": True, "update_available": True, "busy": False}
+            apply_bodies: list[Any] = []
+
+            def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+                _ = params, headers
+                if path == "/api/health":
+                    return _FakeResponse(200, {"success": True, "data": {"status": "ok", "version": "1.4.0"}})
+                if path == "/api/manager/catalog":
+                    return _FakeResponse(200, {"success": True, "data": [{"spec": {"id": "okww"}, "installed": True}]})
+                if path == "/api/queue":
+                    return _FakeResponse(200, {"success": True, "data": {"current": None, "waiting": []}})
+                if path == "/api/manager/update/status" and method == "GET":
+                    if not state["support_update"]:
+                        return _FakeResponse(404, {"success": False, "message": "Not Found"})
+                    return _FakeResponse(
+                        200,
+                        {
+                            "success": True,
+                            "data": {
+                                "current_version": "1.4.0",
+                                "current_sha": "1111aaaa2222bbbb",
+                                "remote_sha": "3333cccc4444dddd" if state["update_available"] else "1111aaaa2222bbbb",
+                                "update_available": state["update_available"],
+                                "mode": "docker_overlay",
+                                "branch": "main",
+                                "active_job": None,
+                            },
+                        },
+                    )
+                if path == "/api/manager/update/check" and method == "POST":
+                    return _FakeResponse(
+                        200,
+                        {
+                            "success": True,
+                            "data": {
+                                "current_version": "1.4.0",
+                                "current_sha": "1111aaaa2222bbbb",
+                                "remote_sha": "3333cccc4444dddd" if state["update_available"] else "1111aaaa2222bbbb",
+                                "update_available": state["update_available"],
+                            },
+                        },
+                    )
+                if path == "/api/manager/update/apply" and method == "POST":
+                    apply_bodies.append(body)
+                    if state["busy"]:
+                        return _FakeResponse(409, {"success": False, "code": "QUEUE_BUSY", "message": "队列繁忙"})
+                    return _FakeResponse(
+                        202,
+                        {
+                            "success": True,
+                            "data": {
+                                "job_id": "job_mgr_99",
+                                "game_id": "cloudgame-manager",
+                                "action": "self_update",
+                                "status": "pending",
+                                "progress": 0,
+                            },
+                        },
+                    )
+                return _FakeResponse(404, {"success": False, "message": "not found"})
+
+            class _FakeDepends:
+                def __init__(self, dep):
+                    self.dependency = dep
+
+            def _fake_require_admin():
+                return {"role": "admin"}
+
+            class _FakePluginAPI:
+                def __init__(self, plugin=None, *, prefix=None, auth=True, tag=None):
+                    _ = tag
+                    self.prefix = prefix or f"/api/{(plugin or 'plugin').lower()}"
+                    self.auth = auth
+
+                def _reg(self, method, path):
+                    def deco(fn):
+                        registered_admin_routes.append((method, self.prefix + path, fn))
+                        return fn
+
+                    return deco
+
+                def get(self, path):
+                    return self._reg("GET", path)
+
+                def post(self, path):
+                    return self._reg("POST", path)
+
+                def put(self, path):
+                    return self._reg("PUT", path)
+
+                def delete(self, path):
+                    return self._reg("DELETE", path)
+
+            class _DummyField:
+                def __init__(self, title, desc, data=None, **kw):
+                    self.title = title
+                    self.desc = desc
+                    self.data = data
+                    self.kw = kw
+
+            class _DummyStringConfig:
+                def __init__(self, _name, _path, default):
+                    self._default = {k: _DummyField(v.title, v.desc, v.data, **v.kw) for k, v in default.items()}
+
+                def get_config(self, key: str):
+                    return self._default[key]
+
+                def set_config(self, key: str, value):
+                    self._default[key].data = value
+                    return True
+
+            class _FakeSV:
+                def __init__(self, name: str, **kwargs):
+                    self.name = name
+                    self.kwargs = kwargs
+
+                def on_regex(self, pattern: str, **_kw):
+                    def deco(fn):
+                        return fn
+
+                    return deco
+
+            class _FakeScheduler:
+                def add_job(self, *_a, **_kw):
+                    return None
+
+                def remove_job(self, *_a, **_kw):
+                    return None
+
+            stubs = {
+                "httpx": _httpx_stub(),
+                "fastapi": stub_module("fastapi", Depends=_FakeDepends),
+                "gsuid_core.aps": stub_module("gsuid_core.aps", scheduler=_FakeScheduler()),
+                "gsuid_core.bot": stub_module("gsuid_core.bot", Bot=object),
+                "gsuid_core.data_store": stub_module("gsuid_core.data_store", get_res_path=lambda _name: res_root),
+                "gsuid_core.models": stub_module("gsuid_core.models", Event=object),
+                "gsuid_core.subscribe": stub_module("gsuid_core.subscribe", Subscribe=object, gs_subscribe=object()),
+                "gsuid_core.sv": stub_module("gsuid_core.sv", SV=_FakeSV),
+                "gsuid_core.webconsole.app_app": stub_module("gsuid_core.webconsole.app_app", app=None),
+                "gsuid_core.webconsole.web_api": stub_module("gsuid_core.webconsole.web_api", require_admin=_fake_require_admin),
+                "gsuid_core.webconsole.plugin_page": stub_module(
+                    "gsuid_core.webconsole.plugin_page",
+                    PluginAPI=_FakePluginAPI,
+                    register_plugin_page=lambda **_kw: None,
+                    api_ok=lambda data, msg="ok": {"status": 0, "msg": msg, "data": data},
+                    api_fail=lambda msg, status=1: {"status": status, "msg": msg, "data": None},
+                ),
+                "gsuid_core.utils.plugins_config.models": stub_module(
+                    "gsuid_core.utils.plugins_config.models",
+                    GSC=object,
+                    GsBoolConfig=_DummyField,
+                    GsDivider=_DummyField,
+                    GsFloatConfig=_DummyField,
+                    GsIntConfig=_DummyField,
+                    GsListStrConfig=_DummyField,
+                    GsStrConfig=_DummyField,
+                    GsTimeRConfig=_DummyField,
+                ),
+                "gsuid_core.utils.plugins_config.gs_config": stub_module(
+                    "gsuid_core.utils.plugins_config.gs_config",
+                    StringConfig=_DummyStringConfig,
+                ),
+            }
+
+            loaded = load_modules(
+                [
+                    "CloudGameUID/utils/resource/RESOURCE_PATH.py",
+                    "CloudGameUID/utils/sender.py",
+                    "CloudGameUID/cloudgameuid_config/config_default.py",
+                    "CloudGameUID/cloudgameuid_config/cg_config.py",
+                    "CloudGameUID/cloudgameuid_manager/schedules.py",
+                    "CloudGameUID/cloudgameuid_manager/bindings.py",
+                    "CloudGameUID/cloudgameuid_manager/client.py",
+                    "CloudGameUID/cloudgameuid_manager/pins.py",
+                    "CloudGameUID/cloudgameuid_manager/user_web.py",
+                    "CloudGameUID/cloudgameuid_manager/session.py",
+                    "CloudGameUID/cloudgameuid_manager/admin_api.py",
+                    "CloudGameUID/cloudgameuid_manager/__init__.py",
+                ],
+                stubs,
+            )
+
+            cg_cfg = loaded["CloudGameUID/cloudgameuid_config/cg_config.py"]
+            client_mod = loaded["CloudGameUID/cloudgameuid_manager/client.py"]
+            mgr_init = loaded["CloudGameUID/cloudgameuid_manager/__init__.py"]
+
+            cg_cfg.cgconfig.set_config("CGMServerUrl", "http://127.0.0.1:15080")
+            fake_client = client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
+            mgr_init._ADMIN_CONTROLLER.client_factory = lambda: fake_client
+
+            route_map = {(m, p): fn for m, p, fn in registered_admin_routes}
+            import inspect
+
+            for key in (
+                ("GET", "/api/cloudgameuid/admin/manager/update"),
+                ("POST", "/api/cloudgameuid/admin/manager/update/check"),
+                ("POST", "/api/cloudgameuid/admin/manager/update/apply"),
+            ):
+                self.assertIn(key, route_map, f"Missing route {key}")
+                fn = route_map[key]
+                sig = inspect.signature(fn)
+                self.assertIn("_admin", sig.parameters)
+                dep = sig.parameters["_admin"].default
+                self.assertIsInstance(dep, _FakeDepends)
+                self.assertIs(dep.dependency, _fake_require_admin)
+                hints = typing.get_type_hints(fn, fn.__globals__)
+                self.assertIsInstance(hints, dict)
+
+            overview_fn = route_map[("GET", "/api/cloudgameuid/admin/overview")]
+            status_fn = route_map[("GET", "/api/cloudgameuid/admin/manager/update")]
+            check_fn = route_map[("POST", "/api/cloudgameuid/admin/manager/update/check")]
+            apply_fn = route_map[("POST", "/api/cloudgameuid/admin/manager/update/apply")]
+
+            # 1) Overview includes manager_update when supported
+            ov = await overview_fn()
+            self.assertEqual(ov["status"], 0)
+            self.assertTrue(ov["data"]["connected"])
+            self.assertEqual(ov["data"]["manager_update"]["current_sha"], "1111aaaa2222bbbb")
+            self.assertTrue(ov["data"]["manager_update"]["update_available"])
+
+            # 2) Overview gracefully degrades when older Manager returns 404 for update/status
+            state["support_update"] = False
+            ov_old = await overview_fn()
+            self.assertEqual(ov_old["status"], 0)
+            self.assertTrue(ov_old["data"]["connected"])
+            self.assertIsNone(ov_old["data"]["manager_update"])
+            state["support_update"] = True
+
+            # 3) GET /manager/update & POST /manager/update/check
+            res_st = await status_fn()
+            self.assertEqual(res_st["status"], 0)
+            self.assertEqual(res_st["data"]["mode"], "docker_overlay")
+
+            res_chk = await check_fn()
+            self.assertEqual(res_chk["status"], 0)
+            self.assertIn("新版本", res_chk["msg"])
+            state["update_available"] = False
+            res_chk_latest = await check_fn()
+            self.assertEqual(res_chk_latest["status"], 0)
+            self.assertIn("最新", res_chk_latest["msg"])
+
+            # 4) POST /manager/update/apply success & busy error
+            class _Req:
+                def __init__(self, body: dict[str, Any]) -> None:
+                    self._body = body
+
+                async def json(self) -> Any:
+                    return self._body
+
+            res_apply = await apply_fn(_Req({"restart": True, "force": False, "update_webui": True}))
+            self.assertEqual(res_apply["status"], 0)
+            self.assertEqual(res_apply["data"]["job_id"], "job_mgr_99")
+            self.assertEqual(apply_bodies[-1], {"restart": True, "force": False, "update_webui": True})
+
+            state["busy"] = True
+            res_busy = await apply_fn(_Req({}))
+            self.assertNotEqual(res_busy["status"], 0)
+            self.assertIn("队列繁忙", res_busy["msg"])
+
+            # 5) Static admin HTML/JS include self-update UI hooks
+            static_dir = ROOT / "CloudGameUID" / "web" / "admin"
+            admin_html = (static_dir / "index.html").read_text(encoding="utf-8")
+            admin_js = (static_dir / "app.js").read_text(encoding="utf-8")
+            self.assertIn("checkMgrUpdateBtn", admin_html)
+            self.assertIn("applyMgrUpdateBtn", admin_html)
+            self.assertIn("mgrUpdateJobPanel", admin_html)
+            self.assertIn("/manager/update/check", admin_js)
+            self.assertIn("/manager/update/apply", admin_js)
+
+    async def test_wanmei_sms_login_routes_rate_limit_refund_and_slider_captcha(self) -> None:
+        upstream_state = {"sms_fail": True, "submit_ok": False}
+        submit_payloads: list[Any] = []
+        interact_payloads: list[Any] = []
+
+        def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+            _ = method, params, headers
+            if path.endswith("/login/wanmei/prepare"):
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "message": "ok",
+                        "data": {
+                            "ok": True,
+                            "stage": "wanmei_ready",
+                            "session_id": "wm_sess_1",
+                            "app_id": "20047",
+                            "captcha_script_url": "https://cstatic.games.wanmei.com/captchas/ai/js/wanmeiCaptcha.min.js",
+                            "area_codes": [{"areaCodeId": 1, "areaName": "中国大陆", "areaCode": "86"}],
+                            "cap_ticket": "ticket_xyz",
+                            "sms_countdown": 0,
+                        },
+                    },
+                )
+            if path.endswith("/login/wanmei/sms/send"):
+                if upstream_state["sms_fail"]:
+                    return _FakeResponse(
+                        400,
+                        {
+                            "success": False,
+                            "message": "滑块验证失效",
+                            "data": {
+                                "ok": False,
+                                "stage": "captcha_required",
+                                "session_id": "wm_sess_1",
+                                "need_refresh_captcha": True,
+                                "error_message": "ticket expired",
+                            },
+                        },
+                    )
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "message": "验证码已发送",
+                        "data": {
+                            "ok": True,
+                            "stage": "code_sent",
+                            "session_id": "wm_sess_1",
+                            "phone_masked": "138****8000",
+                            "sms_countdown": 60,
+                        },
+                    },
+                )
+            if path.endswith("/login/wanmei/submit"):
+                submit_payloads.append(body)
+                if not upstream_state["submit_ok"]:
+                    return _FakeResponse(
+                        400,
+                        {
+                            "success": False,
+                            "message": "验证码错误",
+                            "data": {
+                                "ok": False,
+                                "logged_in": False,
+                                "stage": "code_invalid",
+                                "need_refresh_captcha": True,
+                                "error_message": "bad sms code",
+                                "session_id": "wm_sess_1",
+                            },
+                        },
+                    )
+                return _FakeResponse(
+                    200,
+                    {"success": True, "message": "登录成功", "data": {"ok": True, "logged_in": True}},
+                )
+            if path.endswith("/login/captcha/interact"):
+                interact_payloads.append(body)
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "message": "请继续拖动滑块",
+                        "data": {
+                            "logged_in": False,
+                            "captcha_required": True,
+                            "captcha": {
+                                "active": True,
+                                "type": "slider",
+                                "hint": "拖动滑块至缺口",
+                                "box": {"x": 10, "y": 20, "width": 300, "height": 180},
+                                "slider": {"track_width": 260},
+                            },
+                        },
+                    },
+                )
+            return _FakeResponse(200, {"success": True, "data": {}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pin_store = self.pins_mod.CGMUserPinStore(Path(tmp) / "pins.json")
+            client = self.client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
+            store = self.user_web_mod.UnifiedLoginSessionStore()
+            ctrl = self.user_web_mod.UnifiedLoginWebController(
+                store,
+                pin_store=pin_store,
+                sms_cooldown_seconds=60.0,
+                max_sms_sends=2,
+                max_verify_failures=3,
+            )
+            sess = store.create(
+                game_id="oknte",
+                game_label="异环 (OK-NTE)",
+                user_id="889900",
+                alias="异环主号",
+                account_tag="oknte_889900_main",
+                cgm_task_id="t_nte_1",
+                client=client,
+                login_modes=["wanmei_sms", "phone_sms", "captcha"],
+                source_is_group=False,
+            )
+
+            # Register routes and verify all 3 wanmei routes exist & resolve type hints
+            registered: list[tuple[str, str, Any]] = []
+
+            class _FakeApp:
+                def _reg(self, method: str, path: str):
+                    def deco(fn):
+                        registered.append((method, path, fn))
+                        return fn
+
+                    return deco
+
+                def get(self, path: str, **_kw):
+                    return self._reg("GET", path)
+
+                def post(self, path: str, **_kw):
+                    return self._reg("POST", path)
+
+                def put(self, path: str, **_kw):
+                    return self._reg("PUT", path)
+
+            cfg_ctrl = self.user_web_mod.UserTaskConfigWebController(
+                store=self.user_web_mod.UserTaskConfigSessionStore(),
+                bindings=self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json"),
+                schedules=self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json"),
+                schema_cache=self.schedules_mod.CGMSchemaCacheStore(Path(tmp) / "c.json"),
+                client_factory=lambda: client,
+            )
+            self.user_web_mod.register_cgm_user_routes(login_controller=ctrl, config_controller=cfg_ctrl, app=_FakeApp())
+            route_map = {(m, p): fn for m, p, fn in registered}
+            for key in (
+                ("POST", "/api/cloudgameuid/u/api/login/{auth_token}/wanmei/prepare"),
+                ("POST", "/api/cloudgameuid/u/api/login/{auth_token}/wanmei/sms/send"),
+                ("POST", "/api/cloudgameuid/u/api/login/{auth_token}/wanmei/submit"),
+            ):
+                self.assertIn(key, route_map)
+                self.assertIsInstance(typing.get_type_hints(route_map[key], route_map[key].__globals__), dict)
+
+            # Blocked before PIN unlock
+            st_block, body_block = await ctrl.login_wanmei_prepare(sess.token, cookie_val=None)
+            self.assertEqual(st_block, 403)
+            self.assertTrue(body_block.get("need_pin_verify"))
+
+            # Unlock with PIN
+            st_pin, _, claim = ctrl.verify_pin(sess.token, "1234", cookie_val=None)
+            self.assertEqual(st_pin, 200)
+            assert claim is not None
+
+            # 1) Prepare returns ticket & area_codes
+            st_prep, body_prep = await ctrl.login_wanmei_prepare(sess.token, cookie_val=claim)
+            self.assertEqual(st_prep, 200)
+            self.assertTrue(body_prep["ok"])
+            self.assertEqual(body_prep["cap_ticket"], "ticket_xyz")
+            self.assertEqual(body_prep["app_id"], "20047")
+
+            # 2) Upstream !ok on sms/send returns 400 + need_refresh_captcha AND refunds SMS rate limit!
+            st_sms_fail, body_sms_fail = await ctrl.login_wanmei_sms_send(
+                sess.token,
+                session_id="wm_sess_1",
+                phone="13800138000",
+                cap_ticket="ticket_xyz",
+                sec_code="bad_sec",
+                cookie_val=claim,
+            )
+            self.assertEqual(st_sms_fail, 400)
+            self.assertTrue(body_sms_fail["need_refresh_captcha"])
+            self.assertEqual(sess.sms_send_count, 0)
+
+            # Immediate retry succeeds because rate-limit was refunded
+            upstream_state["sms_fail"] = False
+            st_sms_ok, body_sms_ok = await ctrl.login_wanmei_sms_send(
+                sess.token,
+                session_id="wm_sess_1",
+                phone="13800138000",
+                cap_ticket="ticket_xyz",
+                sec_code="good_sec",
+                cookie_val=claim,
+            )
+            self.assertEqual(st_sms_ok, 200)
+            self.assertTrue(body_sms_ok["ok"])
+            self.assertEqual(body_sms_ok["phone_masked"], "138****8000")
+            self.assertEqual(sess.sms_send_count, 1)
+
+            # Immediate duplicate call after success IS rate-limited (429)
+            st_sms_429, _ = await ctrl.login_wanmei_sms_send(
+                sess.token,
+                session_id="wm_sess_1",
+                phone="13800138000",
+                cap_ticket="ticket_xyz",
+                sec_code="good_sec",
+                cookie_val=claim,
+            )
+            self.assertEqual(st_sms_429, 429)
+
+            # 3) Slider & click captcha interactions preserve full captcha metadata
+            st_slide, body_slide = await ctrl.login_captcha_interact(
+                sess.token,
+                "slide",
+                {"distance_ratio": 0.65},
+                wait_after=2.0,
+                cookie_val=claim,
+            )
+            self.assertEqual(st_slide, 200)
+            self.assertEqual(body_slide["captcha"]["type"], "slider")
+            self.assertEqual(body_slide["captcha"]["slider"], {"track_width": 260})
+            self.assertEqual(interact_payloads[-1]["action"], "slide")
+
+            st_click, _ = await ctrl.login_captcha_interact(
+                sess.token,
+                "click",
+                {"x_ratio": 0.3, "y_ratio": 0.4},
+                cookie_val=claim,
+            )
+            self.assertEqual(st_click, 200)
+
+            st_bad_act, _ = await ctrl.login_captcha_interact(sess.token, "unknown_act", {}, cookie_val=claim)
+            self.assertEqual(st_bad_act, 400)
+
+            # 4) Wanmei submit failure then success
+            st_sub_fail, body_sub_fail = await ctrl.login_wanmei_submit(
+                sess.token,
+                session_id="wm_sess_1",
+                phone="13800138000",
+                sms_code="000000",
+                cap_ticket="ticket_xyz",
+                sec_code="good_sec",
+                cookie_val=claim,
+            )
+            self.assertEqual(st_sub_fail, 400)
+            self.assertTrue(body_sub_fail["need_refresh_captcha"])
+            self.assertEqual(sess.verify_fail_count, 1)
+
+            upstream_state["submit_ok"] = True
+            st_sub_ok, body_sub_ok = await ctrl.login_wanmei_submit(
+                sess.token,
+                session_id="wm_sess_1",
+                phone="13800138000",
+                sms_code="654321",
+                cap_ticket="ticket_xyz",
+                sec_code="good_sec",
+                cookie_val=claim,
+            )
+            self.assertEqual(st_sub_ok, 200)
+            self.assertTrue(body_sub_ok["done"])
+            self.assertTrue(body_sub_ok["logged_in"])
+            self.assertEqual(submit_payloads[-1]["account_tag"], "oknte_889900_main")
+            self.assertTrue(submit_payloads[-1]["auto_start"])
+            self.assertIsNone(store.get(sess.token))
+
+            # 5) Template sanity: WanmeiCaptcha UI + slider range + zero innerHTML
+            tpl = (ROOT / "CloudGameUID" / "cloudgameuid_manager" / "templates" / "unified_login.html").read_text(
+                encoding="utf-8"
+            )
+            self.assertNotIn("innerHTML", tpl)
+            self.assertIn("panel_wanmei_sms", tpl)
+            self.assertIn("wanmeiCaptchaBox", tpl)
+            self.assertIn("captchaSliderRange", tpl)
+            self.assertIn("https://cstatic.games.wanmei.com/", tpl)
+            self.assertIn("qrcode_available", tpl)
+
+    async def test_okef_partial_qr_response_never_flips_saw_not_logged_in(self) -> None:
+        status_state = {"logged_in": True}
+
+        def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+            _ = method, body, params, headers
+            if path.endswith("/login/qrcode/start"):
+                # Partial response omitting "logged_in" and reporting qrcode_available=False
+                return _FakeResponse(
+                    200,
+                    {"success": True, "message": "二维码加载中", "data": {"stage": "qrcode_loading", "qrcode_available": False}},
+                )
+            if path.endswith("/login/status"):
+                return _FakeResponse(
+                    200,
+                    {"success": True, "data": {"logged_in": status_state["logged_in"], "stage": "logged_in" if status_state["logged_in"] else "need_login"}},
+                )
+            return _FakeResponse(200, {"success": True, "data": {}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pin_store = self.pins_mod.CGMUserPinStore(Path(tmp) / "pins.json")
+            client = self.client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
+            store = self.user_web_mod.UnifiedLoginSessionStore()
+            ctrl = self.user_web_mod.UnifiedLoginWebController(store, pin_store=pin_store)
+            sess = store.create(
+                game_id="okef",
+                game_label="明日方舟：终末地 (OK-EF)",
+                user_id="667788",
+                alias="终末地主号",
+                account_tag="okef_667788_main",
+                cgm_task_id="t_ef_1",
+                client=client,
+                login_modes=["qrcode", "phone_sms", "password", "captcha"],
+                initial_logged_in=True,
+            )
+            self.assertFalse(sess.saw_not_logged_in)
+            st_pin, _, claim = ctrl.verify_pin(sess.token, "5678", cookie_val=None)
+            self.assertEqual(st_pin, 200)
+            assert claim is not None
+
+            # Partial QR start without "logged_in" must NOT flip saw_not_logged_in and propagates qrcode_available
+            st_qr, body_qr = await ctrl.login_qrcode_start(sess.token, refresh=False, cookie_val=claim)
+            self.assertEqual(st_qr, 200)
+            self.assertFalse(sess.saw_not_logged_in)
+            self.assertIs(body_qr.get("qrcode_available"), False)
+
+            # Subsequent status with logged_in=True must stay at need_confirm, NOT auto-complete
+            st_check1, body_check1 = await ctrl.get_status(sess.token, manual=False, cookie_val=claim)
+            self.assertEqual(st_check1, 200)
+            self.assertFalse(body_check1["done"])
+            self.assertEqual(body_check1["stage"], "need_confirm")
+
+            # Once explicit logged_in=False is observed, saw_not_logged_in flips True and next logged_in=True completes
+            status_state["logged_in"] = False
+            st_check2, body_check2 = await ctrl.get_status(sess.token, manual=False, cookie_val=claim)
+            self.assertEqual(st_check2, 200)
+            self.assertFalse(body_check2["done"])
+            self.assertTrue(sess.saw_not_logged_in)
+
+            status_state["logged_in"] = True
+            st_check3, body_check3 = await ctrl.get_status(sess.token, manual=False, cookie_val=claim)
+            self.assertEqual(st_check3, 200)
+            self.assertTrue(body_check3["done"])
+            self.assertTrue(body_check3["logged_in"])
+
 
 if __name__ == "__main__":
     unittest.main()

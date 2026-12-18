@@ -47,6 +47,58 @@
         <button id="testConnBtn" class="btn secondary" type="button" data-i18n="conn.test">测试连通性</button>
         <span id="connMsg" class="muted inline-msg"></span>
       </div>
+
+      <div id="mgrUpdateBox" class="mgr-update-box hidden">
+        <div class="meta-title-row">
+          <strong data-i18n="mgrUpdate.title">CloudGameManager 版本与自更新</strong>
+          <span id="mgrUpdateBadge" class="pill muted-pill">-</span>
+        </div>
+
+        <div id="mgrUpdateUnsupportedHint" class="muted hidden" style="margin-top:8px;" data-i18n="mgrUpdate.unsupportedHint">当前连接的 CloudGameManager 版本暂不支持远程自更新接口。</div>
+
+        <div id="mgrUpdateDetails">
+          <div class="mgr-update-grid">
+            <div class="mgr-kv">
+              <span class="mgr-kv-label" data-i18n="mgrUpdate.currentVersion">当前版本 / Commit</span>
+              <span id="mgrCurrentVersionText" class="mono-val">-</span>
+            </div>
+            <div class="mgr-kv">
+              <span class="mgr-kv-label" data-i18n="mgrUpdate.remoteSha">远程最新 Commit</span>
+              <span id="mgrRemoteShaText" class="mono-val">-</span>
+            </div>
+            <div class="mgr-kv">
+              <span class="mgr-kv-label" data-i18n="mgrUpdate.modeLabel">部署模式 / 分支</span>
+              <span id="mgrModeBranchText" class="mono-val">-</span>
+            </div>
+            <div class="mgr-kv">
+              <span class="mgr-kv-label" data-i18n="mgrUpdate.lastChecked">上次检查时间</span>
+              <span id="mgrLastCheckedText" class="mono-val">-</span>
+            </div>
+          </div>
+
+          <div id="mgrUpdateErrorText" class="mgr-update-err hidden"></div>
+
+          <div id="mgrUpdateCommitsWrap" class="mgr-commits-wrap hidden">
+            <div class="mgr-kv-label" data-i18n="mgrUpdate.commitsTitle">待更新提交预览</div>
+            <ul id="mgrUpdateCommitsList" class="mgr-commits-list"></ul>
+          </div>
+
+          <div class="actions-row">
+            <button id="checkMgrUpdateBtn" class="btn secondary" type="button" data-i18n="mgrUpdate.check">检查更新</button>
+            <button id="applyMgrUpdateBtn" class="btn primary" type="button" data-i18n="mgrUpdate.apply">更新 CloudGameManager</button>
+            <span id="mgrUpdateMsg" class="muted inline-msg"></span>
+          </div>
+
+          <div id="mgrUpdateJobPanel" class="job-panel hidden">
+            <div class="meta-title-row">
+              <strong id="mgrUpdateJobTitle">-</strong>
+              <span id="mgrUpdateJobProgressText" class="muted">0%</span>
+            </div>
+            <div class="progress-track"><div id="mgrUpdateJobProgressBar" class="progress-bar" style="width:0%"></div></div>
+            <pre id="mgrUpdateJobLogs" class="log-box"></pre>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- 2. CloudGameManager Store / Catalog Install Dropdown -->

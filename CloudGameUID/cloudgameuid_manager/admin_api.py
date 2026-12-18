@@ -217,6 +217,7 @@ class CGMAdminController:
         connected = False
         error_msg = ""
         manager_version = ""
+        manager_update: dict[str, Any] | None = None
 
         if conn["server_url"]:
             try:
@@ -226,6 +227,10 @@ class CGMAdminController:
                 catalog = await client.list_catalog()
                 queue_snap = await client.get_queue_snapshot(history_limit=5)
                 connected = True
+                try:
+                    manager_update = await client.get_manager_update_status()
+                except CGMClientError:
+                    manager_update = None
             except CGMClientError as exc:
                 error_msg = exc.message
 
@@ -239,6 +244,7 @@ class CGMAdminController:
             "connection": conn,
             "connected": connected,
             "manager_version": manager_version,
+            "manager_update": manager_update,
             "error": error_msg,
             "catalog": catalog,
             "schedules": schedules,
@@ -246,6 +252,43 @@ class CGMAdminController:
             "binding_stats": binding_stats,
             "has_legacy_okww_bindings": OKWW_BINDINGS_PATH.is_file(),
         }
+
+    async def get_manager_update_status(self) -> tuple[bool, str, dict[str, Any]]:
+        try:
+            client = self.client_factory()
+            data = await client.get_manager_update_status()
+            return True, "ok", data
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def check_manager_update(self) -> tuple[bool, str, dict[str, Any]]:
+        try:
+            client = self.client_factory()
+            data = await client.check_manager_update()
+            msg = (
+                "发现 CloudGameManager 新版本"
+                if data.get("update_available")
+                else "CloudGameManager 当前已是最新版本"
+            )
+            return True, msg, data
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def apply_manager_update(
+        self,
+        body: dict[str, Any] | None = None,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        opts = dict(body or {})
+        try:
+            client = self.client_factory()
+            data = await client.apply_manager_update(
+                restart=bool(opts.get("restart", True)),
+                force=bool(opts.get("force", False)),
+                update_webui=bool(opts.get("update_webui", True)),
+            )
+            return True, "已启动 CloudGameManager 自更新任务", data
+        except CGMClientError as exc:
+            return False, exc.message, {}
 
     async def list_catalog(self) -> tuple[bool, str, list[dict[str, Any]]]:
         try:
@@ -645,6 +688,25 @@ def register_cgm_admin_page_and_api(controller: CGMAdminController) -> bool:
     @api.post("/admin/connection/test")
     async def _admin_test_connection(_admin: Any = admin_dep) -> dict[str, Any]:
         ok, msg, data = await controller.test_connection()
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.get("/admin/manager/update")
+    async def _admin_manager_update_status(_admin: Any = admin_dep) -> dict[str, Any]:
+        ok, msg, data = await controller.get_manager_update_status()
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.post("/admin/manager/update/check")
+    async def _admin_manager_update_check(_admin: Any = admin_dep) -> dict[str, Any]:
+        ok, msg, data = await controller.check_manager_update()
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.post("/admin/manager/update/apply")
+    async def _admin_manager_update_apply(
+        request: Request,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        body = await _read_dict(request)
+        ok, msg, data = await controller.apply_manager_update(body)
         return api_ok(data, msg) if ok else api_fail(msg)
 
     @api.get("/admin/catalog")

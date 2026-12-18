@@ -66,11 +66,32 @@
     .tab:hover:not(:disabled) { background-color: #24334d; color: #ffffff; border-color: var(--primary-border); }
     .tab.active { background-color: var(--primary); border-color: var(--primary-border); color: #ffffff; }
     label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 6px; }
-    input[type="text"], input[type="tel"], input[type="password"] {
+    input[type="text"], input[type="tel"], input[type="password"], select {
       width: 100%; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--border);
       background: #0d131d; color: var(--text); font-size: 14px; outline: none;
     }
-    input:focus { border-color: var(--primary); }
+    input:focus, select:focus { border-color: var(--primary); }
+    .area-phone-row { display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: 8px; }
+    .wanmei-captcha-wrap {
+      margin-top: 10px; padding: 12px; border-radius: 10px;
+      background: #0d131d; border: 1px solid var(--border);
+    }
+    .wanmei-captcha-head {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px;
+    }
+    #wanmeiCaptchaBox {
+      display: flex; justify-content: center; align-items: center; min-height: 50px;
+    }
+    .slider-track-row {
+      display: flex; align-items: center; gap: 10px; margin-top: 10px;
+      padding: 8px 10px; border-radius: 10px; background: var(--card-2); border: 1px solid var(--border);
+    }
+    .slider-track-row input[type="range"] {
+      flex: 1; accent-color: var(--primary); cursor: pointer;
+    }
+    .slider-val {
+      min-width: 44px; text-align: right; font-size: 12px; font-weight: 700; color: #93c5fd;
+    }
     .row { display: flex; gap: 8px; align-items: center; }
     .row > * { flex: 1; }
     .row > button.fit { flex: 0 0 auto; }
@@ -156,6 +177,33 @@
     <div id="mainLoginCard" class="card hidden">
       <div id="modeTabs" class="tabs"></div>
 
+      <!-- Wanmei Passport + Official Captcha Mode (OK-NTE aligned with NTEUID) -->
+      <div id="panel_wanmei_sms" class="hidden">
+        <label for="wanmeiPhone">手机号</label>
+        <div class="area-phone-row">
+          <select id="wanmeiAreaCode" aria-label="国家或地区区号" disabled>
+            <option value="1">中国大陆 +86</option>
+          </select>
+          <input id="wanmeiPhone" type="tel" inputmode="numeric" placeholder="请输入手机号" autocomplete="tel" disabled />
+        </div>
+        <div class="wanmei-captcha-wrap">
+          <div class="wanmei-captcha-head">
+            <span id="wanmeiHint" class="sub">请先完成下方官方智能验证</span>
+            <button id="wanmeiRefreshBtn" class="secondary fit" style="padding:5px 10px;font-size:12px;" type="button">刷新验证</button>
+          </div>
+          <div id="wanmeiCaptchaBox"></div>
+        </div>
+        <label for="wanmeiSmsCode">短信验证码</label>
+        <div class="row">
+          <input id="wanmeiSmsCode" type="text" inputmode="numeric" placeholder="请输入短信验证码" autocomplete="one-time-code" disabled />
+          <button id="wanmeiSendBtn" class="fit" type="button" disabled>获取验证码</button>
+        </div>
+        <div style="margin-top:12px;">
+          <button id="wanmeiSubmitBtn" style="width:100%;" type="button" disabled>登录</button>
+        </div>
+        <div class="muted-note">官方智能验证在您的浏览器本地完成，验证通过后即可获取短信验证码并登录。如遇加载异常，可点击「刷新验证」或切换至「📱 手机验证码」模式。</div>
+      </div>
+
       <!-- QR Code Mode -->
       <div id="panel_qrcode" class="hidden">
         <div class="qr-box">
@@ -217,6 +265,11 @@
         <div id="captchaCanvasWrap" class="captcha-canvas-wrap">
           <img id="captchaImg" alt="人机验证码" />
         </div>
+        <div id="captchaSliderRow" class="slider-track-row">
+          <span class="sub" style="white-space:nowrap;">拖动滑块</span>
+          <input id="captchaSliderRange" type="range" min="0" max="100" value="0" />
+          <span id="captchaSliderVal" class="slider-val">0%</span>
+        </div>
         <div id="captchaClickActions" class="row hidden" style="margin-top:8px;">
           <button id="captchaSubmitClicksBtn" type="button">提交点选</button>
           <button id="captchaClearClicksBtn" class="secondary" type="button">清空标记</button>
@@ -240,9 +293,22 @@
     let captchaMode = 'drag';
     let dragStart = null;
     let clickPoints = [];
+    let wanmeiSessionId = '';
+    let wanmeiAppId = '20047';
+    let wanmeiCapTicket = '';
+    let wanmeiSecCode = '';
+    let wanmeiCaptchaInst = null;
+    let wanmeiPrepareInflight = null;
+    let wanmeiScriptPromise = null;
+    let wanmeiSmsRemain = 0;
+    let wanmeiSmsTimer = null;
+
+    const WANMEI_CAPTCHA_ORIGIN = 'https://cstatic.games.wanmei.com/';
+    const DEFAULT_WANMEI_CAPTCHA_URL = 'https://cstatic.games.wanmei.com/captchas/ai/js/wanmeiCaptcha.min.js';
 
     const $ = (id) => document.getElementById(id);
     const MODE_LABELS = {
+      wanmei_sms: '🛡️ 完美验证登录',
       qrcode: '📷 扫码登录',
       phone_sms: '📱 手机验证码',
       password: '🔑 账号密码',
@@ -336,7 +402,7 @@
         startSmsCooldown(data.sms_countdown);
       }
       if (data.captcha_required || (data.captcha && data.captcha.active)) {
-        showCaptcha((data.captcha && data.captcha.hint) || '');
+        showCaptcha(data.captcha || { hint: '' });
       } else {
         $('captchaBox').classList.add('hidden');
       }
@@ -360,9 +426,40 @@
       tick();
     }
 
-    function showCaptcha(hint) {
+    function setCaptchaMode(mode, keepHint) {
+      captchaMode = mode === 'clicks' ? 'clicks' : 'drag';
+      clearClickDots();
+      $('captchaClickActions').classList.toggle('hidden', captchaMode !== 'clicks');
+      $('captchaSliderRow').classList.toggle('hidden', captchaMode === 'clicks');
+      $('captchaModeDrag').classList.toggle('secondary', captchaMode !== 'drag');
+      $('captchaModeClick').classList.toggle('secondary', captchaMode !== 'clicks');
+      if (!keepHint) {
+        $('captchaHint').textContent = captchaMode === 'clicks'
+          ? '点选模式：按顺序点击目标图案，完成后点击「提交点选」。'
+          : '拖拽模式：拖动下方滑块条至对应缺口比例松开，或在图片上按住滑块直接拖动。';
+      }
+    }
+
+    function resetSliderBar() {
+      const slider = $('captchaSliderRange');
+      if (slider) slider.value = '0';
+      const valEl = $('captchaSliderVal');
+      if (valEl) valEl.textContent = '0%';
+    }
+
+    function showCaptcha(captchaInfo) {
+      const info = typeof captchaInfo === 'string' ? { hint: captchaInfo } : (captchaInfo || {});
       $('captchaBox').classList.remove('hidden');
-      if (hint) $('captchaHint').textContent = hint;
+      const ctype = String(info.type || '').toLowerCase();
+      if (ctype === 'clicks' || ctype === 'click') {
+        setCaptchaMode('clicks', Boolean(info.hint));
+      } else if (ctype === 'slider' || ctype === 'drag') {
+        setCaptchaMode('drag', Boolean(info.hint));
+      } else {
+        setCaptchaMode(captchaMode, Boolean(info.hint));
+      }
+      if (info.hint) $('captchaHint').textContent = info.hint;
+      resetSliderBar();
       $('captchaImg').src = `${API}/captcha/image?t=${Date.now()}`;
       clearClickDots();
     }
@@ -375,7 +472,7 @@
     function renderModes() {
       const modes = (BOOT.login_modes || ['phone_sms']).filter((m) => m !== 'captcha');
       const tabsEl = $('modeTabs');
-      tabsEl.innerHTML = '';
+      tabsEl.replaceChildren();
       modes.forEach((m, idx) => {
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -393,11 +490,179 @@
       document.querySelectorAll('#modeTabs .tab').forEach((el) => {
         el.classList.toggle('active', el.dataset.mode === mode);
       });
-      ['qrcode', 'phone_sms', 'password', 'text'].forEach((m) => {
+      ['wanmei_sms', 'qrcode', 'phone_sms', 'password', 'text'].forEach((m) => {
         const p = $('panel_' + m);
         if (p) p.classList.toggle('hidden', m !== mode);
       });
       if (mode === 'qrcode') startQr(false);
+      if (mode === 'wanmei_sms' && !wanmeiCaptchaInst && !wanmeiPrepareInflight) {
+        prepareWanmei(false);
+      }
+    }
+
+    function setWanmeiFormEnabled(enabled) {
+      $('wanmeiAreaCode').disabled = !enabled;
+      $('wanmeiPhone').disabled = !enabled;
+      $('wanmeiSmsCode').disabled = !enabled;
+      $('wanmeiSendBtn').disabled = !enabled || !wanmeiSecCode || wanmeiSmsRemain > 0;
+      $('wanmeiSubmitBtn').disabled = !enabled || !wanmeiSecCode;
+    }
+
+    function startWanmeiSmsCooldown(sec) {
+      wanmeiSmsRemain = Math.max(wanmeiSmsRemain, Number(sec) || 0);
+      if (wanmeiSmsTimer) { clearInterval(wanmeiSmsTimer); wanmeiSmsTimer = null; }
+      const btn = $('wanmeiSendBtn');
+      const renderTick = () => {
+        if (wanmeiSmsRemain <= 0) {
+          if (wanmeiSmsTimer) { clearInterval(wanmeiSmsTimer); wanmeiSmsTimer = null; }
+          btn.textContent = '获取验证码';
+          setWanmeiFormEnabled(Boolean(wanmeiCaptchaInst));
+          return;
+        }
+        btn.disabled = true;
+        btn.textContent = `${wanmeiSmsRemain}s`;
+        wanmeiSmsRemain -= 1;
+      };
+      renderTick();
+      if (wanmeiSmsRemain >= 0 && !wanmeiSmsTimer) {
+        wanmeiSmsTimer = setInterval(renderTick, 1000);
+      }
+    }
+
+    function loadWanmeiCaptchaScript(rawUrl) {
+      if (typeof window.WanmeiCaptcha === 'function') return Promise.resolve(true);
+      if (wanmeiScriptPromise) return wanmeiScriptPromise;
+      const safeUrl = (typeof rawUrl === 'string' && rawUrl.startsWith(WANMEI_CAPTCHA_ORIGIN))
+        ? rawUrl
+        : DEFAULT_WANMEI_CAPTCHA_URL;
+      wanmeiScriptPromise = new Promise((resolve) => {
+        const script = document.createElement('script');
+        script.src = safeUrl;
+        script.async = true;
+        const timer = setTimeout(() => resolve(false), 12000);
+        script.onload = () => {
+          clearTimeout(timer);
+          resolve(typeof window.WanmeiCaptcha === 'function');
+        };
+        script.onerror = () => {
+          clearTimeout(timer);
+          resolve(false);
+        };
+        document.head.appendChild(script);
+      }).then((loaded) => {
+        if (!loaded) wanmeiScriptPromise = null;
+        return loaded;
+      });
+      return wanmeiScriptPromise;
+    }
+
+    function initWanmeiCaptchaWidget(appId, capTicket) {
+      return new Promise((resolve) => {
+        if (typeof window.WanmeiCaptcha !== 'function') { resolve(null); return; }
+        const box = $('wanmeiCaptchaBox');
+        box.replaceChildren();
+        const timer = setTimeout(() => resolve(null), 15000);
+        try {
+          const captcha = new window.WanmeiCaptcha({ containerId: 'wanmeiCaptchaBox' });
+          captcha.init({
+            appId: appId || '20047',
+            capTicket,
+            bindBtn: '',
+            callback: (res) => {
+              if (captcha !== wanmeiCaptchaInst) return;
+              wanmeiSecCode = String((res && res.secCode) || '');
+              if (res && res.appId) wanmeiAppId = String(res.appId);
+              $('wanmeiHint').textContent = wanmeiSecCode ? '✅ 官方智能验证已通过，可获取验证码并登录' : '请完成下方官方智能验证';
+              setWanmeiFormEnabled(true);
+            },
+            onRefresh: () => {
+              if (captcha === wanmeiCaptchaInst) prepareWanmei(true);
+            },
+            initCallback: (failed) => {
+              clearTimeout(timer);
+              resolve(failed ? null : captcha);
+            },
+          });
+        } catch (_) {
+          clearTimeout(timer);
+          resolve(null);
+        }
+      });
+    }
+
+    async function prepareWanmei(forceReset, noticeMsg) {
+      if (wanmeiPrepareInflight) return wanmeiPrepareInflight;
+      wanmeiPrepareInflight = (async () => {
+        wanmeiCaptchaInst = null;
+        wanmeiSecCode = '';
+        setWanmeiFormEnabled(false);
+        $('wanmeiCaptchaBox').replaceChildren();
+        $('wanmeiHint').textContent = '正在加载官方智能验证...';
+        if (noticeMsg) setBanner(noticeMsg, 'warn');
+        try {
+          const { status, data } = await apiFetch('/wanmei/prepare', {
+            method: 'POST',
+            body: JSON.stringify({ session_id: forceReset ? '' : wanmeiSessionId }),
+          });
+          if (status !== 200 || !data.ok) {
+            const msg = data.message || '初始化完美验证失败，可切换「📱 手机验证码」重试';
+            $('wanmeiHint').textContent = msg;
+            setBanner(msg, 'warn');
+            return false;
+          }
+          wanmeiSessionId = String(data.session_id || wanmeiSessionId || '');
+          wanmeiAppId = String(data.app_id || '20047');
+          wanmeiCapTicket = String(data.cap_ticket || '');
+
+          const areaSel = $('wanmeiAreaCode');
+          const prevArea = String(areaSel.value || '1');
+          const areaCodes = Array.isArray(data.area_codes) && data.area_codes.length
+            ? data.area_codes
+            : [{ areaCodeId: 1, areaName: '中国大陆', areaCode: '86' }];
+          areaSel.replaceChildren();
+          areaCodes.forEach((item) => {
+            const opt = document.createElement('option');
+            const idVal = String(item.areaCodeId || item.area_code_id || 1);
+            const nameVal = String(item.areaName || item.area_name || '中国大陆');
+            const codeVal = String(item.areaCode || item.area_code || '86');
+            opt.value = idVal;
+            opt.textContent = `${nameVal} +${codeVal}`;
+            if (idVal === prevArea) opt.selected = true;
+            areaSel.appendChild(opt);
+          });
+
+          const loaded = await loadWanmeiCaptchaScript(data.captcha_script_url);
+          if (!loaded) {
+            const errMsg = '官方验证组件加载失败，请检查网络或切换至「📱 手机验证码」模式。';
+            $('wanmeiHint').textContent = errMsg;
+            setBanner(errMsg, 'warn');
+            return false;
+          }
+
+          const inst = await initWanmeiCaptchaWidget(wanmeiAppId, wanmeiCapTicket);
+          if (!inst) {
+            $('wanmeiCaptchaBox').replaceChildren();
+            const errMsg = '官方智能验证初始化失败，请点击「刷新验证」或切换「📱 手机验证码」。';
+            $('wanmeiHint').textContent = errMsg;
+            setBanner(errMsg, 'warn');
+            return false;
+          }
+          wanmeiCaptchaInst = inst;
+          setWanmeiFormEnabled(true);
+          $('wanmeiHint').textContent = '请点击或滑动完成下方官方智能验证';
+          if (data.sms_countdown > 0) startWanmeiSmsCooldown(data.sms_countdown);
+          if (!noticeMsg) setBanner('请先完成官方智能验证，再获取短信验证码并登录。');
+          return true;
+        } catch (_) {
+          const errMsg = '加载完美验证失败，请点击「刷新验证」或切换「📱 手机验证码」。';
+          $('wanmeiHint').textContent = errMsg;
+          setBanner(errMsg, 'warn');
+          return false;
+        } finally {
+          wanmeiPrepareInflight = null;
+        }
+      })();
+      return wanmeiPrepareInflight;
     }
 
     async function checkStatus(manual) {
@@ -412,14 +677,23 @@
         body: JSON.stringify({ refresh: Boolean(refresh) }),
       });
       handleStepData(data);
+      if (finished) return;
       const img = $('qrImage');
+      const placeholder = $('qrPlaceholder');
+      if (data && (data.ok === false || data.qrcode_available === false)) {
+        img.classList.add('hidden');
+        placeholder.classList.remove('hidden');
+        placeholder.textContent = data.message || '二维码暂未就绪，请点击「刷新二维码」重试';
+        return;
+      }
       img.onload = () => {
         img.classList.remove('hidden');
-        $('qrPlaceholder').classList.add('hidden');
+        placeholder.classList.add('hidden');
       };
       img.onerror = () => {
-        $('qrPlaceholder').classList.remove('hidden');
-        $('qrPlaceholder').textContent = '二维码暂未就绪，请点击「刷新二维码」重试';
+        img.classList.add('hidden');
+        placeholder.classList.remove('hidden');
+        placeholder.textContent = '二维码暂未就绪，请点击「刷新二维码」重试';
       };
       img.src = `${API}/qrcode/image?t=${Date.now()}`;
     }
@@ -476,6 +750,77 @@
     $('qrStartBtn').onclick = () => startQr(false);
     $('qrRefreshBtn').onclick = () => startQr(true);
 
+    $('wanmeiRefreshBtn').onclick = () => prepareWanmei(true);
+
+    $('wanmeiSendBtn').onclick = async () => {
+      const phone = $('wanmeiPhone').value.trim();
+      if (!phone) { setBanner('请先输入手机号', 'warn'); return; }
+      if (!wanmeiSecCode) { setBanner('请先完成官方智能验证', 'warn'); return; }
+      setWanmeiFormEnabled(false);
+      setBanner('正在发送短信验证码...');
+      const { status, data } = await apiFetch('/wanmei/sms/send', {
+        method: 'POST',
+        body: JSON.stringify({
+          session_id: wanmeiSessionId,
+          phone,
+          cap_ticket: wanmeiCapTicket,
+          sec_code: wanmeiSecCode,
+          area_code_id: Number($('wanmeiAreaCode').value || 1),
+          app_id: wanmeiAppId,
+        }),
+      });
+      if (data && data.session_id) wanmeiSessionId = String(data.session_id);
+      if (status === 200 && data.ok) {
+        setBanner(data.message || '短信验证码已发送，请查收。', 'ok');
+        startWanmeiSmsCooldown(data.sms_countdown || 60);
+        setWanmeiFormEnabled(true);
+        return;
+      }
+      if (data && data.sms_countdown > 0) startWanmeiSmsCooldown(data.sms_countdown);
+      if (data && data.need_refresh_captcha) {
+        await prepareWanmei(true, data.message || data.error_message || '验证已过期，请重新完成智能验证');
+        return;
+      }
+      setBanner((data && (data.message || data.error_message)) || '发送短信验证码失败', 'warn');
+      setWanmeiFormEnabled(Boolean(wanmeiCaptchaInst));
+    };
+
+    $('wanmeiSubmitBtn').onclick = async () => {
+      const phone = $('wanmeiPhone').value.trim();
+      const smsCode = $('wanmeiSmsCode').value.trim();
+      if (!phone) { setBanner('请先输入手机号', 'warn'); return; }
+      if (!smsCode) { setBanner('请输入短信验证码', 'warn'); return; }
+      if (!wanmeiSecCode) { setBanner('请先完成官方智能验证', 'warn'); return; }
+      setWanmeiFormEnabled(false);
+      $('wanmeiSubmitBtn').textContent = '登录中...';
+      setBanner('正在提交登录并同步云游戏会话...');
+      try {
+        const { status, data } = await apiFetch('/wanmei/submit', {
+          method: 'POST',
+          body: JSON.stringify({
+            session_id: wanmeiSessionId,
+            phone,
+            sms_code: smsCode,
+            cap_ticket: wanmeiCapTicket,
+            sec_code: wanmeiSecCode,
+            area_code_id: Number($('wanmeiAreaCode').value || 1),
+            app_id: wanmeiAppId,
+          }),
+        });
+        if (data && data.session_id) wanmeiSessionId = String(data.session_id);
+        handleStepData(data);
+        if (!finished && !(status === 200 && data && (data.done || data.pending_chat_confirm))) {
+          if (data && data.need_refresh_captcha) {
+            await prepareWanmei(true, data.message || data.error_message || '登录失败，请重新完成智能验证后重试');
+          } else {
+            setWanmeiFormEnabled(Boolean(wanmeiCaptchaInst));
+          }
+        }
+      } finally {
+        $('wanmeiSubmitBtn').textContent = '登录';
+      }
+    };
+
     $('sendSmsBtn').onclick = async () => {
       const phone = $('phoneInput').value.trim();
       if (!phone) { setBanner('请先输入手机号', 'warn'); return; }
@@ -522,18 +867,34 @@
     $('manualCheckBtn').onclick = () => checkStatus(true);
 
     // Captcha interactions
-    $('captchaModeDrag').onclick = () => {
-      captchaMode = 'drag';
-      clearClickDots();
-      $('captchaClickActions').classList.add('hidden');
-      $('captchaHint').textContent = '拖拽模式：在验证码图片上按住滑块拖动至目标缺口位置松开。';
-    };
-    $('captchaModeClick').onclick = () => {
-      captchaMode = 'clicks';
-      clearClickDots();
-      $('captchaClickActions').classList.remove('hidden');
-      $('captchaHint').textContent = '点选模式：按顺序点击目标图案，完成后点击「提交点选」。';
-    };
+    $('captchaModeDrag').onclick = () => setCaptchaMode('drag', false);
+    $('captchaModeClick').onclick = () => setCaptchaMode('clicks', false);
+
+    const sliderRange = $('captchaSliderRange');
+    if (sliderRange) {
+      sliderRange.addEventListener('input', () => {
+        $('captchaSliderVal').textContent = `${sliderRange.value}%`;
+      });
+      sliderRange.addEventListener('change', async () => {
+        const val = Number(sliderRange.value || 0);
+        if (val <= 0) return;
+        sliderRange.disabled = true;
+        try {
+          const r = await apiFetch('/captcha/interact', {
+            method: 'POST',
+            body: JSON.stringify({
+              action: 'slide',
+              params: { distance_ratio: Math.max(0, Math.min(1, val / 100)) },
+              wait_after: 2.0,
+            }),
+          });
+          handleStepData(r.data);
+        } finally {
+          sliderRange.disabled = false;
+          resetSliderBar();
+        }
+      });
+    }
     $('captchaRefreshBtn').onclick = async () => {
       clearClickDots();
       const r = await apiFetch('/captcha/interact', {

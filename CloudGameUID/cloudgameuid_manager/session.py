@@ -577,10 +577,11 @@ class CGMSessionManager:
                     with suppress(CGMClientError):
                         resp = await client.login_status(tracked.game_id)
                         data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+                        has_logged_in = "logged_in" in data
                         logged_in = bool(data.get("logged_in", False))
-                        if not logged_in:
+                        if has_logged_in and not logged_in:
                             login_sess.saw_not_logged_in = True
-                        elif login_sess.saw_not_logged_in:
+                        elif logged_in and login_sess.saw_not_logged_in:
                             if login_sess.require_chat_confirm:
                                 self.login_store.mark_pending_chat_confirm(login_sess.token)
                             else:
