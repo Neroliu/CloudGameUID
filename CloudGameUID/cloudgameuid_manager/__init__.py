@@ -225,7 +225,7 @@ def sync_all_game_schedules() -> None:
 
 # ── Web Controllers & Route Registration ──
 
-_LOGIN_CONTROLLER = UnifiedLoginWebController(CGM_LOGIN_STORE, pin_store=_PIN_STORE)
+_LOGIN_CONTROLLER = UnifiedLoginWebController(CGM_LOGIN_STORE, pin_store=_PIN_STORE, bindings=_BINDING_STORE)
 _CONFIG_CONTROLLER = UserTaskConfigWebController(
     store=CGM_CONFIG_STORE,
     bindings=_BINDING_STORE,

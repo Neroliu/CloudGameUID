@@ -328,7 +328,13 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(body["payload"]["tasks"], ["DailyTask", "FarmEchoTask"])
                 self.assertEqual(
                     body["payload"]["task_config_overrides"],
-                    {"DailyTask": {"Use Stamina": False, "Exit After Task": True}},
+                    {
+                        "DailyTask": {
+                            "Use Stamina": False,
+                            "Exit After Task": True,
+                            "Additional Tasks to Run After Daily Task": [],
+                        }
+                    },
                 )
 
                 for _ in range(50):
@@ -1087,6 +1093,219 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
         cap_res = await client.login_captcha_interact("oknte", "slide", {"distance_ratio": 0.55}, wait_after=2.0)
         self.assertFalse(cap_res["success"])
         self.assertEqual(cap_res["data"]["captcha"]["type"], "slider")
+
+    def test_okww_build_task_payload_always_disables_weekly_garden(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
+            schedules = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json")
+            mgr = self.session_mod.CGMSessionManager(bindings=bindings, schedules=schedules)
+
+            # 1) Empty user overrides still explicitly override Additional Tasks to []
+            acc_empty = bindings.bind_account("okww", "1001", "主号", "okww_1001_main", session_valid=True)
+            kind, payload, _ = mgr.build_task_payload("okww", acc_empty, default_tasks=["DailyTask"])
+            self.assertEqual(kind, "run_tasks")
+            self.assertEqual(payload["tasks"], ["DailyTask"])
+            self.assertEqual(
+                payload["task_config_overrides"],
+                {"DailyTask": {"Additional Tasks to Run After Daily Task": []}},
+            )
+
+            # 2) single_task DailyTask with account=None also forces []
+            kind_s, payload_s, _ = mgr.build_task_payload(
+                "okww", None, default_tasks=["DailyTask"], single_task_name="DailyTask"
+            )
+            self.assertEqual(kind_s, "single_task")
+            self.assertEqual(
+                payload_s["task_config_overrides"],
+                {"DailyTask": {"Additional Tasks to Run After Daily Task": []}},
+            )
+
+            # 3) User override containing Check Weekly Garden keeps other items and strips Check Weekly Garden
+            acc_empty.task_configs = {
+                "DailyTask": {
+                    "Additional Tasks to Run After Daily Task": [
+                        "Check Weekly Garden",
+                        "Auto Farm all Nightmare Nest",
+                    ]
+                }
+            }
+            _, payload_keep, _ = mgr.build_task_payload("okww", acc_empty, default_tasks=["DailyTask"])
+            self.assertEqual(
+                payload_keep["task_config_overrides"]["DailyTask"]["Additional Tasks to Run After Daily Task"],
+                ["Auto Farm all Nightmare Nest"],
+            )
+
+            # 4) Non-DailyTask single task does not inject DailyTask override; non-okww games unaffected
+            acc_clean = bindings.bind_account("okww", "1002", "小号", "okww_1002_alt", session_valid=True)
+            _, payload_echo, _ = mgr.build_task_payload(
+                "okww", acc_clean, default_tasks=["DailyTask"], single_task_name="FarmEchoTask"
+            )
+            self.assertNotIn("task_config_overrides", payload_echo)
+
+            acc_m7a = bindings.bind_account("m7a", "1002", "星铁", "m7a_1002_main", session_valid=True)
+            _, payload_m7a, _ = mgr.build_task_payload("m7a", acc_m7a, default_tasks=["main"])
+            self.assertNotIn("task_config_overrides", payload_m7a)
+
+    def test_format_cloud_quota_summary_variants(self) -> None:
+        fmt = self.session_mod.format_cloud_quota_summary
+        self.assertEqual(fmt(None), "")
+        self.assertEqual(fmt({"checked": False, "has_pass": True, "pass_days_left": 10}), "")
+        self.assertEqual(
+            fmt(
+                {
+                    "checked": True,
+                    "has_pass": True,
+                    "pass_name": "畅玩卡",
+                    "pass_days_left": 18,
+                    "remaining_minutes": 125,
+                    "remaining_text": "2小时5分钟",
+                }
+            ),
+            "🎫 畅玩卡：剩余 18 天 | ⏱️ 可用时长：2小时5分钟",
+        )
+        self.assertEqual(
+            fmt({"checked": True, "has_pass": False, "remaining_minutes": 45}),
+            "🎫 畅玩卡：未开通 | ⏱️ 可用时长：45分钟",
+        )
+        self.assertEqual(
+            fmt({"checked": True, "has_pass": True, "pass_days_left": None, "remaining_minutes": None}),
+            "🎫 畅玩卡：有效",
+        )
+
+    async def test_task_start_notice_includes_live_cloud_quota_cached_fallback_and_no_playtime_stop(self) -> None:
+        from unittest.mock import patch
+
+        class _FakeClient:
+            def __init__(self, seq):
+                self.seq = list(seq)
+
+            async def get_task(self, _task_id):
+                return self.seq.pop(0) if len(self.seq) > 1 else self.seq[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bpath = Path(tmp) / "b.json"
+            bindings = self.bindings_mod.CGMBindingStore(bpath)
+            schedules = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json")
+            bindings.bind_account("okww", "9001", "主号", "okww_9001_main", session_valid=True)
+
+            # 1) Live cloud_quota arrives on second executing poll -> start notice includes live pass + playtime & persists
+            mgr = self.session_mod.CGMSessionManager(bindings=bindings, schedules=schedules, quota_grace_seconds=12.0)
+            tracked, pushed = self._make_tracked(is_group=True, is_auto=True)
+            live_quota = {
+                "supported": True,
+                "checked": True,
+                "has_pass": True,
+                "pass_name": "畅玩卡",
+                "pass_days_left": 18,
+                "remaining_minutes": 125,
+                "remaining_text": "2小时5分钟",
+                "can_play": True,
+                "exhausted": False,
+            }
+            with patch.object(self.session_mod.asyncio, "sleep", self._fast_sleep()):
+                await asyncio.wait_for(
+                    mgr._watch_execution_task(
+                        _FakeClient(
+                            [
+                                {"status": "preparing"},
+                                {"status": "running", "result": {"cloud_quota": live_quota}},
+                                {
+                                    "status": "completed",
+                                    "started_at": "2026-01-01T00:00:00+00:00",
+                                    "finished_at": "2026-01-01T00:01:00+00:00",
+                                },
+                            ]
+                        ),
+                        tracked,
+                        poll_interval=0.01,
+                    ),
+                    timeout=5,
+                )
+            self.assertEqual(len(pushed), 2, pushed)
+            self.assertEqual(pushed[0][0], {"type": "at", "data": "9001"})
+            self.assertIn("任务开始执行", pushed[0][1]["data"])
+            self.assertIn("🎫 畅玩卡：剩余 18 天 | ⏱️ 可用时长：2小时5分钟", pushed[0][1]["data"])
+            self.assertIn("任务执行完成", pushed[1][1]["data"])
+            saved_acc = self.bindings_mod.CGMBindingStore(bpath).resolve_account("okww", "9001", "okww_9001_main")
+            assert saved_acc is not None
+            self.assertEqual(saved_acc.last_cloud_quota.get("pass_days_left"), 18)
+
+            # 2) Grace window elapses without live cloud_quota -> falls back to cached last_cloud_quota during running
+            bindings.update_cloud_quota(
+                "okww",
+                "9001",
+                "主号",
+                {"checked": True, "has_pass": False, "remaining_minutes": 45, "exhausted": False},
+            )
+            tracked2, pushed2 = self._make_tracked(is_group=True, is_auto=False)
+            with patch.object(self.session_mod.asyncio, "sleep", self._fast_sleep()):
+                await asyncio.wait_for(
+                    mgr._watch_execution_task(
+                        _FakeClient(
+                            [
+                                {"status": "running"},
+                                {
+                                    "status": "completed",
+                                    "started_at": "2026-01-01T00:00:00+00:00",
+                                    "finished_at": "2026-01-01T00:00:30+00:00",
+                                },
+                            ]
+                        ),
+                        tracked2,
+                        poll_interval=0.01,
+                        quota_grace_seconds=0.0,
+                    ),
+                    timeout=5,
+                )
+            self.assertEqual(len(pushed2), 2, pushed2)
+            self.assertIn("🎫 畅玩卡：未开通 | ⏱️ 可用时长：45分钟", pushed2[0][1]["data"])
+
+            # 3) no_playtime early abort during grace window skips start notice & sends clean ⏹️ stop notice (keeps session_valid!)
+            exhausted_quota = {
+                "supported": True,
+                "checked": True,
+                "has_pass": False,
+                "pass_name": "畅玩卡",
+                "remaining_minutes": 0,
+                "remaining_text": "0分钟",
+                "can_play": False,
+                "exhausted": True,
+            }
+            tracked3, pushed3 = self._make_tracked(is_group=True, is_auto=True)
+            with patch.object(self.session_mod.asyncio, "sleep", self._fast_sleep()):
+                await asyncio.wait_for(
+                    mgr._watch_execution_task(
+                        _FakeClient(
+                            [
+                                {"status": "preparing"},
+                                {"status": "running", "result": {"cloud_quota": exhausted_quota}},
+                                {
+                                    "status": "failed",
+                                    "error": "无可用云游戏时长",
+                                    "result": {
+                                        "stop_reason": "no_playtime",
+                                        "last_result": "no_playtime",
+                                        "cloud_quota": exhausted_quota,
+                                    },
+                                },
+                            ]
+                        ),
+                        tracked3,
+                        poll_interval=0.01,
+                        quota_grace_seconds=12.0,
+                    ),
+                    timeout=5,
+                )
+            self.assertEqual(len(pushed3), 1, pushed3)  # NO misleading start notice!
+            self.assertEqual(pushed3[0][0], {"type": "at", "data": "9001"})
+            stop_text = pushed3[0][1]["data"]
+            self.assertIn("⏹️ [自动每日] [云·鸣潮] 账号【主号】已自动停止：当前无畅玩卡且无可用游戏时长，请补充时长后再试。", stop_text)
+            self.assertIn("🎫 畅玩卡：未开通 | ⏱️ 可用时长：0分钟", stop_text)
+            self.assertNotIn("任务开始执行", stop_text)
+            acc_after_stop = bindings.resolve_account("okww", "9001", "okww_9001_main")
+            assert acc_after_stop is not None
+            self.assertTrue(acc_after_stop.session_valid)
+            self.assertTrue(acc_after_stop.last_cloud_quota.get("exhausted"))
 
 
 if __name__ == "__main__":

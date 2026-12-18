@@ -26,6 +26,8 @@ from .schedules import (
     filter_allowed_tasks,
     is_task_allowed_for_game,
     is_task_config_field_hidden,
+    sanitize_task_config_field_schema,
+    sanitize_task_config_value,
 )
 from ..utils.sender import mask_user_id, sanitize_token
 
@@ -170,6 +172,7 @@ class UnifiedLoginSession:
     last_sms_sent_at: float = 0.0
     verify_fail_count: int = 0
     pin_fail_count: int = 0
+    last_cloud_quota: dict[str, Any] = field(default_factory=dict)
 
     @property
     def is_expired(self) -> bool:
@@ -648,6 +651,7 @@ class UnifiedLoginWebController:
         store: UnifiedLoginSessionStore | None = None,
         *,
         pin_store: CGMUserPinStore | Any | None = None,
+        bindings: CGMBindingStore | None = None,
         sms_cooldown_seconds: float = 60.0,
         max_sms_sends: int = 3,
         max_verify_failures: int = 5,
@@ -655,6 +659,7 @@ class UnifiedLoginWebController:
     ) -> None:
         self.store = store or CGM_LOGIN_STORE
         self.pin_store = pin_store if pin_store is not None else _InMemoryPinStore()
+        self.bindings = bindings
         self._sms_cooldown_seconds = max(0.0, float(sms_cooldown_seconds))
         self._max_sms_sends = max(1, int(max_sms_sends))
         self._max_verify_failures = max(1, int(max_verify_failures))
@@ -842,10 +847,41 @@ class UnifiedLoginWebController:
             }
         return None
 
-    def _complete_or_hold_login(self, auth_token: str, session: UnifiedLoginSession) -> dict[str, Any]:
+    def _extract_and_record_cloud_quota(
+        self,
+        session: UnifiedLoginSession,
+        data: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        raw_quota = data.get("cloud_quota")
+        if not isinstance(raw_quota, dict):
+            return None
+        quota = dict(raw_quota)
+        if quota.get("checked"):
+            session.last_cloud_quota = dict(quota)
+            if self.bindings is not None:
+                self.bindings.update_cloud_quota(
+                    session.game_id,
+                    session.user_id,
+                    session.account_tag,
+                    quota,
+                )
+        return quota
+
+    def _complete_or_hold_login(
+        self,
+        auth_token: str,
+        session: UnifiedLoginSession,
+        *,
+        cloud_quota: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        effective_quota = (
+            dict(cloud_quota)
+            if isinstance(cloud_quota, dict)
+            else (dict(session.last_cloud_quota) if session.last_cloud_quota.get("checked") else None)
+        )
         if session.require_chat_confirm:
             code = self.store.mark_pending_chat_confirm(auth_token)
-            return {
+            out: dict[str, Any] = {
                 "ok": True,
                 "done": False,
                 "logged_in": True,
@@ -855,8 +891,11 @@ class UnifiedLoginWebController:
                 "state": "logged_in",
                 "message": f"✅ 云游戏登录成功！请返回群聊发送「cg确认 {code}」完成绑定。",
             }
+            if effective_quota is not None:
+                out["cloud_quota"] = effective_quota
+            return out
         self.store.mark_done(auth_token)
-        return {
+        out = {
             "ok": True,
             "done": True,
             "logged_in": True,
@@ -865,6 +904,9 @@ class UnifiedLoginWebController:
             "state": "logged_in",
             "message": f"✅ {session.game_label} 登录成功！登录态已保存，本链接已失效，可关闭页面返回 QQ。",
         }
+        if effective_quota is not None:
+            out["cloud_quota"] = effective_quota
+        return out
 
     @staticmethod
     def _extract_step_data(resp: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
@@ -882,12 +924,13 @@ class UnifiedLoginWebController:
         allow_complete: bool = True,
     ) -> tuple[int, dict[str, Any]]:
         ok, msg, data = self._extract_step_data(resp)
+        cloud_quota = self._extract_and_record_cloud_quota(session, data)
         has_logged_in = "logged_in" in data
         logged_in = bool(data.get("logged_in", False))
         if has_logged_in and not logged_in:
             session.saw_not_logged_in = True
         if allow_complete and ok and logged_in and session.saw_not_logged_in:
-            return 200, self._complete_or_hold_login(auth_token, session)
+            return 200, self._complete_or_hold_login(auth_token, session, cloud_quota=cloud_quota)
 
         captcha_raw = data.get("captcha")
         captcha = (
@@ -918,6 +961,8 @@ class UnifiedLoginWebController:
         }
         if "qrcode_available" in data:
             out["qrcode_available"] = bool(data.get("qrcode_available"))
+        if cloud_quota is not None:
+            out["cloud_quota"] = cloud_quota
         return (200 if ok else 400), out
 
     async def get_status(
@@ -931,7 +976,7 @@ class UnifiedLoginWebController:
         if err is not None or session is None:
             return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
         if session.pending_chat_confirm:
-            return 200, {
+            pending_out: dict[str, Any] = {
                 "ok": True,
                 "done": False,
                 "logged_in": True,
@@ -941,6 +986,9 @@ class UnifiedLoginWebController:
                 "state": "logged_in",
                 "message": f"等待群聊确认：请在群聊发送「cg确认 {session.confirm_code}」完成绑定。",
             }
+            if session.last_cloud_quota.get("checked"):
+                pending_out["cloud_quota"] = dict(session.last_cloud_quota)
+            return 200, pending_out
         try:
             resp = await session.client.login_status(session.game_id)
         except CGMMaintenanceError as exc:
@@ -957,14 +1005,15 @@ class UnifiedLoginWebController:
             return 502, {"ok": False, "done": False, "logged_in": False, "message": exc.message}
 
         _ok, _msg, data = self._extract_step_data(resp)
+        cloud_quota = self._extract_and_record_cloud_quota(session, data)
         has_logged_in = "logged_in" in data
         logged_in = bool(data.get("logged_in", False))
         if has_logged_in and not logged_in:
             session.saw_not_logged_in = True
         if logged_in and (session.saw_not_logged_in or manual):
-            return 200, self._complete_or_hold_login(auth_token, session)
+            return 200, self._complete_or_hold_login(auth_token, session, cloud_quota=cloud_quota)
         if logged_in:
-            return 200, {
+            need_confirm_out: dict[str, Any] = {
                 "ok": True,
                 "done": False,
                 "logged_in": False,
@@ -972,6 +1021,9 @@ class UnifiedLoginWebController:
                 "state": str(data.get("state") or "logged_in"),
                 "message": "检测到历史登录态：若需换号请点「重新拉起登录弹窗」，若确认是本人账号请点「手动校验登录态」。",
             }
+            if cloud_quota is not None:
+                need_confirm_out["cloud_quota"] = cloud_quota
+            return 200, need_confirm_out
         return self._format_step_response(auth_token, session, resp, allow_complete=False)
 
     async def login_open(
@@ -1313,14 +1365,15 @@ class UnifiedLoginWebController:
         except CGMClientError as exc:
             return 502, {"ok": False, "logged_in": False, "message": exc.message}
         ok_top, msg, data = self._extract_step_data(resp)
+        cloud_quota = self._extract_and_record_cloud_quota(session, data)
         ok = ok_top and bool(data.get("ok", True))
         logged_in = bool(data.get("logged_in", False))
         if ok and logged_in:
-            return 200, self._complete_or_hold_login(auth_token, session)
+            return 200, self._complete_or_hold_login(auth_token, session, cloud_quota=cloud_quota)
         locked = self._record_verify_failure(auth_token, session)
         if locked is not None:
             return locked
-        return 400, {
+        err_out: dict[str, Any] = {
             "ok": False,
             "done": False,
             "logged_in": False,
@@ -1330,6 +1383,9 @@ class UnifiedLoginWebController:
             "error_message": str(data.get("error_message") or ""),
             "session_id": str(data.get("session_id") or session_id),
         }
+        if cloud_quota is not None:
+            err_out["cloud_quota"] = cloud_quota
+        return 400, err_out
 
 
 # ── Per-User Task Config Web Controller ──
@@ -1393,14 +1449,16 @@ def normalize_game_schema(
                 fkey = str(f.get("key") or "").strip()
                 if not fkey or is_task_config_field_hidden(fkey):
                     continue
-                f_copy = dict(f)
+                f_copy = sanitize_task_config_field_schema(gid, f)
                 if fkey in locked_fields:
                     f_copy["locked"] = True
                     f_copy["value"] = locked_fields[fkey]
                 fields_out.append(f_copy)
             raw_cfg_map = detail.get("config") if isinstance(detail.get("config"), dict) else {}
             cleaned_cfg_map = {
-                str(k): v for k, v in raw_cfg_map.items() if not is_task_config_field_hidden(str(k))
+                str(k): sanitize_task_config_value(gid, str(k), v)
+                for k, v in raw_cfg_map.items()
+                if not is_task_config_field_hidden(str(k))
             }
             normalized_configs[tid] = {
                 "mode": "fields",
@@ -1412,14 +1470,16 @@ def normalize_game_schema(
         else:
             raw_cfg = detail.get("config") if isinstance(detail.get("config"), dict) else {}
             cleaned_cfg = {
-                str(k): v for k, v in raw_cfg.items() if not is_task_config_field_hidden(str(k))
+                str(k): sanitize_task_config_value(gid, str(k), v)
+                for k, v in raw_cfg.items()
+                if not is_task_config_field_hidden(str(k))
             }
             normalized_configs[tid] = {
                 "mode": "json_kv",
                 "task_id": tid,
                 "section": str(detail.get("section") or ""),
                 "name": str(detail.get("name") or tid),
-                "fields": _infer_fields_from_dict(cleaned_cfg, locked_fields=locked_fields),
+                "fields": _infer_fields_from_dict(cleaned_cfg, locked_fields=locked_fields, game_id=gid),
                 "config": cleaned_cfg,
             }
 
@@ -1438,13 +1498,16 @@ def _infer_fields_from_dict(
     cfg: dict[str, Any],
     *,
     locked_fields: dict[str, Any] | None = None,
+    game_id: str = "",
 ) -> list[dict[str, Any]]:
     locked = locked_fields or {}
+    gid = str(game_id or "").strip().lower()
     fields: list[dict[str, Any]] = []
-    for key, val in cfg.items():
+    for key, raw_val in cfg.items():
         k = str(key)
         if is_task_config_field_hidden(k):
             continue
+        val = sanitize_task_config_value(gid, k, raw_val) if gid else raw_val
         if isinstance(val, bool):
             kind = "boolean"
         elif isinstance(val, int):
@@ -1457,17 +1520,18 @@ def _infer_fields_from_dict(
             kind = "json"
         else:
             kind = "text"
-        fields.append(
-            {
-                "key": k,
-                "label": k,
-                "kind": kind,
-                "value": locked[k] if k in locked else val,
-                "default": val,
-                "visible": True,
-                "locked": k in locked,
-            }
-        )
+        field_item: dict[str, Any] = {
+            "key": k,
+            "label": k,
+            "kind": kind,
+            "value": locked[k] if k in locked else val,
+            "default": val,
+            "visible": True,
+            "locked": k in locked,
+        }
+        if gid:
+            field_item = sanitize_task_config_field_schema(gid, field_item)
+        fields.append(field_item)
     return fields
 
 
@@ -1490,13 +1554,13 @@ def _filter_cached_schema(game_id: str, schema: dict[str, Any]) -> dict[str, Any
                 cfg_copy = dict(cfg)
                 if isinstance(cfg_copy.get("fields"), list):
                     cfg_copy["fields"] = [
-                        f
+                        sanitize_task_config_field_schema(gid, f)
                         for f in cfg_copy["fields"]
                         if isinstance(f, dict) and not is_task_config_field_hidden(str(f.get("key") or ""))
                     ]
                 if isinstance(cfg_copy.get("config"), dict):
                     cfg_copy["config"] = {
-                        str(k): v
+                        str(k): sanitize_task_config_value(gid, str(k), v)
                         for k, v in cfg_copy["config"].items()
                         if not is_task_config_field_hidden(str(k))
                     }

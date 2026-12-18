@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,7 @@ from .client import CGMClientError, CGMMaintenanceError, CloudGameManagerClient
 from .schedules import (
     DEFAULT_GAME_METADATA,
     CGMGameScheduleStore,
+    apply_required_task_config_defaults,
     filter_allowed_task_configs,
     filter_allowed_tasks,
 )
@@ -43,6 +45,74 @@ _EXECUTING_QUEUE_STATES = frozenset({"preparing", "running"})
 EXIT_MAINTENANCE = 20
 EXIT_LOGIN_REQUIRED = 21
 _MAX_COMPLETION_WARNING_LEN = 200
+DEFAULT_QUOTA_GRACE_SECONDS = 12.0
+
+
+def _format_minutes_zh(total_minutes: int) -> str:
+    mins = max(0, int(total_minutes))
+    hours, rem = divmod(mins, 60)
+    if hours > 0 and rem > 0:
+        return f"{hours}小时{rem}分钟"
+    if hours > 0:
+        return f"{hours}小时"
+    return f"{rem}分钟"
+
+
+def format_cloud_quota_summary(quota: dict[str, Any] | None) -> str:
+    """Format a checked cloud_quota dict into a concise pass + remaining playtime line."""
+    if not isinstance(quota, dict) or not quota.get("checked"):
+        return ""
+    parts: list[str] = []
+    pass_name = str(quota.get("pass_name") or "").strip() or "畅玩卡"
+    has_pass = quota.get("has_pass")
+    pass_days = quota.get("pass_days_left")
+    pass_expire = str(quota.get("pass_expire_text") or "").strip()
+    if has_pass is True:
+        if isinstance(pass_days, (int, float)) and not isinstance(pass_days, bool) and pass_days >= 0:
+            parts.append(f"🎫 {pass_name}：剩余 {int(pass_days)} 天")
+        elif pass_expire:
+            parts.append(f"🎫 {pass_name}：{pass_expire}")
+        else:
+            parts.append(f"🎫 {pass_name}：有效")
+    elif has_pass is False:
+        parts.append(f"🎫 {pass_name}：未开通")
+
+    rem_text = str(quota.get("remaining_text") or "").strip()
+    rem_min = quota.get("remaining_minutes")
+    if rem_text:
+        parts.append(f"⏱️ 可用时长：{rem_text}")
+    elif isinstance(rem_min, (int, float)) and not isinstance(rem_min, bool) and rem_min >= 0:
+        parts.append(f"⏱️ 可用时长：{_format_minutes_zh(int(rem_min))}")
+
+    return " | ".join(parts)
+
+
+def _extract_cloud_quota(task: dict[str, Any]) -> dict[str, Any] | None:
+    res = task.get("result")
+    if isinstance(res, dict) and isinstance(res.get("cloud_quota"), dict):
+        return dict(res["cloud_quota"])
+    top = task.get("cloud_quota")
+    if isinstance(top, dict):
+        return dict(top)
+    return None
+
+
+def _is_no_playtime_result(task: dict[str, Any]) -> bool:
+    res = task.get("result")
+    if isinstance(res, dict):
+        stop_reason = str(res.get("stop_reason") or "").strip().lower()
+        if stop_reason == "no_playtime":
+            return True
+        last_result = str(res.get("last_result") or "").strip().lower()
+        if last_result in ("no_playtime", "zero_duration"):
+            return True
+        quota = res.get("cloud_quota")
+        if isinstance(quota, dict) and quota.get("exhausted") is True:
+            return True
+    quota_top = task.get("cloud_quota")
+    if isinstance(quota_top, dict) and quota_top.get("exhausted") is True:
+        return True
+    return False
 
 
 def _is_login_required_result(task: dict[str, Any]) -> bool:
@@ -144,10 +214,12 @@ class CGMSessionManager:
         bindings: CGMBindingStore,
         schedules: CGMGameScheduleStore,
         login_store: UnifiedLoginSessionStore | None = None,
+        quota_grace_seconds: float = DEFAULT_QUOTA_GRACE_SECONDS,
     ) -> None:
         self.bindings = bindings
         self.schedules = schedules
         self.login_store = login_store or CGM_LOGIN_STORE
+        self.quota_grace_seconds = max(0.0, float(quota_grace_seconds))
         self._tracked: dict[str, TrackedCGMTask] = {}
         self._lock = asyncio.Lock()
 
@@ -161,15 +233,18 @@ class CGMSessionManager:
     ) -> tuple[str, dict[str, Any], str]:
         """Build CloudGameManager /api/queue/tasks payload including per-user task_config_overrides."""
         gid = game_id.strip().lower()
-        overrides = (
+        user_overrides = (
             enforce_locked_task_configs(gid, filter_allowed_task_configs(gid, account.task_configs))
             if (account is not None and account.task_configs)
             else {}
         )
+        overrides = deepcopy(user_overrides)
         extra = dict(account.extra_options) if (account is not None and account.extra_options) else {}
 
         if single_task_name:
             kind = "single_task"
+            overrides = apply_required_task_config_defaults(gid, [single_task_name], overrides)
+            overrides = enforce_locked_task_configs(gid, overrides)
             payload: dict[str, Any] = {
                 "task": single_task_name,
                 "exit_browser_after": True,
@@ -185,7 +260,10 @@ class CGMSessionManager:
             sanitized_user_tasks = (
                 filter_allowed_tasks(gid, account.tasks) if (account is not None and account.tasks) else []
             )
-            tasks_to_run = sanitized_user_tasks if sanitized_user_tasks else list(default_tasks)
+            allowed_defaults = filter_allowed_tasks(gid, default_tasks) or list(default_tasks)
+            tasks_to_run = sanitized_user_tasks if sanitized_user_tasks else allowed_defaults
+            overrides = apply_required_task_config_defaults(gid, tasks_to_run, overrides)
+            overrides = enforce_locked_task_configs(gid, overrides)
             payload = {
                 "tasks": tasks_to_run,
                 "exit_browser_after": True,
@@ -456,6 +534,7 @@ class CGMSessionManager:
 
         st_data = st_resp.get("data") if isinstance(st_resp.get("data"), dict) else {}
         initial_logged_in = bool(st_data.get("logged_in", False))
+        initial_quota = st_data.get("cloud_quota") if isinstance(st_data.get("cloud_quota"), dict) else None
 
         if allow_reuse_saved and initial_logged_in:
             self.bindings.bind_account(
@@ -466,6 +545,13 @@ class CGMSessionManager:
                 set_active=True,
                 session_valid=True,
             )
+            if initial_quota and initial_quota.get("checked"):
+                self.bindings.update_cloud_quota(
+                    gid,
+                    tracked.user_id,
+                    tracked.account_tag,
+                    initial_quota,
+                )
             with suppress(CGMClientError):
                 await client.complete_login_session(tracked.cgm_task_id, result={"reused": True})
             async with self._lock:
@@ -503,6 +589,8 @@ class CGMSessionManager:
             initial_logged_in=initial_logged_in,
         )
         tracked.login_token = login_sess.token
+        if initial_quota and initial_quota.get("checked"):
+            login_sess.last_cloud_quota = dict(initial_quota)
 
         login_url = f"{clean_base}{CGM_USER_ROUTE_PREFIX}/login/{login_sess.token}"
         payload = await build_login_link_message(
@@ -577,6 +665,15 @@ class CGMSessionManager:
                     with suppress(CGMClientError):
                         resp = await client.login_status(tracked.game_id)
                         data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+                        raw_quota = data.get("cloud_quota")
+                        if isinstance(raw_quota, dict) and raw_quota.get("checked"):
+                            login_sess.last_cloud_quota = dict(raw_quota)
+                            self.bindings.update_cloud_quota(
+                                tracked.game_id,
+                                tracked.user_id,
+                                tracked.account_tag,
+                                raw_quota,
+                            )
                         has_logged_in = "logged_in" in data
                         logged_in = bool(data.get("logged_in", False))
                         if has_logged_in and not logged_in:
@@ -611,6 +708,13 @@ class CGMSessionManager:
             set_active=True,
             session_valid=True,
         )
+        if login_sess.last_cloud_quota.get("checked"):
+            self.bindings.update_cloud_quota(
+                tracked.game_id,
+                tracked.user_id,
+                tracked.account_tag,
+                login_sess.last_cloud_quota,
+            )
         with suppress(CGMClientError):
             await client.complete_login_session(
                 tracked.cgm_task_id,
@@ -654,6 +758,13 @@ class CGMSessionManager:
             set_active=True,
             session_valid=True,
         )
+        if sess.last_cloud_quota.get("checked"):
+            self.bindings.update_cloud_quota(
+                sess.game_id,
+                sess.user_id,
+                sess.account_tag,
+                sess.last_cloud_quota,
+            )
         with suppress(CGMClientError):
             await sess.client.complete_login_session(
                 sess.cgm_task_id,
@@ -731,7 +842,8 @@ class CGMSessionManager:
         async with self._lock:
             self._tracked[cgm_task_id] = tracked
 
-        override_note = "（已应用你的个人专属配置）" if payload.get("task_config_overrides") else ""
+        has_user_overrides = bool(filter_allowed_task_configs(gid, account.task_configs))
+        override_note = "（已应用你的个人专属配置）" if has_user_overrides else ""
         return (
             f"🚀 已提交 [{sched.display_name}] {desc}{override_note}\n"
             f"账号：{account.alias} | 任务：{tracked.tasks_label} | 队列号：#{cgm_task_id}"
@@ -805,20 +917,42 @@ class CGMSessionManager:
             summaries.append(f"✅ {account.alias} -> #{cgm_task_id}")
         return summaries
 
-    async def _notify_task_started(self, tracked: TrackedCGMTask) -> None:
+    async def _notify_task_started(
+        self,
+        tracked: TrackedCGMTask,
+        *,
+        cloud_quota: dict[str, Any] | None = None,
+    ) -> None:
         """Send exactly one @user notice when the task leaves the queue and begins executing."""
         if tracked.start_notified:
             return
         tracked.start_notified = True
-        tracked.running_since = time.monotonic()
+        if tracked.running_since is None:
+            tracked.running_since = time.monotonic()
         auto_tag = "[自动每日] " if tracked.is_auto_daily else ""
+        lines = [
+            f"▶️ {auto_tag}[{tracked.game_label}] 账号【{tracked.alias}】任务开始执行",
+            f"任务：{tracked.tasks_label} | 队列号：#{tracked.cgm_task_id}",
+        ]
+        quota_line = format_cloud_quota_summary(cloud_quota)
+        if quota_line:
+            lines.append(quota_line)
         await send_at_user(
             tracked.send,
             tracked.user_id,
-            f"▶️ {auto_tag}[{tracked.game_label}] 账号【{tracked.alias}】任务开始执行\n"
-            f"任务：{tracked.tasks_label} | 队列号：#{tracked.cgm_task_id}",
+            "\n".join(lines),
             logger_tag=tracked.game_label,
         )
+
+    def _get_cached_cloud_quota(self, tracked: TrackedCGMTask) -> dict[str, Any] | None:
+        account = self.bindings.resolve_account(
+            tracked.game_id,
+            tracked.user_id,
+            tracked.account_tag,
+        )
+        if account is not None and account.last_cloud_quota.get("checked"):
+            return dict(account.last_cloud_quota)
+        return None
 
     async def _watch_execution_task(
         self,
@@ -826,8 +960,10 @@ class CGMSessionManager:
         tracked: TrackedCGMTask,
         *,
         poll_interval: float,
+        quota_grace_seconds: float | None = None,
     ) -> None:
         consecutive_errors = 0
+        grace_sec = self.quota_grace_seconds if quota_grace_seconds is None else max(0.0, float(quota_grace_seconds))
         try:
             while True:
                 await asyncio.sleep(max(2.0, poll_interval))
@@ -848,11 +984,37 @@ class CGMSessionManager:
                     continue
 
                 st = str(task.get("status") or "")
+                live_quota = _extract_cloud_quota(task)
+                has_checked_live = bool(live_quota and live_quota.get("checked"))
+                if has_checked_live and live_quota is not None:
+                    self.bindings.update_cloud_quota(
+                        tracked.game_id,
+                        tracked.user_id,
+                        tracked.account_tag,
+                        live_quota,
+                    )
+
                 if st in _EXECUTING_QUEUE_STATES:
-                    await self._notify_task_started(tracked)
+                    if tracked.running_since is None:
+                        tracked.running_since = time.monotonic()
+                    if not tracked.start_notified:
+                        if has_checked_live and live_quota is not None:
+                            if live_quota.get("exhausted") is True and (time.monotonic() - tracked.running_since) < grace_sec:
+                                continue
+                            await self._notify_task_started(tracked, cloud_quota=live_quota)
+                        elif (time.monotonic() - tracked.running_since) >= grace_sec:
+                            await self._notify_task_started(
+                                tracked,
+                                cloud_quota=self._get_cached_cloud_quota(tracked),
+                            )
                     continue
                 if st not in _TERMINAL_QUEUE_STATES:
                     continue
+
+                is_no_playtime = st == "failed" and _is_no_playtime_result(task)
+                if tracked.running_since is not None and not tracked.start_notified and not is_no_playtime:
+                    start_quota = live_quota if has_checked_live else self._get_cached_cloud_quota(tracked)
+                    await self._notify_task_started(tracked, cloud_quota=start_quota)
 
                 elapsed_sec = compute_task_elapsed(task, tracked)
                 elapsed = format_duration(elapsed_sec) if elapsed_sec is not None else "未知"
@@ -872,6 +1034,14 @@ class CGMSessionManager:
                         f"⏹️ {auto_tag}[{tracked.game_label}] 账号【{tracked.alias}】任务已取消"
                         f"（{task.get('error') or '已中止'}）。"
                     )
+                elif is_no_playtime:
+                    msg = (
+                        f"⏹️ {auto_tag}[{tracked.game_label}] 账号【{tracked.alias}】已自动停止："
+                        "当前无畅玩卡且无可用游戏时长，请补充时长后再试。"
+                    )
+                    quota_line = format_cloud_quota_summary(live_quota)
+                    if quota_line:
+                        msg += f"\n{quota_line}"
                 elif _is_login_required_result(task):
                     self.bindings.set_session_valid(
                         tracked.game_id,

@@ -63,6 +63,7 @@ class CGMBoundAccount:
     tasks: list[str] = field(default_factory=list)
     task_configs: dict[str, dict[str, Any]] = field(default_factory=dict)
     extra_options: dict[str, Any] = field(default_factory=dict)
+    last_cloud_quota: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, game_id: str, raw: dict[str, Any]) -> CGMBoundAccount | None:
@@ -79,11 +80,14 @@ class CGMBoundAccount:
         raw_order = raw.get("auto_daily_order", 0)
         auto_daily_order = int(raw_order) if isinstance(raw_order, int) else 0
         raw_tasks = raw.get("tasks")
-        tasks = (
-            filter_allowed_tasks(gid, [str(t).strip() for t in raw_tasks if str(t).strip()])
-            if isinstance(raw_tasks, list)
-            else []
-        )
+        if isinstance(raw_tasks, list):
+            cleaned_raw_tasks = [str(t).strip() for t in raw_tasks if str(t).strip()]
+            tasks = filter_allowed_tasks(gid, cleaned_raw_tasks)
+            if cleaned_raw_tasks and not tasks:
+                meta = DEFAULT_GAME_METADATA.get(gid) or {}
+                tasks = list(meta.get("default_tasks") or [])
+        else:
+            tasks = []
         raw_task_configs = raw.get("task_configs")
         task_configs: dict[str, dict[str, Any]] = {}
         if isinstance(raw_task_configs, dict):
@@ -93,6 +97,8 @@ class CGMBoundAccount:
         task_configs = filter_allowed_task_configs(gid, task_configs)
         raw_extra = raw.get("extra_options")
         extra_options = deepcopy(raw_extra) if isinstance(raw_extra, dict) else {}
+        raw_quota = raw.get("last_cloud_quota")
+        last_cloud_quota = deepcopy(raw_quota) if isinstance(raw_quota, dict) else {}
         return cls(
             game_id=gid,
             alias=alias,
@@ -105,6 +111,7 @@ class CGMBoundAccount:
             tasks=tasks,
             task_configs=enforce_locked_task_configs(gid, task_configs),
             extra_options=extra_options,
+            last_cloud_quota=last_cloud_quota,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -119,6 +126,9 @@ class CGMBindingStore:
         self._lock = threading.RLock()
         self._cache: dict[str, Any] | None = None
         self._cache_mtime_ns: int | None = None
+        self._sanitized_migrated: bool = False
+        if self.path.is_file():
+            self.migrate_sanitized_configs()
 
     @staticmethod
     def _empty_payload() -> dict[str, Any]:
@@ -129,7 +139,63 @@ class CGMBindingStore:
             "retired_tags": [],
         }
 
-    def _read_raw(self) -> dict[str, Any]:
+    def _sanitize_payload_locked(self, payload: dict[str, Any]) -> int:
+        """Sanitize all bound accounts in-place and return the count of modified accounts."""
+        migrated = 0
+        games = payload.get("games")
+        if not isinstance(games, dict):
+            return 0
+        for raw_gid, bucket in games.items():
+            gid = str(raw_gid or "").strip().lower()
+            if not gid or not isinstance(bucket, dict):
+                continue
+            users = bucket.get("users")
+            if not isinstance(users, dict):
+                continue
+            for uid, entry in list(users.items()):
+                if not isinstance(entry, dict):
+                    continue
+                raw_accounts = entry.get("accounts")
+                if not isinstance(raw_accounts, list):
+                    continue
+                user_changed = False
+                sanitized_accounts: list[CGMBoundAccount] = []
+                for item in raw_accounts:
+                    if not isinstance(item, dict):
+                        continue
+                    acc = CGMBoundAccount.from_dict(gid, item)
+                    if acc is None:
+                        continue
+                    raw_tasks = item.get("tasks") if isinstance(item.get("tasks"), list) else []
+                    raw_cfgs = item.get("task_configs") if isinstance(item.get("task_configs"), dict) else {}
+                    if raw_tasks != acc.tasks or raw_cfgs != acc.task_configs:
+                        user_changed = True
+                        migrated += 1
+                    sanitized_accounts.append(acc)
+                if user_changed:
+                    active_alias = str(entry.get("active_alias") or "").strip()
+                    aliases = {a.alias for a in sanitized_accounts}
+                    if active_alias not in aliases:
+                        active_alias = sanitized_accounts[0].alias if sanitized_accounts else ""
+                    users[uid] = {
+                        "active_alias": active_alias,
+                        "accounts": [a.to_dict() for a in sanitized_accounts],
+                    }
+        return migrated
+
+    def migrate_sanitized_configs(self) -> int:
+        """Persist sanitized tasks/task_configs (e.g. removing GardenTask & Check Weekly Garden) to disk."""
+        with self._lock:
+            if not self.path.is_file():
+                return 0
+            payload = self._read_raw(run_migration=False)
+            migrated = self._sanitize_payload_locked(payload)
+            self._sanitized_migrated = True
+            if migrated > 0:
+                self._write_raw(payload)
+            return migrated
+
+    def _read_raw(self, *, run_migration: bool = True) -> dict[str, Any]:
         if not self.path.is_file():
             self._cache = self._empty_payload()
             self._cache_mtime_ns = None
@@ -152,6 +218,12 @@ class CGMBindingStore:
             payload["tag_seq"] = 0
         if not isinstance(payload.get("retired_tags"), list):
             payload["retired_tags"] = []
+        if run_migration:
+            migrated = self._sanitize_payload_locked(payload)
+            self._sanitized_migrated = True
+            if migrated > 0:
+                self._write_raw(payload)
+                return deepcopy(payload)
         self._cache = deepcopy(payload)
         self._cache_mtime_ns = mtime_ns
         return payload
@@ -380,6 +452,7 @@ class CGMBindingStore:
                         tasks=list(existing.tasks),
                         task_configs=deepcopy(existing.task_configs),
                         extra_options=deepcopy(existing.extra_options),
+                        last_cloud_quota=deepcopy(existing.last_cloud_quota),
                     )
                     accounts[idx] = updated
                     break
@@ -495,7 +568,12 @@ class CGMBindingStore:
                     target.auto_daily_order = 0
 
             if tasks is not None:
-                target.tasks = filter_allowed_tasks(gid, [str(t).strip() for t in tasks if str(t).strip()])
+                cleaned_tasks = [str(t).strip() for t in tasks if str(t).strip()]
+                filtered_tasks = filter_allowed_tasks(gid, cleaned_tasks)
+                if cleaned_tasks and not filtered_tasks:
+                    meta = DEFAULT_GAME_METADATA.get(gid) or {}
+                    filtered_tasks = list(meta.get("default_tasks") or [])
+                target.tasks = filtered_tasks
 
             if task_configs is not None:
                 target.task_configs = enforce_locked_task_configs(
@@ -541,6 +619,35 @@ class CGMBindingStore:
                 target.tasks = []
                 target.task_configs = {}
                 target.extra_options = {}
+            users[uid] = {
+                "active_alias": active_alias,
+                "accounts": [acc.to_dict() for acc in accounts],
+            }
+            self._write_raw(payload)
+            return target
+
+    def update_cloud_quota(
+        self,
+        game_id: str,
+        user_id: str,
+        alias: str | None,
+        quota: dict[str, Any] | None,
+    ) -> CGMBoundAccount | None:
+        """Persist latest checked cloud-game pass/playtime quota snapshot for a bound account."""
+        if not isinstance(quota, dict) or not quota.get("checked"):
+            return None
+        gid = str(game_id or "").strip().lower()
+        uid = str(user_id)
+        with self._lock:
+            payload = self._read_raw()
+            users = self._game_users_locked(payload, gid)
+            accounts, active_alias = self._parse_user_entry(gid, users.get(uid))
+            target = self._resolve_in_accounts(accounts, active_alias, alias)
+            if target is None:
+                return None
+            saved_quota = deepcopy(quota)
+            saved_quota.setdefault("updated_at", _now_iso())
+            target.last_cloud_quota = saved_quota
             users[uid] = {
                 "active_alias": active_alias,
                 "accounts": [acc.to_dict() for acc in accounts],
@@ -645,6 +752,7 @@ class CGMBindingStore:
                                 "bound_at": acc.bound_at,
                                 "last_login_at": acc.last_login_at,
                                 "updated_at": acc.last_login_at or acc.bound_at,
+                                "last_cloud_quota": deepcopy(acc.last_cloud_quota),
                             }
                         )
             items.sort(key=lambda row: (row["game_id"], row["user_id"], row["alias"]))

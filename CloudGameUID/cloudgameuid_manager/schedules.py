@@ -102,7 +102,6 @@ PERSONAL_TASK_WHITELIST: dict[str, tuple[str, ...]] = {
         "DailyTask",
         "FarmEchoTask",
         "NightmareNestTask",
-        "GardenTask",
     ),
     "m7a": (
         "main",
@@ -150,11 +149,97 @@ HIDDEN_TASK_CONFIG_FIELDS: frozenset[str] = frozenset(
     }
 )
 
+# Per-game forbidden multi-selection/list options stripped from schemas, stored profiles, and runtime overrides.
+FORBIDDEN_TASK_CONFIG_OPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
+    "okww": {
+        "Additional Tasks to Run After Daily Task": ("Check Weekly Garden",),
+    },
+}
+
+# Per-game mandatory task_config_overrides defaults injected whenever the matching task executes,
+# ensuring upstream defaults (e.g. okww DailyTask's ['Check Weekly Garden']) are unconditionally overridden.
+REQUIRED_TASK_CONFIG_DEFAULTS: dict[str, dict[str, dict[str, Any]]] = {
+    "okww": {
+        "DailyTask": {
+            "Additional Tasks to Run After Daily Task": [],
+        },
+    },
+}
+
 
 def is_task_config_field_hidden(field_key: str) -> bool:
     """Return True if a task-config field key belongs to a game-internal auto-daily/scheduler option."""
     clean = str(field_key or "").strip().lower()
     return bool(clean) and clean in HIDDEN_TASK_CONFIG_FIELDS
+
+
+def get_forbidden_task_config_options(game_id: str, field_key: str) -> tuple[str, ...]:
+    """Return forbidden option values for a specific (game_id, field_key) pair."""
+    gid = str(game_id or "").strip().lower()
+    fkey = str(field_key or "").strip()
+    if not gid or not fkey:
+        return ()
+    game_map = FORBIDDEN_TASK_CONFIG_OPTIONS.get(gid)
+    if not game_map:
+        return ()
+    return tuple(game_map.get(fkey) or ())
+
+
+def _extract_option_value(opt: Any) -> str:
+    if isinstance(opt, dict):
+        val = opt.get("value")
+        if val is None:
+            val = opt.get("key")
+        return str(val if val is not None else "")
+    return str(opt)
+
+
+def sanitize_task_config_value(game_id: str, field_key: str, value: Any) -> Any:
+    """Strip forbidden multi-selection option values from a task config value."""
+    forbidden = get_forbidden_task_config_options(game_id, field_key)
+    if not forbidden:
+        return deepcopy(value)
+    forbidden_set = set(forbidden)
+    if isinstance(value, list):
+        return [deepcopy(item) for item in value if _extract_option_value(item) not in forbidden_set]
+    if isinstance(value, tuple):
+        return [deepcopy(item) for item in value if _extract_option_value(item) not in forbidden_set]
+    return deepcopy(value)
+
+
+def sanitize_task_config_field_schema(game_id: str, field_schema: dict[str, Any]) -> dict[str, Any]:
+    """Strip forbidden options from a normalized field schema's options, option_labels, default, and value."""
+    out = deepcopy(field_schema)
+    fkey = str(out.get("key") or "").strip()
+    forbidden = get_forbidden_task_config_options(game_id, fkey)
+    if not forbidden:
+        return out
+    forbidden_set = set(forbidden)
+
+    raw_options = out.get("options")
+    kept_indices: list[int] | None = None
+    if isinstance(raw_options, list):
+        kept_indices = [
+            idx
+            for idx, opt in enumerate(raw_options)
+            if _extract_option_value(opt) not in forbidden_set
+        ]
+        out["options"] = [raw_options[idx] for idx in kept_indices]
+
+    raw_labels = out.get("option_labels")
+    if isinstance(raw_labels, dict):
+        out["option_labels"] = {
+            k: v for k, v in raw_labels.items() if str(k) not in forbidden_set
+        }
+    elif isinstance(raw_labels, list) and kept_indices is not None and isinstance(raw_options, list):
+        if len(raw_labels) == len(raw_options):
+            out["option_labels"] = [raw_labels[idx] for idx in kept_indices]
+
+    if "default" in out and isinstance(out["default"], (list, tuple)):
+        out["default"] = sanitize_task_config_value(game_id, fkey, out["default"])
+    if "value" in out and isinstance(out["value"], (list, tuple)):
+        out["value"] = sanitize_task_config_value(game_id, fkey, out["value"])
+    return out
 
 
 def is_task_allowed_for_game(game_id: str, task_id: str) -> bool:
@@ -188,18 +273,44 @@ def filter_allowed_task_configs(
     game_id: str,
     task_configs: dict[str, dict[str, Any]] | None,
 ) -> dict[str, dict[str, Any]]:
-    """Keep only task_config override entries for whitelisted task IDs, stripping hidden scheduler keys."""
+    """Keep only task_config override entries for whitelisted task IDs, stripping hidden keys & forbidden options."""
+    gid = str(game_id or "").strip().lower()
     out: dict[str, dict[str, Any]] = {}
     for raw_tid, cfg in (task_configs or {}).items():
         tid = str(raw_tid or "").strip()
-        if tid and isinstance(cfg, dict) and is_task_allowed_for_game(game_id, tid):
+        if tid and isinstance(cfg, dict) and is_task_allowed_for_game(gid, tid):
             cleaned = {
-                str(k): deepcopy(v)
+                str(k): sanitize_task_config_value(gid, str(k), v)
                 for k, v in cfg.items()
                 if not is_task_config_field_hidden(str(k))
             }
             if cleaned or not cfg:
                 out[tid] = cleaned
+    return out
+
+
+def apply_required_task_config_defaults(
+    game_id: str,
+    tasks: list[str] | tuple[str, ...],
+    overrides: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Inject required per-game default overrides for active tasks while keeping all overrides sanitized."""
+    gid = str(game_id or "").strip().lower()
+    out = filter_allowed_task_configs(gid, overrides)
+    required_for_game = REQUIRED_TASK_CONFIG_DEFAULTS.get(gid) or {}
+    if not required_for_game:
+        return out
+    active_tasks = {str(t or "").strip() for t in (tasks or ()) if str(t or "").strip()}
+    for req_tid, req_fields in required_for_game.items():
+        if req_tid not in active_tasks:
+            continue
+        task_cfg = dict(out.get(req_tid) or {})
+        for fk, default_val in req_fields.items():
+            if fk not in task_cfg or task_cfg[fk] is None:
+                task_cfg[fk] = deepcopy(default_val)
+            else:
+                task_cfg[fk] = sanitize_task_config_value(gid, fk, task_cfg[fk])
+        out[req_tid] = task_cfg
     return out
 
 
