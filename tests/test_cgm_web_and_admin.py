@@ -415,12 +415,13 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             okww_state = next(g for g in state_body["games"] if g["game_id"] == "okww")
             self.assertEqual(okww_state["trigger"], "okww")
 
-            # Fetch OK-WW schema: strictly whitelisted to the 3 allowed tasks (GardenTask/TacetTask/MergeEchoTask stripped!)
+            # Fetch OK-WW schema: strictly whitelisted to the 4 allowed tasks (TacetTask/MergeEchoTask stripped, GardenTask allowed!)
             st_okww, okww_schema = await ctrl.get_game_schema(sess.token, "okww", refresh=True, cookie_val=cfg_claim)
             self.assertEqual(st_okww, 200)
             okww_ids = [t["id"] for t in okww_schema["schema"]["tasks"]]
-            self.assertEqual(okww_ids, ["DailyTask", "FarmEchoTask", "NightmareNestTask"])
-            self.assertNotIn("GardenTask", okww_ids)
+            self.assertEqual(okww_ids, ["DailyTask", "FarmEchoTask", "NightmareNestTask", "GardenTask"])
+            self.assertNotIn("TacetTask", okww_ids)
+            self.assertNotIn("MergeEchoTask", okww_ids)
             fields = okww_schema["schema"]["task_configs"]["DailyTask"]["fields"]
             exit_field = next(f for f in fields if f["key"] == "Exit After Task")
             self.assertTrue(exit_field["locked"])
@@ -739,8 +740,8 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
         cases = [
             (
                 "okww",
-                ["DailyTask", "FarmEchoTask", "NightmareNestTask"],
-                ["GardenTask", "TacetTask", "ForgeryTask", "SimulationTask", "CultivationTask", "MergeEchoTask", "GalGameTask"],
+                ["DailyTask", "FarmEchoTask", "NightmareNestTask", "GardenTask"],
+                ["TacetTask", "ForgeryTask", "SimulationTask", "CultivationTask", "MergeEchoTask", "GalGameTask"],
             ),
             (
                 "m7a",
@@ -823,7 +824,19 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                                                     "TacetTask": {"a": 1},
                                                     "GardenTask": {"b": 2},
                                                 },
-                                            }
+                                            },
+                                            {
+                                                "game_id": "okww",
+                                                "alias": "A2",
+                                                "account_tag": "okww_10001_a2",
+                                                "bound_at": "2026-01-01T00:00:00+08:00",
+                                                "last_login_at": "2026-01-01T00:00:00+08:00",
+                                                "session_valid": True,
+                                                "tasks": ["TacetTask", "MergeEchoTask"],
+                                                "task_configs": {
+                                                    "TacetTask": {"a": 1},
+                                                },
+                                            },
                                         ],
                                     }
                                 }
@@ -833,10 +846,15 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 encoding="utf-8",
             )
-            acc = self.bindings_mod.CGMBindingStore(p).resolve_account("okww", "10001", "A1")
+            store = self.bindings_mod.CGMBindingStore(p)
+            acc = store.resolve_account("okww", "10001", "A1")
             assert acc is not None
-            self.assertEqual(acc.tasks, ["DailyTask"])
-            self.assertEqual(list(acc.task_configs.keys()), [])
+            self.assertEqual(acc.tasks, ["GardenTask"])
+            self.assertEqual(list(acc.task_configs.keys()), ["GardenTask"])
+            acc2 = store.resolve_account("okww", "10001", "A2")
+            assert acc2 is not None
+            self.assertEqual(acc2.tasks, ["DailyTask"])
+            self.assertEqual(list(acc2.task_configs.keys()), [])
 
     async def test_admin_controller_hot_reschedule_and_legacy_deprecation_gating(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2031,17 +2049,19 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(body_check3["done"])
             self.assertTrue(body_check3["logged_in"])
 
-    async def test_okww_garden_removal_schema_sanitization_and_disk_migration(self) -> None:
+    async def test_okww_garden_reenabled_schema_labels_save_and_disk_persistence(self) -> None:
         self.assertEqual(
             self.schedules_mod.PERSONAL_TASK_WHITELIST["okww"],
-            ("DailyTask", "FarmEchoTask", "NightmareNestTask"),
+            ("DailyTask", "FarmEchoTask", "NightmareNestTask", "GardenTask"),
         )
-        self.assertFalse(self.schedules_mod.is_task_allowed_for_game("okww", "GardenTask"))
+        self.assertTrue(self.schedules_mod.is_task_allowed_for_game("okww", "GardenTask"))
+        self.assertEqual(self.schedules_mod.DEFAULT_GAME_METADATA["okww"]["default_tasks"], ["DailyTask"])
+        self.assertEqual(self.user_web_mod.resolve_task_key_alias("okww", "自动周常乐园"), "GardenTask")
 
-        # 1) normalize_game_schema strips Check Weekly Garden from fields (options/option_labels/default/value) & config
+        # 1) normalize_game_schema preserves GardenTask (with Chinese fallback label) and Check Weekly Garden
         raw_tasks = [
             {"class_name": "DailyTask", "name": "每日任务"},
-            {"class_name": "GardenTask", "name": "周常乐园"},
+            {"class_name": "GardenTask", "name": "GardenTask"},
             {"class_name": "FarmEchoTask", "name": "刷声骸"},
         ]
         raw_configs = {
@@ -2050,16 +2070,12 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 "fields": [
                     {
                         "key": "Additional Tasks to Run After Daily Task",
-                        "label": "日常后附加任务",
+                        "label": "Additional Tasks to Run After Daily Task",
                         "kind": "multi_selection",
                         "options": [
-                            {"value": "Check Weekly Garden", "label": "检测每周乐园"},
+                            {"value": "Check Weekly Garden", "label": "Check Weekly Garden"},
                             {"value": "Auto Farm all Nightmare Nest", "label": "自动刷噩梦巢穴"},
                         ],
-                        "option_labels": {
-                            "Check Weekly Garden": "检测每周乐园",
-                            "Auto Farm all Nightmare Nest": "自动刷噩梦巢穴",
-                        },
                         "default": ["Check Weekly Garden"],
                         "value": ["Check Weekly Garden", "Auto Farm all Nightmare Nest"],
                     }
@@ -2069,33 +2085,47 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 },
             },
             "GardenTask": {
-                "name": "周常乐园",
+                "name": "GardenTask",
                 "config": {"Enable": True},
             },
         }
         schema = self.user_web_mod.normalize_game_schema("okww", raw_tasks, raw_configs)
-        self.assertEqual([t["id"] for t in schema["tasks"]], ["DailyTask", "FarmEchoTask"])
-        self.assertNotIn("GardenTask", schema["task_configs"])
-        add_field = schema["task_configs"]["DailyTask"]["fields"][0]
-        self.assertEqual(add_field["options"], ["Auto Farm all Nightmare Nest"])
-        self.assertEqual(add_field["option_labels"], {"Auto Farm all Nightmare Nest": "自动刷噩梦巢穴"})
-        self.assertEqual(add_field["default"], [])
-        self.assertEqual(add_field["value"], ["Auto Farm all Nightmare Nest"])
-        self.assertEqual(schema["task_configs"]["DailyTask"]["config"]["Additional Tasks to Run After Daily Task"], [])
+        self.assertEqual([t["id"] for t in schema["tasks"]], ["DailyTask", "GardenTask", "FarmEchoTask"])
+        garden_task_entry = next(t for t in schema["tasks"] if t["id"] == "GardenTask")
+        self.assertEqual(garden_task_entry["name"], "自动周常乐园")
+        self.assertIn("GardenTask", schema["task_configs"])
+        self.assertEqual(schema["task_configs"]["GardenTask"]["name"], "自动周常乐园")
 
-        # Also verify json_kv mode (_infer_fields_from_dict) and _filter_cached_schema strip forbidden options
+        add_field = schema["task_configs"]["DailyTask"]["fields"][0]
+        self.assertEqual(add_field["label"], "每日任务后运行的附加任务")
+        self.assertEqual(add_field["options"], ["Check Weekly Garden", "Auto Farm all Nightmare Nest"])
+        self.assertEqual(
+            add_field["option_labels"],
+            {
+                "Check Weekly Garden": "检测每周乐园",
+                "Auto Farm all Nightmare Nest": "自动刷噩梦巢穴",
+            },
+        )
+        self.assertEqual(add_field["default"], ["Check Weekly Garden"])
+        self.assertEqual(add_field["value"], ["Check Weekly Garden", "Auto Farm all Nightmare Nest"])
+        self.assertEqual(
+            schema["task_configs"]["DailyTask"]["config"]["Additional Tasks to Run After Daily Task"],
+            ["Check Weekly Garden"],
+        )
+
+        # Also verify json_kv mode (_infer_fields_from_dict) and _filter_cached_schema preserve GardenTask & Check Weekly Garden
         kv_schema = self.user_web_mod.normalize_game_schema(
             "okww",
             [{"id": "DailyTask", "name": "每日"}],
             {"DailyTask": {"config": {"Additional Tasks to Run After Daily Task": ["Check Weekly Garden", "Other"]}}},
         )
         kv_field = kv_schema["task_configs"]["DailyTask"]["fields"][0]
-        self.assertEqual(kv_field["value"], ["Other"])
-        self.assertEqual(kv_field["default"], ["Other"])
+        self.assertEqual(kv_field["value"], ["Check Weekly Garden", "Other"])
+        self.assertEqual(kv_field["default"], ["Check Weekly Garden", "Other"])
 
-        stale_cached = {
+        cached = {
             "game_id": "okww",
-            "tasks": [{"id": "DailyTask", "name": "每日"}, {"id": "GardenTask", "name": "乐园"}],
+            "tasks": [{"id": "DailyTask", "name": "每日"}, {"id": "GardenTask", "name": "GardenTask"}],
             "task_configs": {
                 "GardenTask": {"mode": "fields", "fields": [], "config": {}},
                 "DailyTask": {
@@ -2113,17 +2143,27 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 },
             },
         }
-        filtered_cache = self.user_web_mod._filter_cached_schema("okww", stale_cached)
-        self.assertEqual([t["id"] for t in filtered_cache["tasks"]], ["DailyTask"])
-        self.assertNotIn("GardenTask", filtered_cache["task_configs"])
+        filtered_cache = self.user_web_mod._filter_cached_schema("okww", cached)
+        self.assertEqual([t["id"] for t in filtered_cache["tasks"]], ["DailyTask", "GardenTask"])
+        self.assertEqual(filtered_cache["tasks"][1]["name"], "自动周常乐园")
+        self.assertIn("GardenTask", filtered_cache["task_configs"])
         cf = filtered_cache["task_configs"]["DailyTask"]["fields"][0]
-        self.assertEqual(cf["options"], ["Auto Farm all Nightmare Nest"])
-        self.assertEqual(cf["option_labels"], {"Auto Farm all Nightmare Nest": "自动刷噩梦巢穴"})
-        self.assertEqual(cf["default"], [])
-        self.assertEqual(cf["value"], [])
-        self.assertEqual(filtered_cache["task_configs"]["DailyTask"]["config"]["Additional Tasks to Run After Daily Task"], [])
+        self.assertEqual(cf["options"], ["Check Weekly Garden", "Auto Farm all Nightmare Nest"])
+        self.assertEqual(
+            cf["option_labels"],
+            {
+                "Check Weekly Garden": "检测每周乐园",
+                "Auto Farm all Nightmare Nest": "自动刷噩梦巢穴",
+            },
+        )
+        self.assertEqual(cf["default"], ["Check Weekly Garden"])
+        self.assertEqual(cf["value"], ["Check Weekly Garden"])
+        self.assertEqual(
+            filtered_cache["task_configs"]["DailyTask"]["config"]["Additional Tasks to Run After Daily Task"],
+            ["Check Weekly Garden"],
+        )
 
-        # 2) Disk migration immediately strips GardenTask + Check Weekly Garden on load/init
+        # 2) Disk load/migration preserves GardenTask + Check Weekly Garden while still stripping disallowed tasks
         with tempfile.TemporaryDirectory() as tmp:
             bpath = Path(tmp) / "cgm_bindings.json"
             bpath.write_text(
@@ -2142,9 +2182,10 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                                                 "bound_at": "2026-01-01T00:00:00+08:00",
                                                 "last_login_at": "2026-01-01T00:00:00+08:00",
                                                 "session_valid": True,
-                                                "tasks": ["GardenTask"],
+                                                "tasks": ["GardenTask", "TacetTask"],
                                                 "task_configs": {
                                                     "GardenTask": {"Enable": True},
+                                                    "TacetTask": {"a": 1},
                                                     "DailyTask": {
                                                         "Additional Tasks to Run After Daily Task": [
                                                             "Check Weekly Garden",
@@ -2179,26 +2220,31 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             )
             store = self.bindings_mod.CGMBindingStore(bpath)
             raw_after = bpath.read_text(encoding="utf-8")
-            self.assertNotIn("GardenTask", raw_after)
-            self.assertNotIn("Check Weekly Garden", raw_after)
+            self.assertIn("GardenTask", raw_after)
+            self.assertIn("Check Weekly Garden", raw_after)
+            self.assertNotIn("TacetTask", raw_after)
 
             a1 = store.resolve_account("okww", "10001", "A1")
             a2 = store.resolve_account("okww", "10001", "A2")
             assert a1 is not None and a2 is not None
-            self.assertEqual(a1.tasks, ["DailyTask"])
+            self.assertEqual(a1.tasks, ["GardenTask"])
+            self.assertEqual(a1.task_configs["GardenTask"], {"Enable": True})
             self.assertEqual(
                 a1.task_configs["DailyTask"]["Additional Tasks to Run After Daily Task"],
-                ["Auto Farm all Nightmare Nest"],
+                ["Check Weekly Garden", "Auto Farm all Nightmare Nest"],
             )
-            self.assertEqual(a2.tasks, ["DailyTask"])
-            self.assertEqual(a2.task_configs["DailyTask"]["Additional Tasks to Run After Daily Task"], [])
+            self.assertEqual(a2.tasks, ["DailyTask", "GardenTask"])
+            self.assertEqual(
+                a2.task_configs["DailyTask"]["Additional Tasks to Run After Daily Task"],
+                ["Check Weekly Garden"],
+            )
 
-            # update_task_profile also sanitizes GardenTask & Check Weekly Garden
+            # update_task_profile saves GardenTask & Check Weekly Garden cleanly to disk
             updated, code = store.update_task_profile(
                 "okww",
                 "10001",
                 "A2",
-                tasks=["GardenTask"],
+                tasks=["DailyTask", "GardenTask"],
                 task_configs={
                     "GardenTask": {"x": 1},
                     "DailyTask": {"Additional Tasks to Run After Daily Task": ["Check Weekly Garden"]},
@@ -2206,9 +2252,19 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(code, "ok")
             assert updated is not None
-            self.assertEqual(updated.tasks, ["DailyTask"])
-            self.assertNotIn("GardenTask", updated.task_configs)
-            self.assertEqual(updated.task_configs["DailyTask"]["Additional Tasks to Run After Daily Task"], [])
+            self.assertEqual(updated.tasks, ["DailyTask", "GardenTask"])
+            self.assertEqual(updated.task_configs["GardenTask"], {"x": 1})
+            self.assertEqual(
+                updated.task_configs["DailyTask"]["Additional Tasks to Run After Daily Task"],
+                ["Check Weekly Garden"],
+            )
+            reloaded = self.bindings_mod.CGMBindingStore(bpath).resolve_account("okww", "10001", "A2")
+            assert reloaded is not None
+            self.assertEqual(reloaded.tasks, ["DailyTask", "GardenTask"])
+            self.assertEqual(
+                reloaded.task_configs["DailyTask"]["Additional Tasks to Run After Daily Task"],
+                ["Check Weekly Garden"],
+            )
 
     async def test_login_status_forwards_cloud_quota_persists_last_cloud_quota_and_template_zero_innerhtml(self) -> None:
         quota_payload = {

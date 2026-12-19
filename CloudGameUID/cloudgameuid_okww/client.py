@@ -53,9 +53,13 @@ EXIT_LOGIN_REQUIRED = 20
 LOCKED_EXIT_AFTER_TASK_KEY = "Exit After Task"
 DAILY_TASK_ID = "DailyTask"
 DAILY_ADDITIONAL_TASKS_KEY = "Additional Tasks to Run After Daily Task"
+DAILY_CHECK_WEEKLY_GARDEN = "Check Weekly Garden"
 DAILY_AUTO_FARM_NIGHTMARE_NEST = "Auto Farm all Nightmare Nest"
-_UPSTREAM_DAILY_ADDITIONAL_TASKS_DEFAULT = ["Check Weekly Garden"]
-DEFAULT_DAILY_ADDITIONAL_TASKS: list[str] = [DAILY_AUTO_FARM_NIGHTMARE_NEST]
+_UPSTREAM_DAILY_ADDITIONAL_TASKS_DEFAULT = [DAILY_CHECK_WEEKLY_GARDEN]
+DEFAULT_DAILY_ADDITIONAL_TASKS: list[str] = [
+    DAILY_CHECK_WEEKLY_GARDEN,
+    DAILY_AUTO_FARM_NIGHTMARE_NEST,
+]
 LOCKED_TASK_FIELD_KEYS: frozenset[str] = frozenset({LOCKED_EXIT_AFTER_TASK_KEY})
 
 
@@ -875,8 +879,8 @@ class OKWWClient:
         """Enforce CloudGameUID OK-WW task policy:
         - `Exit After Task` is always enabled and locked on tasks that expose it.
         - `DailyTask` defaults `Additional Tasks to Run After Daily Task` to
-          `["Auto Farm all Nightmare Nest"]` unless explicitly customized via Bot
-          (or forced on reset).
+          `["Check Weekly Garden", "Auto Farm all Nightmare Nest"]` unless
+          explicitly customized via Bot (or forced on reset).
         """
         current = detail if isinstance(detail, dict) else await self.get_task_config(task_id)
         cls_name = str(current.get("class_name") or task_id).strip()

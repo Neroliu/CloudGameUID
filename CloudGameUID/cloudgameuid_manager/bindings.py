@@ -184,7 +184,7 @@ class CGMBindingStore:
         return migrated
 
     def migrate_sanitized_configs(self) -> int:
-        """Persist sanitized tasks/task_configs (e.g. removing GardenTask & Check Weekly Garden) to disk."""
+        """Persist sanitized tasks/task_configs (e.g. stripping disallowed tasks & hidden fields) to disk."""
         with self._lock:
             if not self.path.is_file():
                 return 0

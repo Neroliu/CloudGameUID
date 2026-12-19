@@ -332,7 +332,6 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
                         "DailyTask": {
                             "Use Stamina": False,
                             "Exit After Task": True,
-                            "Additional Tasks to Run After Daily Task": [],
                         }
                     },
                 )
@@ -1094,48 +1093,54 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(cap_res["success"])
         self.assertEqual(cap_res["data"]["captcha"]["type"], "slider")
 
-    def test_okww_build_task_payload_always_disables_weekly_garden(self) -> None:
+    def test_okww_build_task_payload_preserves_weekly_garden_and_garden_task(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
             schedules = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json")
             mgr = self.session_mod.CGMSessionManager(bindings=bindings, schedules=schedules)
 
-            # 1) Empty user overrides still explicitly override Additional Tasks to []
+            # 1) Empty user overrides do NOT force Additional Tasks to [] (upstream okww defaults preserved)
             acc_empty = bindings.bind_account("okww", "1001", "主号", "okww_1001_main", session_valid=True)
             kind, payload, _ = mgr.build_task_payload("okww", acc_empty, default_tasks=["DailyTask"])
             self.assertEqual(kind, "run_tasks")
             self.assertEqual(payload["tasks"], ["DailyTask"])
-            self.assertEqual(
-                payload["task_config_overrides"],
-                {"DailyTask": {"Additional Tasks to Run After Daily Task": []}},
-            )
+            self.assertNotIn("task_config_overrides", payload)
 
-            # 2) single_task DailyTask with account=None also forces []
+            # 2) single_task DailyTask with account=None also does NOT inject forced [] override
             kind_s, payload_s, _ = mgr.build_task_payload(
                 "okww", None, default_tasks=["DailyTask"], single_task_name="DailyTask"
             )
             self.assertEqual(kind_s, "single_task")
-            self.assertEqual(
-                payload_s["task_config_overrides"],
-                {"DailyTask": {"Additional Tasks to Run After Daily Task": []}},
-            )
+            self.assertNotIn("task_config_overrides", payload_s)
 
-            # 3) User override containing Check Weekly Garden keeps other items and strips Check Weekly Garden
+            # 3) User override containing Check Weekly Garden preserves Check Weekly Garden alongside other items
+            acc_empty.tasks = ["DailyTask", "GardenTask"]
             acc_empty.task_configs = {
                 "DailyTask": {
                     "Additional Tasks to Run After Daily Task": [
                         "Check Weekly Garden",
                         "Auto Farm all Nightmare Nest",
                     ]
-                }
+                },
+                "GardenTask": {"Enable": True},
             }
             _, payload_keep, _ = mgr.build_task_payload("okww", acc_empty, default_tasks=["DailyTask"])
+            self.assertEqual(payload_keep["tasks"], ["DailyTask", "GardenTask"])
             self.assertEqual(
                 payload_keep["task_config_overrides"]["DailyTask"]["Additional Tasks to Run After Daily Task"],
-                ["Auto Farm all Nightmare Nest"],
+                ["Check Weekly Garden", "Auto Farm all Nightmare Nest"],
             )
+            self.assertEqual(payload_keep["task_config_overrides"]["GardenTask"], {"Enable": True})
 
-            # 4) Non-DailyTask single task does not inject DailyTask override; non-okww games unaffected
+            # 4) Single-task Chinese alias 自动周常乐园 resolves to GardenTask and forwards GardenTask overrides
+            kind_g, payload_g, _ = mgr.build_task_payload(
+                "okww", acc_empty, default_tasks=["DailyTask"], single_task_name="自动周常乐园"
+            )
+            self.assertEqual(kind_g, "single_task")
+            self.assertEqual(payload_g["task"], "GardenTask")
+            self.assertEqual(payload_g["task_config_overrides"], {"GardenTask": {"Enable": True}})
+
+            # 5) Non-DailyTask single task and non-okww games unaffected
             acc_clean = bindings.bind_account("okww", "1002", "小号", "okww_1002_alt", session_valid=True)
             _, payload_echo, _ = mgr.build_task_payload(
                 "okww", acc_clean, default_tasks=["DailyTask"], single_task_name="FarmEchoTask"
@@ -1382,7 +1387,7 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload_ci["task"], "AnomalyPilgrimage")
             self.assertEqual(payload_ci["task_config_overrides"], payload_zh["task_config_overrides"])
 
-            # 3) okww Chinese alias "每日任务" resolves to "DailyTask" and enforces required defaults
+            # 3) okww Chinese aliases "每日任务" / "自动周常乐园" resolve to canonical keys without stripping weekly garden
             okww_acc = bindings.bind_account("okww", "7771", "鸣潮主号", "okww_7771_main", session_valid=True)
             _, okww_payload, _ = mgr.build_task_payload(
                 "okww",
@@ -1391,10 +1396,14 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
                 single_task_name="每日任务",
             )
             self.assertEqual(okww_payload["task"], "DailyTask")
-            self.assertEqual(
-                okww_payload["task_config_overrides"],
-                {"DailyTask": {"Additional Tasks to Run After Daily Task": []}},
+            self.assertNotIn("task_config_overrides", okww_payload)
+            _, garden_payload, _ = mgr.build_task_payload(
+                "okww",
+                okww_acc,
+                default_tasks=["DailyTask"],
+                single_task_name="自动周常乐园",
             )
+            self.assertEqual(garden_payload["task"], "GardenTask")
 
             # 4) start_task with live catalog resolves non-fallback Chinese task names too
             submitted: list[dict[str, Any]] = []

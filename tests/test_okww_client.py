@@ -210,14 +210,17 @@ class OKWWClientTests(unittest.IsolatedAsyncioTestCase):
             return _FakeResponse(404, {"success": False})
 
         client, _ = self._make_client(handler)
-        # Fresh DailyTask automatically enforces Exit After Task=True + Auto Farm all Nightmare Nest
+        # Fresh DailyTask automatically enforces Exit After Task=True while preserving Check Weekly Garden + Auto Farm all Nightmare Nest
         enforced = await client.ensure_task_config_policy("DailyTask")
         self.assertEqual(enforced["name"], "📅 每日任务")
         self.assertEqual(
             put_patches[0],
             {
                 "Exit After Task": True,
-                "Additional Tasks to Run After Daily Task": ["Auto Farm all Nightmare Nest"],
+                "Additional Tasks to Run After Daily Task": [
+                    "Check Weekly Garden",
+                    "Auto Farm all Nightmare Nest",
+                ],
             },
         )
 
@@ -225,20 +228,23 @@ class OKWWClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(self.mod.OKWWClientError):
             await client.update_task_config("DailyTask", {"Exit After Task": False})
 
-        # Resetting DailyTask restores Auto Farm all Nightmare Nest + locked Exit After Task=True
+        # Resetting DailyTask restores Check Weekly Garden + Auto Farm all Nightmare Nest + locked Exit After Task=True
         reset_msg, reset_data = await client.reset_task_config("DailyTask")
         self.assertIn("已重置", reset_msg)
         self.assertEqual(
             put_patches[-1],
             {
                 "Exit After Task": True,
-                "Additional Tasks to Run After Daily Task": ["Auto Farm all Nightmare Nest"],
+                "Additional Tasks to Run After Daily Task": [
+                    "Check Weekly Garden",
+                    "Auto Farm all Nightmare Nest",
+                ],
             },
         )
         self.assertTrue(reset_data["fields"][1]["value"])
 
         # Even if Exit After Task was ALREADY True while Additional Tasks was still upstream default,
-        # ensure_task_config_policy upgrades Additional Tasks to Auto Farm all Nightmare Nest unless customized
+        # ensure_task_config_policy preserves Check Weekly Garden alongside Auto Farm all Nightmare Nest unless customized
         put_patches.clear()
         already_exit_true_detail = {
             "class_name": "DailyTask",
@@ -265,7 +271,14 @@ class OKWWClientTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             put_patches,
-            [{"Additional Tasks to Run After Daily Task": ["Auto Farm all Nightmare Nest"]}],
+            [
+                {
+                    "Additional Tasks to Run After Daily Task": [
+                        "Check Weekly Garden",
+                        "Auto Farm all Nightmare Nest",
+                    ]
+                }
+            ],
         )
 
         # Once explicitly customized via Bot, upstream/custom choice is preserved

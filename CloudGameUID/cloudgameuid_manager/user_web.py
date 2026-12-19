@@ -1398,6 +1398,7 @@ _FALLBACK_TASK_LABELS_ZH: dict[str, str] = {
     "ActivityRewardTask": "活动奖励",
     "FarmEchoTask": "刷声骸",
     "NightmareNestTask": "噩梦巢穴",
+    "GardenTask": "自动周常乐园",
     "one_dragon": "一条龙",
     "claim_daily_rewards": "领取每日奖励",
 }
@@ -1414,6 +1415,7 @@ _FALLBACK_FIELD_LABELS_ZH: dict[str, str] = {
     "enable": "启用",
     "Enable": "启用",
     "Use Stamina": "清理体力",
+    "Additional Tasks to Run After Daily Task": "每日任务后运行的附加任务",
     "Check Monthly Card": "检查月卡弹窗",
     "Monthly Card Time": "月卡弹窗时间(小时)",
     "EnabledTasks": "一条龙启用项目",
@@ -1435,6 +1437,8 @@ _FALLBACK_OPTION_LABELS_ZH: dict[str, str] = {
     "auto": "自动",
     "disabled": "禁用",
     "DefaultRenderDevice": "默认输出设备",
+    "Check Weekly Garden": "检测每周乐园",
+    "Auto Farm all Nightmare Nest": "自动刷所有梦魇巢穴",
 }
 
 _KIND_ALIAS_MAP: dict[str, str] = {
@@ -1742,7 +1746,7 @@ def _normalize_field_options(
             elif parallel_labels is not None and idx < len(parallel_labels) and parallel_labels[idx]:
                 if val_key not in labels_map or labels_map[val_key] == val_key:
                     labels_map[val_key] = parallel_labels[idx]
-            elif val_key not in labels_map and val_key in _FALLBACK_OPTION_LABELS_ZH:
+            if (val_key not in labels_map or labels_map[val_key] == val_key) and val_key in _FALLBACK_OPTION_LABELS_ZH:
                 labels_map[val_key] = _FALLBACK_OPTION_LABELS_ZH[val_key]
 
     return options_out, labels_map

@@ -102,6 +102,7 @@ PERSONAL_TASK_WHITELIST: dict[str, tuple[str, ...]] = {
         "DailyTask",
         "FarmEchoTask",
         "NightmareNestTask",
+        "GardenTask",
     ),
     "m7a": (
         "main",
@@ -150,21 +151,10 @@ HIDDEN_TASK_CONFIG_FIELDS: frozenset[str] = frozenset(
 )
 
 # Per-game forbidden multi-selection/list options stripped from schemas, stored profiles, and runtime overrides.
-FORBIDDEN_TASK_CONFIG_OPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
-    "okww": {
-        "Additional Tasks to Run After Daily Task": ("Check Weekly Garden",),
-    },
-}
+FORBIDDEN_TASK_CONFIG_OPTIONS: dict[str, dict[str, tuple[str, ...]]] = {}
 
-# Per-game mandatory task_config_overrides defaults injected whenever the matching task executes,
-# ensuring upstream defaults (e.g. okww DailyTask's ['Check Weekly Garden']) are unconditionally overridden.
-REQUIRED_TASK_CONFIG_DEFAULTS: dict[str, dict[str, dict[str, Any]]] = {
-    "okww": {
-        "DailyTask": {
-            "Additional Tasks to Run After Daily Task": [],
-        },
-    },
-}
+# Per-game mandatory task_config_overrides defaults injected whenever the matching task executes.
+REQUIRED_TASK_CONFIG_DEFAULTS: dict[str, dict[str, dict[str, Any]]] = {}
 
 
 def is_task_config_field_hidden(field_key: str) -> bool:

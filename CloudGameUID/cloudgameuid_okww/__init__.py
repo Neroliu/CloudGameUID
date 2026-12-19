@@ -1160,7 +1160,7 @@ async def _handle_task_config_action(
             _BINDING_STORE.set_daily_additional_customized(False)
         tname = str(updated.get("name") or updated.get("class_name") or task_id)
         extra = (
-            "（已保持默认附加自动刷所有梦魇巢穴、任务完成后退出已锁定开启）"
+            "（已保持默认附加检测每周乐园、自动刷所有梦魇巢穴，任务完成后退出已锁定开启）"
             if task_id == DAILY_TASK_ID
             else "（任务完成后退出已锁定开启）"
         )
