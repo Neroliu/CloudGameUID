@@ -54,7 +54,7 @@ DEFAULT_GAME_METADATA: dict[str, dict[str, Any]] = {
         "auto_daily_minute": 0,
         "task_timeout_minutes": 30,
         "default_tasks": ["DailyRoutineTask"],
-        "login_modes": ["wanmei_sms", "phone_sms", "captcha"],
+        "login_modes": ["wanmei_sms"],
         "locked_task_fields": {"Exit After Task": True},
     },
     "bgi": {

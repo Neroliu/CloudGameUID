@@ -1974,7 +1974,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(submit_payloads[-1]["auto_start"])
             self.assertIsNone(store.get(sess.token))
 
-            # 5) Template sanity: WanmeiCaptcha UI + slider range + zero innerHTML
+            # 5) Template sanity: WanmeiCaptcha UI + slider range + zero innerHTML + no global $ shadowing
             tpl = (ROOT / "CloudGameUID" / "cloudgameuid_manager" / "templates" / "unified_login.html").read_text(
                 encoding="utf-8"
             )
@@ -1984,6 +1984,93 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("captchaSliderRange", tpl)
             self.assertIn("https://cstatic.games.wanmei.com/", tpl)
             self.assertIn("qrcode_available", tpl)
+            self.assertNotRegex(tpl, r"\b(?:const|let|var)\s+\$\b")
+            self.assertNotIn("切换「📱 手机验证码」", tpl)
+            self.assertNotIn("切换至「📱 手机验证码」", tpl)
+
+    async def test_oknte_wanmei_only_mode_blocks_phone_sms_and_captcha_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pin_store = self.pins_mod.CGMUserPinStore(Path(tmp) / "pins.json")
+            store = self.user_web_mod.UnifiedLoginSessionStore()
+            calls: list[tuple[str, str]] = []
+            status_state = {"logged_in": True}
+
+            def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+                _ = body, params, headers
+                calls.append((method, path))
+                if path.endswith("/login/status"):
+                    return _FakeResponse(
+                        200,
+                        {"success": True, "data": {"ok": True, "logged_in": status_state["logged_in"]}},
+                    )
+                if path.endswith("/login/wanmei/prepare"):
+                    return _FakeResponse(
+                        200,
+                        {
+                            "success": True,
+                            "data": {
+                                "ok": True,
+                                "session_id": "wm_only_1",
+                                "app_id": "20047",
+                                "cap_ticket": "tk_only_1",
+                                "area_codes": [{"areaCodeId": 1, "areaName": "中国大陆", "areaCode": "86"}],
+                            },
+                        },
+                    )
+                return _FakeResponse(200, {"success": True, "data": {"ok": True}})
+
+            client = self.client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
+            ctrl = self.user_web_mod.UnifiedLoginWebController(store, pin_store=pin_store)
+            oknte_modes = list(self.schedules_mod.DEFAULT_GAME_METADATA["oknte"]["login_modes"])
+            self.assertEqual(oknte_modes, ["wanmei_sms"])
+            # Ensure other games keep their existing login_modes intact
+            self.assertIn("phone_sms", self.schedules_mod.DEFAULT_GAME_METADATA["okww"]["login_modes"])
+            self.assertIn("phone_sms", self.schedules_mod.DEFAULT_GAME_METADATA["m7a"]["login_modes"])
+            self.assertIn("phone_sms", self.schedules_mod.DEFAULT_GAME_METADATA["okef"]["login_modes"])
+            self.assertIn("qrcode", self.schedules_mod.DEFAULT_GAME_METADATA["bgi"]["login_modes"])
+
+            sess = store.create(
+                game_id="oknte",
+                game_label="异环 (OK-NTE)",
+                user_id="889901",
+                alias="异环测试",
+                account_tag="oknte_889901_main",
+                cgm_task_id="t_nte_only",
+                client=client,
+                login_modes=oknte_modes,
+                source_is_group=False,
+                initial_logged_in=True,
+            )
+            st_pin, _, claim = ctrl.verify_pin(sess.token, "1234", cookie_val=None)
+            self.assertEqual(st_pin, 200)
+            assert claim is not None
+
+            # Disallowed phone/sms/captcha routes return 400 without calling upstream
+            for coro in (
+                ctrl.login_phone(sess.token, "13800138000", cookie_val=claim),
+                ctrl.login_code_send(sess.token, cookie_val=claim),
+                ctrl.login_code_input(sess.token, "123456", cookie_val=claim),
+                ctrl.login_submit(sess.token, cookie_val=claim),
+                ctrl.login_captcha(sess.token, cookie_val=claim),
+                ctrl.login_captcha_interact(sess.token, "slide", {"distance_ratio": 0.5}, cookie_val=claim),
+            ):
+                code, body = await coro
+                self.assertEqual(code, 400)
+                self.assertFalse(body["ok"])
+            cap_img_code, _, _ = await ctrl.login_captcha_image(sess.token, cookie_val=claim)
+            self.assertEqual(cap_img_code, 400)
+            self.assertEqual(calls, [])
+
+            # Historical logged-in prompt should not mention hidden "重新拉起登录弹窗" button
+            st_hist, body_hist = await ctrl.get_status(sess.token, manual=False, cookie_val=claim)
+            self.assertEqual(st_hist, 200)
+            self.assertEqual(body_hist["stage"], "need_confirm")
+            self.assertNotIn("重新拉起登录弹窗", body_hist["message"])
+
+            # Allowed wanmei/prepare works normally
+            st_prep, body_prep = await ctrl.login_wanmei_prepare(sess.token, cookie_val=claim)
+            self.assertEqual(st_prep, 200)
+            self.assertTrue(body_prep["ok"])
 
     async def test_okef_partial_qr_response_never_flips_saw_not_logged_in(self) -> None:
         status_state = {"logged_in": True}

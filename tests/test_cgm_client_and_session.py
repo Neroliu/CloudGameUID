@@ -965,7 +965,7 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_oknte_wanmei_sms_client_and_400_payload_unwrap(self) -> None:
         self.assertEqual(
             self.schedules_mod.DEFAULT_GAME_METADATA["oknte"]["login_modes"],
-            ["wanmei_sms", "phone_sms", "captcha"],
+            ["wanmei_sms"],
         )
         calls: list[tuple[str, str, Any]] = []
         fail_flags = {"sms": False, "submit": False}
@@ -1477,6 +1477,61 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
                 },
             )
             self.assertEqual(submitted[1]["payload"]["task"], "AnomalyHunter")
+
+    async def test_oknte_start_web_login_skips_browser_login_open(self) -> None:
+        called_paths: list[str] = []
+
+        def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+            _ = method, body, params, headers
+            called_paths.append(path)
+            if path == "/api/queue/tasks" and method == "POST":
+                return _FakeResponse(
+                    202,
+                    {"success": True, "data": {"task": {"task_id": "t_nte_login_1", "status": "running"}, "position": 1}},
+                )
+            if path == "/api/queue/tasks/t_nte_login_1":
+                return _FakeResponse(200, {"success": True, "data": {"task_id": "t_nte_login_1", "status": "running"}})
+            if path.endswith("/api/cloudgame/start"):
+                return _FakeResponse(200, {"success": True, "data": {"ok": True}})
+            if path.endswith("/api/cloudgame/login/status"):
+                return _FakeResponse(200, {"success": True, "data": {"ok": True, "logged_in": False}})
+            if path.endswith("/api/cloudgame/login/open"):
+                return _FakeResponse(200, {"success": True, "data": {"ok": True}})
+            return _FakeResponse(200, {"success": True, "data": {"ok": True}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "bindings.json")
+            schedules = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "schedules.json")
+            login_store = self.user_web_mod.UnifiedLoginSessionStore()
+            mgr = self.session_mod.CGMSessionManager(
+                bindings=bindings,
+                schedules=schedules,
+                login_store=login_store,
+            )
+            client = self.client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
+
+            async def _noop_send(msg: Any) -> None:
+                _ = msg
+
+            try:
+                reply = await mgr.start_web_login(
+                    client,
+                    game_id="oknte",
+                    user_id="991122",
+                    requested_alias=None,
+                    send=_noop_send,
+                    cmd_prefix="oknte",
+                    public_base_url="https://bot.example.com",
+                    login_ttl=120.0,
+                    is_group=False,
+                    poll_interval=60.0,
+                )
+                self.assertIn("https://bot.example.com/api/cloudgameuid/u/login/", str(reply))
+                self.assertTrue(any(p.endswith("/api/cloudgame/start") for p in called_paths))
+                self.assertTrue(any(p.endswith("/api/cloudgame/login/status") for p in called_paths))
+                self.assertFalse(any(p.endswith("/api/cloudgame/login/open") for p in called_paths))
+            finally:
+                await mgr.shutdown()
 
 
 if __name__ == "__main__":

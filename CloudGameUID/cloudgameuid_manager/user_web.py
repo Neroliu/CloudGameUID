@@ -916,6 +916,20 @@ class UnifiedLoginWebController:
         data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
         return ok, msg, data
 
+    @staticmethod
+    def _require_login_mode(
+        session: UnifiedLoginSession,
+        allowed_modes: tuple[str, ...],
+    ) -> tuple[int, dict[str, Any]] | None:
+        if any(mode in session.login_modes for mode in allowed_modes):
+            return None
+        return 400, {
+            "ok": False,
+            "done": False,
+            "logged_in": False,
+            "message": "当前游戏不支持该登录方式，请使用页面提供的登录方式。",
+        }
+
     def _format_step_response(
         self,
         auth_token: str,
@@ -1014,13 +1028,19 @@ class UnifiedLoginWebController:
         if logged_in and (session.saw_not_logged_in or manual):
             return 200, self._complete_or_hold_login(auth_token, session, cloud_quota=cloud_quota)
         if logged_in:
+            wanmei_only = set(session.login_modes) == {"wanmei_sms"}
+            need_confirm_msg = (
+                "检测到历史登录态：若需换号请直接在下方重新完成完美验证登录，若确认是本人账号请点「手动校验登录态」。"
+                if wanmei_only
+                else "检测到历史登录态：若需换号请点「重新拉起登录弹窗」，若确认是本人账号请点「手动校验登录态」。"
+            )
             need_confirm_out: dict[str, Any] = {
                 "ok": True,
                 "done": False,
                 "logged_in": False,
                 "stage": "need_confirm",
                 "state": str(data.get("state") or "logged_in"),
-                "message": "检测到历史登录态：若需换号请点「重新拉起登录弹窗」，若确认是本人账号请点「手动校验登录态」。",
+                "message": need_confirm_msg,
             }
             if cloud_quota is not None:
                 need_confirm_out["cloud_quota"] = cloud_quota
@@ -1061,6 +1081,9 @@ class UnifiedLoginWebController:
         session, err = self._require_ready_session(auth_token, cookie_val)
         if err is not None or session is None:
             return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
+        mode_err = self._require_login_mode(session, ("phone_sms", "password"))
+        if mode_err is not None:
+            return mode_err
         try:
             resp = await session.client.login_phone(session.game_id, phone, agree=agree)
         except CGMClientError as exc:
@@ -1092,6 +1115,9 @@ class UnifiedLoginWebController:
         session, err = self._require_ready_session(auth_token, cookie_val)
         if err is not None or session is None:
             return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
+        mode_err = self._require_login_mode(session, ("phone_sms",))
+        if mode_err is not None:
+            return mode_err
         limited = self._check_sms_rate_limit(session)
         if limited is not None:
             return limited
@@ -1111,6 +1137,9 @@ class UnifiedLoginWebController:
         session, err = self._require_ready_session(auth_token, cookie_val)
         if err is not None or session is None:
             return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
+        mode_err = self._require_login_mode(session, ("phone_sms",))
+        if mode_err is not None:
+            return mode_err
         try:
             resp = await session.client.login_code_input(session.game_id, code)
         except CGMClientError as exc:
@@ -1126,6 +1155,9 @@ class UnifiedLoginWebController:
         session, err = self._require_ready_session(auth_token, cookie_val)
         if err is not None or session is None:
             return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
+        mode_err = self._require_login_mode(session, ("phone_sms", "password"))
+        if mode_err is not None:
+            return mode_err
         try:
             resp = await session.client.login_submit(session.game_id, account_tag=session.account_tag)
         except CGMClientError as exc:
@@ -1201,6 +1233,9 @@ class UnifiedLoginWebController:
         session, err = self._require_ready_session(auth_token, cookie_val)
         if err is not None or session is None:
             return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
+        mode_err = self._require_login_mode(session, ("captcha",))
+        if mode_err is not None:
+            return mode_err
         try:
             resp = await session.client.login_captcha(session.game_id)
         except CGMClientError as exc:
@@ -1216,6 +1251,10 @@ class UnifiedLoginWebController:
         session, err = self._require_ready_session(auth_token, cookie_val)
         if err is not None or session is None:
             code, payload = err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
+            return code, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json"
+        mode_err = self._require_login_mode(session, ("captcha",))
+        if mode_err is not None:
+            code, payload = mode_err
             return code, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json"
         try:
             img, media = await session.client.login_captcha_image(session.game_id)
@@ -1237,6 +1276,9 @@ class UnifiedLoginWebController:
         session, err = self._require_ready_session(auth_token, cookie_val)
         if err is not None or session is None:
             return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
+        mode_err = self._require_login_mode(session, ("captcha",))
+        if mode_err is not None:
+            return mode_err
         if str(action or "").strip().lower() not in {"drag", "slide", "clicks", "click", "refresh"}:
             return 400, {"ok": False, "message": "仅支持 drag / slide / clicks / click / refresh 人机验证交互"}
         safe_wait, valid = _clamp_wait_after(wait_after)

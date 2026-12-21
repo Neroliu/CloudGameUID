@@ -609,7 +609,7 @@ class CGMSessionManager:
                 return None
             return msg
 
-        if not initial_logged_in:
+        if not initial_logged_in and set(login_modes) != {"wanmei_sms"}:
             with suppress(CGMClientError):
                 await client.login_open(
                     gid,
