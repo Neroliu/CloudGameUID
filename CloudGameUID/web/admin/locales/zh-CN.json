@@ -66,7 +66,22 @@
     "uninstall": "卸载",
     "empty": "暂无可用游戏项目",
     "needConnect": "请先配置并连接 CloudGameManager",
-    "confirmUninstall": "确认卸载 {game} 吗？（保留用户数据目录）"
+    "confirmUninstall": "确认卸载 {game} 吗？（保留用户数据目录）",
+    "transportLabel": "云游戏传输模式",
+    "transportBrowser": "浏览器模式 (browser)",
+    "transportNative": "原生协议模式 (native · 低内存)",
+    "transportBrowserShort": "浏览器模式",
+    "transportNativeShort": "原生协议",
+    "saveTransport": "保存传输模式",
+    "savingTransport": "保存中...",
+    "transportUnsaved": "待保存",
+    "transportSaved": "已保存 {game} 的传输模式 ({mode})",
+    "transportSaveFailed": "保存传输模式失败",
+    "transportHint": "安装或切换为原生协议模式后，云游戏推流将优先走 cgm-webrtc 侧车；若游戏正在运行且无活动任务，保存后将自动重启生效。",
+    "sidecarRunning": "原生侧车: 运行中",
+    "sidecarReady": "原生侧车: 可用",
+    "sidecarUnavailable": "原生侧车: 未就绪",
+    "sidecarUnavailableWarn": "当前 CloudGameManager 未检测到 cgm-webrtc 原生侧车，切换为原生协议后执行任务时可能无法使用原生协议或将回退至浏览器模式。"
   },
   "sched": {
     "title": "单游戏每日执行时间与超时配置",
@@ -102,6 +117,7 @@
   "table": {
     "game": "游戏",
     "status": "后端状态",
+    "transport": "传输模式",
     "dailyTime": "每日执行时间",
     "timeout": "超时(分)",
     "trigger": "触发词",

@@ -66,7 +66,22 @@
     "uninstall": "Uninstall",
     "empty": "No catalog entries found",
     "needConnect": "Connect to CloudGameManager first",
-    "confirmUninstall": "Uninstall {game}? (User data will be kept)"
+    "confirmUninstall": "Uninstall {game}? (User data will be kept)",
+    "transportLabel": "Cloud Transport Mode",
+    "transportBrowser": "Browser Mode (browser)",
+    "transportNative": "Native Protocol Mode (native · low RAM)",
+    "transportBrowserShort": "Browser",
+    "transportNativeShort": "Native",
+    "saveTransport": "Save Transport Mode",
+    "savingTransport": "Saving...",
+    "transportUnsaved": "Unsaved",
+    "transportSaved": "Saved transport mode for {game} ({mode})",
+    "transportSaveFailed": "Failed to save transport mode",
+    "transportHint": "In native mode, cloud streaming uses the cgm-webrtc sidecar; if the game is running and idle, saving automatically restarts the worker.",
+    "sidecarRunning": "Native Sidecar: Running",
+    "sidecarReady": "Native Sidecar: Ready",
+    "sidecarUnavailable": "Native Sidecar: Unavailable",
+    "sidecarUnavailableWarn": "CloudGameManager did not detect the cgm-webrtc native sidecar; tasks may fail to use native mode or fall back to browser mode."
   },
   "sched": {
     "title": "Per-Game Daily Schedule & Timeout",
@@ -102,6 +117,7 @@
   "table": {
     "game": "Game",
     "status": "Backend Status",
+    "transport": "Transport",
     "dailyTime": "Daily Time",
     "timeout": "Timeout (min)",
     "trigger": "Trigger",

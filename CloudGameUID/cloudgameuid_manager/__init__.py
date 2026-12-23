@@ -55,8 +55,10 @@ from ..utils.sender import (
     build_command_regex,
     is_bot_owner,
     make_session_sender,
-    make_subscribe_sender,
     mask_user_id,
+    migrate_auto_daily_subscribe,
+    resolve_auto_daily_subscribe_sender,
+    upsert_auto_daily_subscribe,
 )
 
 try:
@@ -68,12 +70,6 @@ _BINDING_STORE = CGMBindingStore(CGM_BINDINGS_PATH)
 _SCHEDULE_STORE = CGMGameScheduleStore(CGM_SCHEDULES_PATH)
 _SCHEMA_CACHE = CGMSchemaCacheStore(CGM_SCHEMA_CACHE_PATH, ttl_seconds=300.0)
 _PIN_STORE = CGMUserPinStore(CGM_PINS_PATH)
-_SESSION_MANAGER = CGMSessionManager(
-    bindings=_BINDING_STORE,
-    schedules=_SCHEDULE_STORE,
-    login_store=CGM_LOGIN_STORE,
-    schema_cache=_SCHEMA_CACHE,
-)
 
 _AUTO_DAILY_SUB_PREFIX = "[云游戏CGM自动每日]"
 _GAME_DAILY_LOCKS: dict[str, asyncio.Lock] = {}
@@ -95,32 +91,37 @@ def _job_id_for_game(game_id: str) -> str:
     return f"cloudgameuid_cgm_daily_{game_id.strip().lower()}"
 
 
-async def _register_auto_daily_subscribe(ev: Event, game_id: str, account: CGMBoundAccount) -> None:
-    sub_name = _auto_daily_sub_name(game_id, account.account_tag)
-    try:
-        existing = await gs_subscribe.get_subscribe(sub_name, uid=account.account_tag)
-        if existing:
-            await Subscribe.update_data_by_data(
-                {"task_name": sub_name, "uid": account.account_tag},
-                {
-                    "user_id": ev.user_id,
-                    "bot_id": ev.bot_id,
-                    "group_id": ev.group_id,
-                    "bot_self_id": ev.bot_self_id,
-                    "user_type": ev.user_type,
-                    "WS_BOT_ID": getattr(ev, "WS_BOT_ID", None),
-                },
-            )
-        else:
-            await gs_subscribe.add_subscribe(
-                "single",
-                sub_name,
-                ev,
-                extra_message=f"{game_id}:{account.alias}",
-                uid=account.account_tag,
-            )
-    except Exception as exc:
-        logger.warning(f"[CloudGameManager] 保存自动每日推送订阅失败({game_id}/{account.account_tag}): {exc}")
+async def _register_auto_daily_subscribe(ev: Event, game_id: str, account: CGMBoundAccount) -> str:
+    gid = game_id.strip().lower()
+    sub_name = _auto_daily_sub_name(gid, account.account_tag)
+    return await upsert_auto_daily_subscribe(
+        ev,
+        sub_name=sub_name,
+        uid=account.account_tag,
+        extra_message=f"{gid}:{account.alias}",
+        gs_subscribe=gs_subscribe,
+        subscribe_model=Subscribe,
+        logger_tag=f"CloudGameManager/{gid}",
+    )
+
+
+async def _migrate_auto_daily_subscribe(
+    game_id: str,
+    _user_id: str,
+    old_tag: str,
+    account: CGMBoundAccount,
+) -> bool:
+    gid = game_id.strip().lower()
+    return await migrate_auto_daily_subscribe(
+        old_sub_name=_auto_daily_sub_name(gid, old_tag),
+        old_uid=old_tag,
+        new_sub_name=_auto_daily_sub_name(gid, account.account_tag),
+        new_uid=account.account_tag,
+        extra_message=f"{gid}:{account.alias}",
+        gs_subscribe=gs_subscribe,
+        subscribe_model=Subscribe,
+        logger_tag=f"CloudGameManager/{gid}",
+    )
 
 
 async def _remove_auto_daily_subscribe(ev: Event | None, game_id: str, account: CGMBoundAccount, user_id: str = "") -> None:
@@ -132,15 +133,28 @@ async def _remove_auto_daily_subscribe(ev: Event | None, game_id: str, account: 
             await Subscribe.delete_row(user_id=str(user_id), task_name=sub_name, uid=account.account_tag)
 
 
-async def _resolve_auto_daily_sender(game_id: str, _user_id: str, account: CGMBoundAccount) -> SendFunc | None:
-    sub_name = _auto_daily_sub_name(game_id, account.account_tag)
-    try:
-        subs = await gs_subscribe.get_subscribe(sub_name, uid=account.account_tag)
-        if subs:
-            return make_subscribe_sender(subs[0])
-    except Exception as exc:
-        logger.warning(f"[CloudGameManager] 读取自动每日推送订阅失败({game_id}/{account.account_tag}): {exc}")
-    return None
+async def _resolve_auto_daily_sender(game_id: str, user_id: str, account: CGMBoundAccount) -> SendFunc | None:
+    gid = game_id.strip().lower()
+    sub_name = _auto_daily_sub_name(gid, account.account_tag)
+    return await resolve_auto_daily_subscribe_sender(
+        sub_name=sub_name,
+        uid=account.account_tag,
+        user_id=user_id,
+        game_task_prefix=f"{_AUTO_DAILY_SUB_PREFIX}[{gid}]",
+        gs_subscribe=gs_subscribe,
+        subscribe_model=Subscribe,
+        logger_tag=f"CloudGameManager/{gid}",
+        account_alias=account.alias,
+    )
+
+
+_SESSION_MANAGER = CGMSessionManager(
+    bindings=_BINDING_STORE,
+    schedules=_SCHEDULE_STORE,
+    login_store=CGM_LOGIN_STORE,
+    schema_cache=_SCHEMA_CACHE,
+    on_account_tag_rotated=_migrate_auto_daily_subscribe,
+)
 
 
 async def run_scheduled_auto_daily_for_game(game_id: str) -> list[str]:
@@ -545,9 +559,10 @@ async def handle_game_command(bot: Bot, ev: Event, game_id: str, action: str, re
         if status_code == "session_invalid":
             await bot.send(f"⚠️ 账号【{acc.alias}】登录态已失效，请先发送 {cmd}重新登录 {acc.alias}。")
             return
-        await _register_auto_daily_subscribe(ev, gid, acc)
+        push_target = await _register_auto_daily_subscribe(ev, gid, acc)
         await bot.send(
-            f"✅ 已开启 [{sched.display_name}] 账号【{acc.alias}】的自动每日（每天 {sched.auto_daily_time} 入队执行）。"
+            f"✅ 已开启 [{sched.display_name}] 账号【{acc.alias}】的自动每日"
+            f"（每天 {sched.auto_daily_time} 入队执行，推送位置：{push_target}）。"
         )
         return
 

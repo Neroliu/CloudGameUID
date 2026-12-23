@@ -34,9 +34,10 @@ from ..utils.sender import (
     build_command_regex,
     is_bot_owner,
     make_session_sender,
-    make_subscribe_sender,
     mask_user_id,
+    resolve_auto_daily_subscribe_sender,
     sanitize_token,
+    upsert_auto_daily_subscribe,
 )
 
 sv_sra = SV("云游戏SRA助手", priority=5)
@@ -396,32 +397,17 @@ def _format_help(cmd: str) -> str:
     )
 
 
-async def _register_auto_daily_subscribe(ev: Event, account: BoundAccount) -> None:
+async def _register_auto_daily_subscribe(ev: Event, account: BoundAccount) -> str:
     sub_name = _auto_daily_sub_name(account.config_name)
-    try:
-        existing = await gs_subscribe.get_subscribe(sub_name, uid=account.config_name)
-        if existing:
-            await Subscribe.update_data_by_data(
-                {"task_name": sub_name, "uid": account.config_name},
-                {
-                    "user_id": ev.user_id,
-                    "bot_id": ev.bot_id,
-                    "group_id": ev.group_id,
-                    "bot_self_id": ev.bot_self_id,
-                    "user_type": ev.user_type,
-                    "WS_BOT_ID": getattr(ev, "WS_BOT_ID", None),
-                },
-            )
-        else:
-            await gs_subscribe.add_subscribe(
-                "single",
-                sub_name,
-                ev,
-                extra_message=account.alias,
-                uid=account.config_name,
-            )
-    except Exception as exc:
-        logger.warning(f"[SRA] 保存自动每日推送订阅失败({account.config_name}): {exc}")
+    return await upsert_auto_daily_subscribe(
+        ev,
+        sub_name=sub_name,
+        uid=account.config_name,
+        extra_message=account.alias,
+        gs_subscribe=gs_subscribe,
+        subscribe_model=Subscribe,
+        logger_tag="SRA",
+    )
 
 
 async def _remove_auto_daily_subscribe(ev: Event, account: BoundAccount) -> None:
@@ -441,15 +427,18 @@ async def _remove_auto_daily_subscribe_for_owner(owner_user_id: str, account: Bo
         )
 
 
-async def _resolve_auto_daily_sender(_user_id: str, account: BoundAccount) -> SendFunc | None:
+async def _resolve_auto_daily_sender(user_id: str, account: BoundAccount) -> SendFunc | None:
     sub_name = _auto_daily_sub_name(account.config_name)
-    try:
-        subs = await gs_subscribe.get_subscribe(sub_name, uid=account.config_name)
-        if subs:
-            return make_subscribe_sender(subs[0])
-    except Exception as exc:
-        logger.warning(f"[SRA] 读取自动每日推送订阅失败({account.config_name}): {exc}")
-    return None
+    return await resolve_auto_daily_subscribe_sender(
+        sub_name=sub_name,
+        uid=account.config_name,
+        user_id=user_id,
+        game_task_prefix=_AUTO_DAILY_SUB_PREFIX,
+        gs_subscribe=gs_subscribe,
+        subscribe_model=Subscribe,
+        logger_tag="SRA",
+        account_alias=account.alias,
+    )
 
 
 _SRA_AUTO_DAILY_JOB_ID = "cloudgameuid_sra_auto_daily"
@@ -983,7 +972,7 @@ async def _handle_runtime_action(
         if target is None:
             await bot.send("❌ 开启自动每日失败，请稍后重试。")
             return
-        await _register_auto_daily_subscribe(ev, target)
+        push_target = await _register_auto_daily_subscribe(ev, target)
         hour, minute = sync_sra_auto_daily_schedule()
         pos = next(
             (
@@ -998,6 +987,7 @@ async def _handle_runtime_action(
         await bot.send(
             f"✅ 已为账号【{target.alias}】开启 SRA 自动每日！\n"
             f"⏰ 入队时间：每天 {hour:02d}:{minute:02d}（当前 SRA 排队第 {pos} 位，按全局共享队列执行）\n"
+            f"📬 推送位置：{push_target}\n"
             f"关闭请发送：{cmd}关闭自动每日{target.alias}"
         )
         return

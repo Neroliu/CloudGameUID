@@ -42,6 +42,16 @@ DeleteSubscriptionsCallback = Callable[..., Awaitable[int]]
 
 AUTO_DAILY_SUB_PREFIX = "[云游戏CGM自动每日]"
 _AUTO_DAILY_SUB_RE = re.compile(r"^\[云游戏CGM自动每日\]\[([^\]]+)\](.*)$")
+VALID_TRANSPORT_MODES = ("browser", "native")
+
+
+def _normalize_transport_mode(value: Any) -> str:
+    cleaned = str(value or "").strip().lower()
+    if cleaned not in VALID_TRANSPORT_MODES:
+        raise ValueError(
+            f"不支持的云游戏传输模式 '{value}'，仅支持 browser（浏览器模式）或 native（原生协议模式）"
+        )
+    return cleaned
 
 
 async def _default_list_auto_daily_subscriptions() -> list[dict[str, Any]]:
@@ -218,6 +228,7 @@ class CGMAdminController:
         error_msg = ""
         manager_version = ""
         manager_update: dict[str, Any] | None = None
+        native_status: dict[str, Any] | None = None
 
         if conn["server_url"]:
             try:
@@ -231,6 +242,10 @@ class CGMAdminController:
                     manager_update = await client.get_manager_update_status()
                 except CGMClientError:
                     manager_update = None
+                try:
+                    native_status = await client.get_native_status()
+                except CGMClientError:
+                    native_status = None
             except CGMClientError as exc:
                 error_msg = exc.message
 
@@ -245,6 +260,7 @@ class CGMAdminController:
             "connected": connected,
             "manager_version": manager_version,
             "manager_update": manager_update,
+            "native_status": native_status,
             "error": error_msg,
             "catalog": catalog,
             "schedules": schedules,
@@ -298,6 +314,83 @@ class CGMAdminController:
         except CGMClientError as exc:
             return False, exc.message, []
 
+    async def get_native_status(self) -> tuple[bool, str, dict[str, Any]]:
+        try:
+            client = self.client_factory()
+            data = await client.get_native_status()
+            return True, "ok", data
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def get_game_config(self, game_id: str) -> tuple[bool, str, dict[str, Any]]:
+        gid = str(game_id or "").strip().lower()
+        if not gid:
+            return False, "缺少 game_id", {}
+        try:
+            client = self.client_factory()
+            data = await client.get_game_config(gid)
+            normalized = dict(data)
+            mode = str(normalized.get("transport_mode") or "browser").strip().lower()
+            normalized["transport_mode"] = mode if mode in VALID_TRANSPORT_MODES else "browser"
+            return True, "ok", normalized
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def update_game_config(
+        self,
+        game_id: str,
+        body: dict[str, Any] | None = None,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        gid = str(game_id or "").strip().lower()
+        if not gid:
+            return False, "缺少 game_id", {}
+        payload = dict(body or {})
+        if not payload:
+            return False, "未提供需要更新的配置项", {}
+        if "transport_mode" in payload and payload["transport_mode"] is not None:
+            try:
+                payload["transport_mode"] = _normalize_transport_mode(payload["transport_mode"])
+            except ValueError as exc:
+                return False, str(exc), {}
+        try:
+            client = self.client_factory()
+            saved, manager_msg = await client.update_game_config(gid, payload)
+            effective_mode = str(
+                saved.get("transport_mode") or payload.get("transport_mode") or "browser"
+            ).strip().lower()
+            if effective_mode not in VALID_TRANSPORT_MODES:
+                effective_mode = "browser"
+
+            sidecar_available: bool | None = None
+            native_warning = ""
+            if effective_mode == "native":
+                try:
+                    native_st = await client.get_native_status()
+                    sidecar_available = bool(native_st.get("available"))
+                    if not sidecar_available:
+                        native_warning = (
+                            "当前 CloudGameManager 未检测到 cgm-webrtc 原生侧车，"
+                            "执行任务时可能无法使用原生协议或将自动回退至浏览器模式。"
+                        )
+                except CGMClientError:
+                    sidecar_available = None
+
+            base_msg = manager_msg or f"已保存 {gid} 的实例配置"
+            final_msg = f"{base_msg}（注意：{native_warning}）" if native_warning else base_msg
+            result: dict[str, Any] = {
+                **saved,
+                "game_id": str(saved.get("game_id") or gid),
+                "transport_mode": effective_mode,
+                "manager_message": base_msg,
+            }
+            if sidecar_available is not None:
+                result["sidecar_available"] = sidecar_available
+            if native_warning:
+                result["native_warning"] = native_warning
+            return True, final_msg, result
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
     async def game_action(
         self,
         game_id: str,
@@ -306,6 +399,11 @@ class CGMAdminController:
     ) -> tuple[bool, str, dict[str, Any]]:
         gid = game_id.strip().lower()
         opts = dict(body or {})
+        if action == "install" and "transport_mode" in opts and opts["transport_mode"] is not None:
+            try:
+                opts["transport_mode"] = _normalize_transport_mode(opts["transport_mode"])
+            except ValueError as exc:
+                return False, str(exc), {}
         try:
             client = self.client_factory()
             if action == "install":
@@ -712,6 +810,29 @@ def register_cgm_admin_page_and_api(controller: CGMAdminController) -> bool:
     @api.get("/admin/catalog")
     async def _admin_catalog(_admin: Any = admin_dep) -> dict[str, Any]:
         ok, msg, data = await controller.list_catalog()
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.get("/admin/native/status")
+    async def _admin_native_status(_admin: Any = admin_dep) -> dict[str, Any]:
+        ok, msg, data = await controller.get_native_status()
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.get("/admin/games/{game_id}/config")
+    async def _admin_get_game_config(
+        game_id: str,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        ok, msg, data = await controller.get_game_config(game_id)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.put("/admin/games/{game_id}/config")
+    async def _admin_update_game_config(
+        game_id: str,
+        request: Request,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        body = await _read_dict(request)
+        ok, msg, data = await controller.update_game_config(game_id, body)
         return api_ok(data, msg) if ok else api_fail(msg)
 
     @api.post("/admin/games/{game_id}/install")

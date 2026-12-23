@@ -3006,6 +3006,581 @@ console.log('NODE_DOM_CHECK_OK');
             self.assertEqual(proc.returncode, 0, f"Node check failed:\n{stdout_text}\n{stderr_text}")
             self.assertIn("NODE_DOM_CHECK_OK", stdout_text)
 
+    async def test_admin_transport_mode_routes_sidecar_feedback_and_ui_rendering(self) -> None:
+        import asyncio
+        import inspect
+        import shutil
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res_root = Path(tmp) / "CloudGameUID"
+            res_root.mkdir(parents=True, exist_ok=True)
+            registered_admin_routes: list[tuple[str, str, Any]] = []
+            state: dict[str, Any] = {
+                "support_native": True,
+                "sidecar_available": True,
+                "sidecar_running": False,
+                "okww_mode": "browser",
+                "m7a_has_mode_field": False,
+            }
+            config_put_bodies: list[tuple[str, Any]] = []
+            install_bodies: list[tuple[str, Any]] = []
+
+            def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+                _ = params, headers
+                if path == "/api/health":
+                    return _FakeResponse(200, {"success": True, "data": {"status": "ok", "version": "1.5.0"}})
+                if path == "/api/manager/catalog":
+                    m7a_inst: dict[str, Any] = {"game_id": "m7a", "installed": True, "port": 15075}
+                    if state["m7a_has_mode_field"]:
+                        m7a_inst["transport_mode"] = "native"
+                    return _FakeResponse(
+                        200,
+                        {
+                            "success": True,
+                            "data": [
+                                {
+                                    "spec": {"id": "okww", "name": "OK-WW", "game_name": "鸣潮", "tags": ["云游戏"]},
+                                    "installed": True,
+                                    "instance": {
+                                        "game_id": "okww",
+                                        "installed": True,
+                                        "port": 15074,
+                                        "transport_mode": state["okww_mode"],
+                                    },
+                                    "process": {"running": True, "healthy": True, "state": "running"},
+                                },
+                                {
+                                    "spec": {"id": "m7a", "name": "M7A", "game_name": "星穹铁道", "tags": []},
+                                    "installed": True,
+                                    "instance": m7a_inst,
+                                    "process": {"running": False, "healthy": False, "state": "stopped"},
+                                },
+                            ],
+                        },
+                    )
+                if path == "/api/queue":
+                    return _FakeResponse(200, {"success": True, "data": {"current": None, "waiting": []}})
+                if path == "/api/manager/update/status":
+                    return _FakeResponse(404, {"success": False, "message": "Not Found"})
+                if path == "/api/native/status" and method == "GET":
+                    if not state["support_native"]:
+                        return _FakeResponse(404, {"success": False, "message": "Not Found"})
+                    return _FakeResponse(
+                        200,
+                        {
+                            "success": True,
+                            "data": {
+                                "available": state["sidecar_available"],
+                                "running": state["sidecar_running"],
+                                "healthy": state["sidecar_running"],
+                                "port": 9225,
+                            },
+                        },
+                    )
+                if path == "/api/manager/games/m7a/config" and method == "GET":
+                    return _FakeResponse(
+                        200,
+                        {"success": True, "data": {"game_id": "m7a", "installed": True, "port": 15075}},
+                    )
+                if path == "/api/manager/games/okww/config" and method == "GET":
+                    return _FakeResponse(
+                        200,
+                        {
+                            "success": True,
+                            "data": {
+                                "game_id": "okww",
+                                "installed": True,
+                                "port": 15074,
+                                "transport_mode": state["okww_mode"],
+                            },
+                        },
+                    )
+                if path == "/api/manager/games/okww/config" and method == "PUT":
+                    config_put_bodies.append(("okww", body))
+                    mode = str((body or {}).get("transport_mode", "browser"))
+                    state["okww_mode"] = mode
+                    return _FakeResponse(
+                        200,
+                        {
+                            "success": True,
+                            "message": "已保存实例配置并自动重启游戏后端使新传输模式生效",
+                            "data": {
+                                "game_id": "okww",
+                                "installed": True,
+                                "port": 15074,
+                                "transport_mode": mode,
+                            },
+                        },
+                    )
+                if path == "/api/manager/games/okef/install" and method == "POST":
+                    install_bodies.append(("okef", body))
+                    return _FakeResponse(
+                        202,
+                        {
+                            "success": True,
+                            "data": {"job_id": "job_inst_1", "game_id": "okef", "action": "install", "status": "pending"},
+                        },
+                    )
+                return _FakeResponse(404, {"success": False, "message": "not found"})
+
+            class _FakeDepends:
+                def __init__(self, dep):
+                    self.dependency = dep
+
+            def _fake_require_admin():
+                return {"role": "admin"}
+
+            class _FakePluginAPI:
+                def __init__(self, plugin=None, *, prefix=None, auth=True, tag=None):
+                    _ = tag
+                    self.prefix = prefix or f"/api/{(plugin or 'plugin').lower()}"
+                    self.auth = auth
+
+                def _reg(self, method, path):
+                    def deco(fn):
+                        registered_admin_routes.append((method, self.prefix + path, fn))
+                        return fn
+
+                    return deco
+
+                def get(self, path):
+                    return self._reg("GET", path)
+
+                def post(self, path):
+                    return self._reg("POST", path)
+
+                def put(self, path):
+                    return self._reg("PUT", path)
+
+                def delete(self, path):
+                    return self._reg("DELETE", path)
+
+            class _DummyField:
+                def __init__(self, title, desc, data=None, **kw):
+                    self.title = title
+                    self.desc = desc
+                    self.data = data
+                    self.kw = kw
+
+            class _DummyStringConfig:
+                def __init__(self, _name, _path, default):
+                    self._default = {k: _DummyField(v.title, v.desc, v.data, **v.kw) for k, v in default.items()}
+
+                def get_config(self, key: str):
+                    return self._default[key]
+
+                def set_config(self, key: str, value):
+                    self._default[key].data = value
+                    return True
+
+            class _FakeSV:
+                def __init__(self, name: str, **kwargs):
+                    self.name = name
+                    self.kwargs = kwargs
+
+                def on_regex(self, pattern: str, **_kw):
+                    def deco(fn):
+                        return fn
+
+                    return deco
+
+            class _FakeScheduler:
+                def add_job(self, *_a, **_kw):
+                    return None
+
+                def remove_job(self, *_a, **_kw):
+                    return None
+
+            stubs = {
+                "httpx": _httpx_stub(),
+                "fastapi": stub_module("fastapi", Depends=_FakeDepends),
+                "gsuid_core.aps": stub_module("gsuid_core.aps", scheduler=_FakeScheduler()),
+                "gsuid_core.bot": stub_module("gsuid_core.bot", Bot=object),
+                "gsuid_core.data_store": stub_module("gsuid_core.data_store", get_res_path=lambda _name: res_root),
+                "gsuid_core.models": stub_module("gsuid_core.models", Event=object),
+                "gsuid_core.subscribe": stub_module("gsuid_core.subscribe", Subscribe=object, gs_subscribe=object()),
+                "gsuid_core.sv": stub_module("gsuid_core.sv", SV=_FakeSV),
+                "gsuid_core.webconsole.app_app": stub_module("gsuid_core.webconsole.app_app", app=None),
+                "gsuid_core.webconsole.web_api": stub_module("gsuid_core.webconsole.web_api", require_admin=_fake_require_admin),
+                "gsuid_core.webconsole.plugin_page": stub_module(
+                    "gsuid_core.webconsole.plugin_page",
+                    PluginAPI=_FakePluginAPI,
+                    register_plugin_page=lambda **_kw: None,
+                    api_ok=lambda data, msg="ok": {"status": 0, "msg": msg, "data": data},
+                    api_fail=lambda msg, status=1: {"status": status, "msg": msg, "data": None},
+                ),
+                "gsuid_core.utils.plugins_config.models": stub_module(
+                    "gsuid_core.utils.plugins_config.models",
+                    GSC=object,
+                    GsBoolConfig=_DummyField,
+                    GsDivider=_DummyField,
+                    GsFloatConfig=_DummyField,
+                    GsIntConfig=_DummyField,
+                    GsListStrConfig=_DummyField,
+                    GsStrConfig=_DummyField,
+                    GsTimeRConfig=_DummyField,
+                ),
+                "gsuid_core.utils.plugins_config.gs_config": stub_module(
+                    "gsuid_core.utils.plugins_config.gs_config",
+                    StringConfig=_DummyStringConfig,
+                ),
+            }
+
+            loaded = load_modules(
+                [
+                    "CloudGameUID/utils/resource/RESOURCE_PATH.py",
+                    "CloudGameUID/utils/sender.py",
+                    "CloudGameUID/cloudgameuid_config/config_default.py",
+                    "CloudGameUID/cloudgameuid_config/cg_config.py",
+                    "CloudGameUID/cloudgameuid_manager/schedules.py",
+                    "CloudGameUID/cloudgameuid_manager/bindings.py",
+                    "CloudGameUID/cloudgameuid_manager/client.py",
+                    "CloudGameUID/cloudgameuid_manager/pins.py",
+                    "CloudGameUID/cloudgameuid_manager/user_web.py",
+                    "CloudGameUID/cloudgameuid_manager/session.py",
+                    "CloudGameUID/cloudgameuid_manager/admin_api.py",
+                    "CloudGameUID/cloudgameuid_manager/__init__.py",
+                ],
+                stubs,
+            )
+
+            cg_cfg = loaded["CloudGameUID/cloudgameuid_config/cg_config.py"]
+            client_mod = loaded["CloudGameUID/cloudgameuid_manager/client.py"]
+            mgr_init = loaded["CloudGameUID/cloudgameuid_manager/__init__.py"]
+
+            cg_cfg.cgconfig.set_config("CGMServerUrl", "http://127.0.0.1:15080")
+            fake_client = client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
+            mgr_init._ADMIN_CONTROLLER.client_factory = lambda: fake_client
+
+            route_map = {(m, p): fn for m, p, fn in registered_admin_routes}
+            for key in (
+                ("GET", "/api/cloudgameuid/admin/native/status"),
+                ("GET", "/api/cloudgameuid/admin/games/{game_id}/config"),
+                ("PUT", "/api/cloudgameuid/admin/games/{game_id}/config"),
+            ):
+                self.assertIn(key, route_map, f"Missing route {key}")
+                fn = route_map[key]
+                sig = inspect.signature(fn)
+                self.assertIn("_admin", sig.parameters)
+                dep = sig.parameters["_admin"].default
+                self.assertIsInstance(dep, _FakeDepends)
+                self.assertIs(dep.dependency, _fake_require_admin)
+                hints = typing.get_type_hints(fn, fn.__globals__)
+                self.assertIsInstance(hints, dict)
+
+            overview_fn = route_map[("GET", "/api/cloudgameuid/admin/overview")]
+            native_status_fn = route_map[("GET", "/api/cloudgameuid/admin/native/status")]
+            get_cfg_fn = route_map[("GET", "/api/cloudgameuid/admin/games/{game_id}/config")]
+            put_cfg_fn = route_map[("PUT", "/api/cloudgameuid/admin/games/{game_id}/config")]
+            install_fn = route_map[("POST", "/api/cloudgameuid/admin/games/{game_id}/install")]
+
+            class _Req:
+                def __init__(self, body: dict[str, Any]) -> None:
+                    self._body = body
+
+                async def json(self) -> Any:
+                    return self._body
+
+            # 1) Overview exposes native_status and gracefully degrades to None on older Manager
+            ov = await overview_fn()
+            self.assertEqual(ov["status"], 0)
+            self.assertTrue(ov["data"]["connected"])
+            self.assertTrue(ov["data"]["native_status"]["available"])
+
+            state["support_native"] = False
+            ov_old = await overview_fn()
+            self.assertEqual(ov_old["status"], 0)
+            self.assertIsNone(ov_old["data"]["native_status"])
+            state["support_native"] = True
+
+            # 2) GET /admin/native/status & GET /admin/games/{game_id}/config (defaulting absent mode to browser)
+            res_native = await native_status_fn()
+            self.assertEqual(res_native["status"], 0)
+            self.assertEqual(res_native["data"]["port"], 9225)
+
+            res_m7a_cfg = await get_cfg_fn("m7a")
+            self.assertEqual(res_m7a_cfg["status"], 0)
+            self.assertEqual(res_m7a_cfg["data"]["transport_mode"], "browser")
+
+            # 3) PUT /admin/games/{game_id}/config validation & auto-restart feedback
+            res_empty = await put_cfg_fn("okww", _Req({}))
+            self.assertNotEqual(res_empty["status"], 0)
+
+            res_bad = await put_cfg_fn("okww", _Req({"transport_mode": "webrtc"}))
+            self.assertNotEqual(res_bad["status"], 0)
+            self.assertEqual(config_put_bodies, [])
+
+            res_to_native = await put_cfg_fn("okww", _Req({"transport_mode": "NATIVE"}))
+            self.assertEqual(res_to_native["status"], 0)
+            self.assertEqual(res_to_native["data"]["transport_mode"], "native")
+            self.assertTrue(res_to_native["data"]["sidecar_available"])
+            self.assertIn("自动重启", res_to_native["data"]["manager_message"])
+            self.assertNotIn("native_warning", res_to_native["data"])
+            self.assertEqual(config_put_bodies[-1], ("okww", {"transport_mode": "native"}))
+
+            # Sidecar unavailable -> still saves, returns clear warning in both data & msg
+            state["sidecar_available"] = False
+            res_warn = await put_cfg_fn("okww", _Req({"transport_mode": "native"}))
+            self.assertEqual(res_warn["status"], 0)
+            self.assertEqual(res_warn["data"]["transport_mode"], "native")
+            self.assertFalse(res_warn["data"]["sidecar_available"])
+            self.assertIn("cgm-webrtc", res_warn["data"]["native_warning"])
+            self.assertIn("cgm-webrtc", res_warn["msg"])
+
+            # Switch back to browser -> no sidecar warning
+            res_back = await put_cfg_fn("okww", _Req({"transport_mode": "browser"}))
+            self.assertEqual(res_back["status"], 0)
+            self.assertEqual(res_back["data"]["transport_mode"], "browser")
+            self.assertNotIn("native_warning", res_back["data"])
+
+            # 4) Install endpoint forwards valid transport_mode and rejects invalid value
+            res_inst_bad = await install_fn("okef", _Req({"transport_mode": "invalid"}))
+            self.assertNotEqual(res_inst_bad["status"], 0)
+            res_inst_ok = await install_fn("okef", _Req({"branch": "main", "transport_mode": "native"}))
+            self.assertEqual(res_inst_ok["status"], 0)
+            self.assertEqual(install_bodies[-1], ("okef", {"branch": "main", "transport_mode": "native"}))
+
+        # 5) Static admin HTML/JS/CSS & Node.js DOM rendering + toggle check
+        static_dir = ROOT / "CloudGameUID" / "web" / "admin"
+        admin_html = (static_dir / "index.html").read_text(encoding="utf-8")
+        admin_js = (static_dir / "app.js").read_text(encoding="utf-8")
+        zh_locale = json.loads((static_dir / "locales" / "zh-CN.json").read_text(encoding="utf-8"))
+
+        for token in (
+            'id="nativeSidecarBadge"',
+            'id="storeGameTransportPill"',
+            'id="storeTransportBox"',
+            'id="storeTransportSelect"',
+            'id="saveTransportBtn"',
+            'id="storeTransportWarn"',
+            'id="storeTransportMsg"',
+            'data-i18n="table.transport"',
+        ):
+            self.assertIn(token, admin_html)
+        self.assertNotIn("innerHTML", admin_js)
+        self.assertIn("getGameTransportMode", admin_js)
+        self.assertIn("/config", admin_js)
+
+        if shutil.which("node"):
+            harness = r"""
+const vm = require('vm');
+class Elem {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.style = {};
+    this._className = '';
+    this._textContent = '';
+    this.value = '';
+    this.checked = false;
+    this.disabled = false;
+    this.placeholder = '';
+    this._classes = new Set();
+    this.classList = {
+      add: (...cs) => cs.forEach((c) => this._classes.add(c)),
+      remove: (...cs) => cs.forEach((c) => this._classes.delete(c)),
+      toggle: (c, f) => {
+        if (f === undefined) {
+          if (this._classes.has(c)) this._classes.delete(c); else this._classes.add(c);
+        } else if (f) this._classes.add(c); else this._classes.delete(c);
+      },
+      contains: (c) => this._classes.has(c),
+    };
+  }
+  get className() { return Array.from(this._classes).join(' '); }
+  set className(v) {
+    this._classes = new Set(String(v || '').split(/\s+/).filter(Boolean));
+  }
+  get textContent() { return this._textContent; }
+  set textContent(v) { this._textContent = String(v ?? ''); this.children = []; }
+  appendChild(c) { this.children.push(c); return c; }
+  append(...cs) { cs.forEach((c) => this.children.push(c)); }
+  replaceChildren(...cs) { this.children = [...cs]; }
+  addEventListener() {}
+  getAttribute() { return ''; }
+}
+const elemsById = new Map();
+const document = {
+  title: '',
+  createElement: (tag) => new Elem(tag),
+  getElementById: (id) => {
+    if (!elemsById.has(id)) elemsById.set(id, new Elem('div'));
+    return elemsById.get(id);
+  },
+  querySelectorAll: () => [],
+};
+
+let currentMode = 'browser';
+const apiCalls = [];
+function lookupI18n(obj, key) {
+  return key.split('.').reduce((acc, part) => (acc && acc[part] !== undefined ? acc[part] : undefined), obj);
+}
+
+const windowObj = {
+  GsHubPlugin: {
+    ready: Promise.resolve(),
+    t: (key, vars) => {
+      let val = lookupI18n(ZH_LOCALE, key);
+      if (typeof val !== 'string') return key;
+      if (vars) {
+        Object.entries(vars).forEach(([k, v]) => { val = val.replace(new RegExp('\\{' + k + '\\}', 'g'), String(v)); });
+      }
+      return val;
+    },
+    api: async (url, opts) => {
+      apiCalls.push({ url, method: (opts && opts.method) || 'GET', body: opts && opts.body ? JSON.parse(opts.body) : null });
+      if (url.endsWith('/overview')) {
+        return {
+          connected: true,
+          manager_version: '1.5.0',
+          connection: { server_url: 'http://127.0.0.1:15080', has_access_token: true, public_url: '' },
+          native_status: { available: false, running: false, healthy: false },
+          catalog: [
+            {
+              spec: { id: 'okww', name: 'OK-WW', game_name: '鸣潮', description: 'desc', tags: [] },
+              installed: true,
+              instance: { game_id: 'okww', installed: true, transport_mode: currentMode },
+              process: { running: true },
+            },
+            {
+              spec: { id: 'm7a', name: 'M7A', game_name: '星穹铁道', description: 'desc', tags: [] },
+              installed: true,
+              instance: { game_id: 'm7a', installed: true }, // absent transport_mode -> must default to browser
+              process: { running: false },
+            },
+          ],
+          schedules: [
+            { game_id: 'okww', display_name: '鸣潮', auto_daily_enabled: true, auto_daily_time: '05:00', task_timeout_minutes: 30, trigger: 'okww', default_tasks: ['DailyTask'] },
+            { game_id: 'm7a', display_name: '星穹铁道', auto_daily_enabled: false, auto_daily_time: '05:30', task_timeout_minutes: 30, trigger: 'm7a', default_tasks: ['main'] },
+          ],
+          binding_stats: {},
+          has_legacy_okww_bindings: false,
+        };
+      }
+      if (url.includes('/accounts')) {
+        return { accounts: [], orphan_subscriptions: [], total_accounts: 0, auto_daily_accounts: 0, total_subscriptions: 0 };
+      }
+      if (url.endsWith('/games/okww/config') && opts && opts.method === 'PUT') {
+        const body = JSON.parse(opts.body);
+        currentMode = body.transport_mode;
+        return {
+          game_id: 'okww',
+          transport_mode: currentMode,
+          sidecar_available: false,
+          manager_message: '已保存实例配置并自动重启游戏后端使新传输模式生效',
+          native_warning: '当前 CloudGameManager 未检测到 cgm-webrtc 原生侧车',
+        };
+      }
+      return {};
+    },
+  },
+};
+
+const ctx = {
+  document,
+  window: windowObj,
+  console,
+  URLSearchParams,
+  setInterval: () => 0,
+  clearInterval: () => {},
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  confirm: () => true,
+  JSON,
+  Array,
+  Object,
+  String,
+  Number,
+  Boolean,
+  Set,
+  Map,
+  Math,
+  Date,
+  Promise,
+  encodeURIComponent,
+};
+vm.createContext(ctx);
+vm.runInContext(APP_JS, ctx);
+
+(async () => {
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Verify initial state: sidecar badge shows unavailable, okww defaults to browser, save button disabled
+  const sidecarBadge = document.getElementById('nativeSidecarBadge');
+  if (sidecarBadge.classList.contains('hidden') || !sidecarBadge.textContent.includes('未就绪')) {
+    throw new Error('Bad sidecar badge: ' + sidecarBadge.textContent);
+  }
+  const sel = document.getElementById('storeTransportSelect');
+  const saveBtn = document.getElementById('saveTransportBtn');
+  const warnEl = document.getElementById('storeTransportWarn');
+  const pillEl = document.getElementById('storeGameTransportPill');
+  const gameSel = document.getElementById('storeGameSelect');
+  if (gameSel.value !== 'okww' && gameSel.children.length) {
+    gameSel.value = gameSel.children[0].value;
+    gameSel.onchange();
+  }
+  if (sel.value !== 'browser') throw new Error('Expected initial okww transport browser, got ' + sel.value);
+  if (!saveBtn.disabled) throw new Error('Save button should be disabled when unchanged');
+  if (!warnEl.classList.contains('hidden')) throw new Error('Warning should be hidden in browser mode');
+  if (!pillEl.textContent.includes('浏览器')) throw new Error('Bad initial transport pill: ' + pillEl.textContent);
+
+  // Switch dropdown to native -> save button enabled + dirty + sidecar unavailable warning shown
+  sel.value = 'native';
+  sel.onchange();
+  if (saveBtn.disabled || !saveBtn.classList.contains('is-dirty')) {
+    throw new Error('Save button should be enabled and dirty after switching to native');
+  }
+  if (warnEl.classList.contains('hidden') || !warnEl.textContent.includes('cgm-webrtc')) {
+    throw new Error('Expected sidecar unavailable warning, got: ' + warnEl.textContent);
+  }
+
+  // Click save -> PUT /games/okww/config called, manager message + warning shown, pill updated to 原生协议
+  await saveBtn.onclick();
+  const putCall = apiCalls.find((c) => c.method === 'PUT' && c.url.endsWith('/games/okww/config'));
+  if (!putCall || putCall.body.transport_mode !== 'native') {
+    throw new Error('Expected PUT /games/okww/config with transport_mode=native');
+  }
+  const msgEl = document.getElementById('storeTransportMsg');
+  if (!msgEl.textContent.includes('自动重启') || !msgEl.textContent.includes('cgm-webrtc')) {
+    throw new Error('Expected auto-restart + sidecar warning feedback, got: ' + msgEl.textContent);
+  }
+  if (!pillEl.textContent.includes('原生协议')) {
+    throw new Error('Expected updated transport pill 原生协议, got: ' + pillEl.textContent);
+  }
+  if (!saveBtn.disabled) {
+    throw new Error('Save button should be disabled again after save');
+  }
+
+  // Switch to m7a (absent transport_mode) -> safely defaults to browser
+  gameSel.value = 'm7a';
+  gameSel.onchange();
+  if (sel.value !== 'browser') throw new Error('Absent transport_mode must default to browser, got ' + sel.value);
+
+  console.log('ADMIN_TRANSPORT_NODE_OK');
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+            node_code = (
+                f"const APP_JS = {json.dumps(admin_js)};\n"
+                f"const ZH_LOCALE = {json.dumps(zh_locale)};\n"
+                + harness
+            )
+            proc = await asyncio.create_subprocess_exec(
+                "node",
+                "-e",
+                node_code,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_bytes, stderr_bytes = await proc.communicate()
+            stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+            stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+            self.assertEqual(proc.returncode, 0, f"Node admin transport check failed:\n{stdout_text}\n{stderr_text}")
+            self.assertIn("ADMIN_TRANSPORT_NODE_OK", stdout_text)
+
 
 if __name__ == "__main__":
     unittest.main()

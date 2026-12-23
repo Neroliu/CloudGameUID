@@ -43,6 +43,7 @@ from ..utils.sender import (
 )
 
 QueueSendResolver = Callable[[str, OKWWBoundAccount], Awaitable[SendFunc | None]]
+AccountTagRotatedCallback = Callable[[str, str, OKWWBoundAccount], Awaitable[Any]]
 
 GAME_ID = "okww"
 GAME_LABEL = "鸣潮 OK-WW"
@@ -152,12 +153,56 @@ class OKWWSessionManager:
         coordinator: CloudTaskCoordinator | None = None,
         login_store: OKWWLoginSessionStore | None = None,
         max_task_duration: float = _MAX_TASK_DURATION_SECONDS,
+        on_account_tag_rotated: AccountTagRotatedCallback | None = None,
     ) -> None:
         self.bindings = bindings
         self.coordinator = coordinator or GLOBAL_COORDINATOR
         self.login_store = login_store or OKWW_LOGIN_STORE
         self._active: OKWWActiveSession | None = None
         self._max_task_duration = max_task_duration
+        self.on_account_tag_rotated = on_account_tag_rotated
+
+    async def _bind_account_with_tag_migration(
+        self,
+        user_id: str,
+        alias: str,
+        account_tag: str,
+        *,
+        set_active: bool = True,
+        session_valid: bool = True,
+    ) -> OKWWBoundAccount:
+        accounts, _ = self.bindings.list_accounts(user_id)
+        prev = next(
+            (
+                acc
+                for acc in accounts
+                if acc.alias.lower() == alias.lower()
+                or acc.account_tag.lower() == account_tag.lower()
+            ),
+            None,
+        )
+        old_tag = prev.account_tag if prev is not None else ""
+        was_auto_daily = bool(prev.auto_daily) if prev is not None else False
+        bound = self.bindings.bind_account(
+            user_id,
+            alias,
+            account_tag,
+            set_active=set_active,
+            session_valid=session_valid,
+        )
+        if (
+            old_tag
+            and old_tag != bound.account_tag
+            and (was_auto_daily or bound.auto_daily)
+            and self.on_account_tag_rotated is not None
+        ):
+            try:
+                await self.on_account_tag_rotated(str(user_id), old_tag, bound)
+            except Exception as exc:
+                logger.warning(
+                    f"[OK-WW] 账号标签轮换迁移回调失败({old_tag}->{bound.account_tag}): {exc}"
+                )
+        return bound
 
     @property
     def active_session(self) -> OKWWActiveSession | None:
@@ -358,7 +403,7 @@ class OKWWSessionManager:
             )
 
             if allow_reuse_saved_session and login_status.is_logged_in:
-                self.bindings.bind_account(
+                await self._bind_account_with_tag_migration(
                     user_id,
                     alias,
                     account_tag,
@@ -540,7 +585,7 @@ class OKWWSessionManager:
             self.login_store.mark_done(session.login_token)
             self.login_store.revoke(session.login_token)
             session.login_token = ""
-        self.bindings.bind_account(
+        await self._bind_account_with_tag_migration(
             session.user_id,
             session.alias,
             session.account_tag,

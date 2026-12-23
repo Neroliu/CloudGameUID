@@ -47,8 +47,10 @@ from ..utils.sender import (
     build_command_regex,
     is_bot_owner,
     make_session_sender,
-    make_subscribe_sender,
     mask_user_id,
+    migrate_auto_daily_subscribe,
+    resolve_auto_daily_subscribe_sender,
+    upsert_auto_daily_subscribe,
 )
 
 register_okww_login_routes()
@@ -737,32 +739,34 @@ def _format_help(cmd: str) -> str:
     )
 
 
-async def _register_auto_daily_subscribe(ev: Event, account: OKWWBoundAccount) -> None:
+async def _register_auto_daily_subscribe(ev: Event, account: OKWWBoundAccount) -> str:
     sub_name = _auto_daily_sub_name(account.account_tag)
-    try:
-        existing = await gs_subscribe.get_subscribe(sub_name, uid=account.account_tag)
-        if existing:
-            await Subscribe.update_data_by_data(
-                {"task_name": sub_name, "uid": account.account_tag},
-                {
-                    "user_id": ev.user_id,
-                    "bot_id": ev.bot_id,
-                    "group_id": ev.group_id,
-                    "bot_self_id": ev.bot_self_id,
-                    "user_type": ev.user_type,
-                    "WS_BOT_ID": getattr(ev, "WS_BOT_ID", None),
-                },
-            )
-        else:
-            await gs_subscribe.add_subscribe(
-                "single",
-                sub_name,
-                ev,
-                extra_message=account.alias,
-                uid=account.account_tag,
-            )
-    except Exception as exc:
-        logger.warning(f"[OK-WW] 保存自动每日推送订阅失败({account.account_tag}): {exc}")
+    return await upsert_auto_daily_subscribe(
+        ev,
+        sub_name=sub_name,
+        uid=account.account_tag,
+        extra_message=account.alias,
+        gs_subscribe=gs_subscribe,
+        subscribe_model=Subscribe,
+        logger_tag="OK-WW",
+    )
+
+
+async def _migrate_auto_daily_subscribe(
+    _user_id: str,
+    old_tag: str,
+    account: OKWWBoundAccount,
+) -> bool:
+    return await migrate_auto_daily_subscribe(
+        old_sub_name=_auto_daily_sub_name(old_tag),
+        old_uid=old_tag,
+        new_sub_name=_auto_daily_sub_name(account.account_tag),
+        new_uid=account.account_tag,
+        extra_message=account.alias,
+        gs_subscribe=gs_subscribe,
+        subscribe_model=Subscribe,
+        logger_tag="OK-WW",
+    )
 
 
 async def _remove_auto_daily_subscribe(ev: Event, account: OKWWBoundAccount) -> None:
@@ -771,15 +775,21 @@ async def _remove_auto_daily_subscribe(ev: Event, account: OKWWBoundAccount) -> 
         await gs_subscribe.delete_subscribe("single", sub_name, ev, uid=account.account_tag)
 
 
-async def _resolve_auto_daily_sender(_user_id: str, account: OKWWBoundAccount) -> SendFunc | None:
+async def _resolve_auto_daily_sender(user_id: str, account: OKWWBoundAccount) -> SendFunc | None:
     sub_name = _auto_daily_sub_name(account.account_tag)
-    try:
-        subs = await gs_subscribe.get_subscribe(sub_name, uid=account.account_tag)
-        if subs:
-            return make_subscribe_sender(subs[0])
-    except Exception as exc:
-        logger.warning(f"[OK-WW] 读取自动每日推送订阅失败({account.account_tag}): {exc}")
-    return None
+    return await resolve_auto_daily_subscribe_sender(
+        sub_name=sub_name,
+        uid=account.account_tag,
+        user_id=user_id,
+        game_task_prefix=_AUTO_DAILY_SUB_PREFIX,
+        gs_subscribe=gs_subscribe,
+        subscribe_model=Subscribe,
+        logger_tag="OK-WW",
+        account_alias=account.alias,
+    )
+
+
+_SESSION_MANAGER.on_account_tag_rotated = _migrate_auto_daily_subscribe
 
 
 _OKWW_AUTO_DAILY_JOB_ID = "cloudgameuid_okww_auto_daily"
@@ -1307,7 +1317,7 @@ async def _handle_runtime_action(
         if target is None:
             await bot.send("❌ 开启自动每日失败，请稍后重试。")
             return
-        await _register_auto_daily_subscribe(ev, target)
+        push_target = await _register_auto_daily_subscribe(ev, target)
         hour, minute = sync_okww_auto_daily_schedule()
         pos = next(
             (
@@ -1322,6 +1332,7 @@ async def _handle_runtime_action(
         await bot.send(
             f"✅ 已为账号【{target.alias}】开启 OK-WW 自动每日！\n"
             f"⏰ 入队时间：每天 {hour:02d}:{minute:02d}（当前 OK-WW 排队第 {pos} 位，按全局共享队列执行）\n"
+            f"📬 推送位置：{push_target}\n"
             f"关闭请发送：{cmd}关闭自动每日{target.alias}"
         )
         return

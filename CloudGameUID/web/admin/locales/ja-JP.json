@@ -66,7 +66,22 @@
     "uninstall": "削除",
     "empty": "利用可能なゲームがありません",
     "needConnect": "先に CloudGameManager へ接続してください",
-    "confirmUninstall": "{game} をアンインストールしますか？（ユーザーデータは保持されます）"
+    "confirmUninstall": "{game} をアンインストールしますか？（ユーザーデータは保持されます）",
+    "transportLabel": "クラウド転送モード",
+    "transportBrowser": "ブラウザモード (browser)",
+    "transportNative": "ネイティブプロトコル (native・省メモリ)",
+    "transportBrowserShort": "ブラウザ",
+    "transportNativeShort": "ネイティブ",
+    "saveTransport": "転送モードを保存",
+    "savingTransport": "保存中...",
+    "transportUnsaved": "未保存",
+    "transportSaved": "{game} の転送モードを保存しました ({mode})",
+    "transportSaveFailed": "転送モードの保存に失敗しました",
+    "transportHint": "ネイティブモードでは cgm-webrtc サイドカーを利用します。ゲームが稼働中でアイドル状態の場合、保存後に自動再起動して反映されます。",
+    "sidecarRunning": "ネイティブ側車: 稼働中",
+    "sidecarReady": "ネイティブ側車: 利用可能",
+    "sidecarUnavailable": "ネイティブ側車: 未検出",
+    "sidecarUnavailableWarn": "CloudGameManager で cgm-webrtc ネイティブサイドカーが検出されていません。タスク実行時にブラウザモードへフォールバックする可能性があります。"
   },
   "sched": {
     "title": "ゲーム別日次実行時刻・タイムアウト設定",
@@ -102,6 +117,7 @@
   "table": {
     "game": "ゲーム",
     "status": "バックエンド状態",
+    "transport": "転送モード",
     "dailyTime": "日次時刻",
     "timeout": "タイムアウト(分)",
     "trigger": "トリガー",

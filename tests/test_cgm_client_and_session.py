@@ -1533,6 +1533,92 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await mgr.shutdown()
 
+    async def test_game_config_and_native_status_client_methods(self) -> None:
+        recorded: list[tuple[str, str, Any]] = []
+
+        def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+            _ = params, headers
+            recorded.append((method, path, body))
+            if path == "/api/native/status" and method == "GET":
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": {
+                            "available": True,
+                            "running": False,
+                            "healthy": False,
+                            "port": 9225,
+                            "binary_path": "/usr/local/bin/cgm-webrtc",
+                        },
+                    },
+                )
+            if path == "/api/manager/games/okww/config" and method == "GET":
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "data": {
+                            "game_id": "okww",
+                            "installed": True,
+                            "port": 15074,
+                            "transport_mode": "browser",
+                        },
+                    },
+                )
+            if path == "/api/manager/games/okww/config" and method == "PUT":
+                mode = (body or {}).get("transport_mode")
+                if mode not in ("browser", "native"):
+                    return _FakeResponse(
+                        400,
+                        {"success": False, "message": f"不支持的云游戏传输模式 '{mode}'"},
+                    )
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "message": "已保存实例配置并自动重启游戏后端使新传输模式生效",
+                        "data": {
+                            "game_id": "okww",
+                            "installed": True,
+                            "port": 15074,
+                            "transport_mode": mode,
+                        },
+                    },
+                )
+            return _FakeResponse(404, {"success": False, "message": "not found"})
+
+        client = self.client_mod.CloudGameManagerClient(
+            "http://127.0.0.1:15080",
+            access_token="tok-transport",
+            http_client=_FakeAsyncClient(handler),
+        )
+
+        native_st = await client.get_native_status()
+        self.assertTrue(native_st["available"])
+        self.assertEqual(native_st["port"], 9225)
+
+        cfg = await client.get_game_config("OKWW")
+        self.assertEqual(cfg["transport_mode"], "browser")
+
+        saved, msg = await client.update_game_config("OKWW", {"transport_mode": "native"})
+        self.assertEqual(saved["transport_mode"], "native")
+        self.assertIn("自动重启", msg)
+
+        with self.assertRaises(self.client_mod.CGMClientError) as ctx:
+            await client.update_game_config("okww", {"transport_mode": "invalid"})
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        self.assertEqual(
+            recorded,
+            [
+                ("GET", "/api/native/status", None),
+                ("GET", "/api/manager/games/okww/config", None),
+                ("PUT", "/api/manager/games/okww/config", {"transport_mode": "native"}),
+                ("PUT", "/api/manager/games/okww/config", {"transport_mode": "invalid"}),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

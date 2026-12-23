@@ -41,6 +41,7 @@ from ..utils.sender import (
 )
 
 QueueSendResolver = Callable[[str, str, CGMBoundAccount], Awaitable[SendFunc | None]]
+AccountTagRotatedCallback = Callable[[str, str, str, CGMBoundAccount], Awaitable[Any]]
 
 _TERMINAL_QUEUE_STATES = frozenset({"completed", "failed", "timeout", "cancelled"})
 # CloudGameManager statuses meaning the task left the queue and is executing (browser lease + game run).
@@ -219,14 +220,60 @@ class CGMSessionManager:
         login_store: UnifiedLoginSessionStore | None = None,
         schema_cache: CGMSchemaCacheStore | None = None,
         quota_grace_seconds: float = DEFAULT_QUOTA_GRACE_SECONDS,
+        on_account_tag_rotated: AccountTagRotatedCallback | None = None,
     ) -> None:
         self.bindings = bindings
         self.schedules = schedules
         self.login_store = login_store or CGM_LOGIN_STORE
         self.schema_cache = schema_cache
         self.quota_grace_seconds = max(0.0, float(quota_grace_seconds))
+        self.on_account_tag_rotated = on_account_tag_rotated
         self._tracked: dict[str, TrackedCGMTask] = {}
         self._lock = asyncio.Lock()
+
+    async def _bind_account_with_tag_migration(
+        self,
+        game_id: str,
+        user_id: str,
+        alias: str,
+        account_tag: str,
+        *,
+        set_active: bool = True,
+        session_valid: bool = True,
+    ) -> CGMBoundAccount:
+        accounts, _ = self.bindings.list_accounts(game_id, user_id)
+        prev = next(
+            (
+                acc
+                for acc in accounts
+                if acc.alias.lower() == alias.lower()
+                or acc.account_tag.lower() == account_tag.lower()
+            ),
+            None,
+        )
+        old_tag = prev.account_tag if prev is not None else ""
+        was_auto_daily = bool(prev.auto_daily) if prev is not None else False
+        bound = self.bindings.bind_account(
+            game_id,
+            user_id,
+            alias,
+            account_tag,
+            set_active=set_active,
+            session_valid=session_valid,
+        )
+        if (
+            old_tag
+            and old_tag != bound.account_tag
+            and (was_auto_daily or bound.auto_daily)
+            and self.on_account_tag_rotated is not None
+        ):
+            try:
+                await self.on_account_tag_rotated(game_id, str(user_id), old_tag, bound)
+            except Exception as exc:
+                logger.warning(
+                    f"[CloudGameManager] 账号标签轮换迁移回调失败({game_id}/{old_tag}->{bound.account_tag}): {exc}"
+                )
+        return bound
 
     def resolve_single_task_key(
         self,
@@ -580,7 +627,7 @@ class CGMSessionManager:
         initial_quota = st_data.get("cloud_quota") if isinstance(st_data.get("cloud_quota"), dict) else None
 
         if allow_reuse_saved and initial_logged_in:
-            self.bindings.bind_account(
+            await self._bind_account_with_tag_migration(
                 gid,
                 tracked.user_id,
                 tracked.alias,
@@ -743,7 +790,7 @@ class CGMSessionManager:
         login_sess: UnifiedLoginSession,
     ) -> None:
         self.login_store.mark_done(login_sess.token)
-        self.bindings.bind_account(
+        await self._bind_account_with_tag_migration(
             tracked.game_id,
             tracked.user_id,
             tracked.alias,
@@ -793,7 +840,7 @@ class CGMSessionManager:
                 return "ℹ️ 当前没有待确认的群聊登录会话。"
             return "❌ 确认码不正确，请核对浏览器页面显示的 4 位确认码后重试。"
 
-        self.bindings.bind_account(
+        await self._bind_account_with_tag_migration(
             sess.game_id,
             sess.user_id,
             sess.alias,

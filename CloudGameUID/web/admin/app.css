@@ -45,6 +45,10 @@
   --cg-err-bg: #fee2e2;
   --cg-err-border: #fca5a5;
   --cg-err-fg: #b91c1c;
+
+  --cg-info-bg: #e0f2fe;
+  --cg-info-border: #7dd3fc;
+  --cg-info-fg: #0369a1;
 }
 
 html.dark,
@@ -94,6 +98,10 @@ html[data-theme="dark"] {
   --cg-err-bg: rgba(239, 68, 68, 0.18);
   --cg-err-border: rgba(248, 113, 113, 0.5);
   --cg-err-fg: #fca5a5;
+
+  --cg-info-bg: rgba(14, 165, 233, 0.18);
+  --cg-info-border: rgba(56, 189, 248, 0.5);
+  --cg-info-fg: #7dd3fc;
 }
 
 * { box-sizing: border-box; }
@@ -336,6 +344,7 @@ button:disabled,
 }
 
 .pill.ok { background-color: var(--cg-ok-bg); color: var(--cg-ok-fg); border-color: var(--cg-ok-border); }
+.pill.info { background-color: var(--cg-info-bg); color: var(--cg-info-fg); border-color: var(--cg-info-border); }
 .pill.warn { background-color: var(--cg-warn-bg); color: var(--cg-warn-fg); border-color: var(--cg-warn-border); }
 .pill.err { background-color: var(--cg-err-bg); color: var(--cg-err-fg); border-color: var(--cg-err-border); }
 .pill.muted-pill { background-color: var(--cg-subtle-bg); color: var(--cg-muted-fg); }
@@ -464,8 +473,51 @@ tbody tr.active-row {
 .toast.err { border-color: var(--cg-err-border); background-color: var(--cg-err-bg); color: var(--cg-err-fg); }
 .inline-msg { margin-left: 6px; }
 .inline-msg.ok { color: var(--cg-ok-fg); font-weight: 600; }
+.inline-msg.warn { color: var(--cg-warn-fg); font-weight: 600; }
 .inline-msg.err { color: var(--cg-err-fg); font-weight: 600; }
 .hidden { display: none !important; }
+
+.transport-box {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--cg-border);
+  background-color: var(--cg-subtle-bg);
+}
+
+.transport-row {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.transport-field {
+  flex: 1 1 260px;
+  min-width: 220px;
+}
+
+.transport-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.transport-hint {
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.transport-warn {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--cg-warn-border);
+  background-color: var(--cg-warn-bg);
+  color: var(--cg-warn-fg);
+  font-size: 12px;
+  font-weight: 600;
+}
 
 .summary-pills {
   display: flex;

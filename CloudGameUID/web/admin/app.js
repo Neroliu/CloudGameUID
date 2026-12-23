@@ -17,6 +17,7 @@
   let activeSchedGameId = '';
   let schedDirty = false;
   let schedSaving = false;
+  let transportSaving = false;
   let accFilterGameId = '';
   let accOnlyAutoDaily = false;
   let accSearchText = '';
@@ -271,7 +272,108 @@
     renderManagerUpdate();
   }
 
+  function getGameTransportMode(cat) {
+    const raw = cat && cat.instance && cat.instance.transport_mode;
+    const mode = String(raw || 'browser').trim().toLowerCase();
+    return mode === 'native' ? 'native' : 'browser';
+  }
+
+  function renderNativeSidecarBadge() {
+    const badge = $('nativeSidecarBadge');
+    if (!badge) return;
+    const connected = Boolean(overview && overview.connected);
+    const nativeSt = overview && overview.native_status && typeof overview.native_status === 'object'
+      ? overview.native_status
+      : null;
+    if (!connected || !nativeSt) {
+      badge.classList.add('hidden');
+      return;
+    }
+    badge.classList.remove('hidden');
+    if (nativeSt.available === false) {
+      badge.className = 'pill warn';
+      badge.textContent = t('store.sidecarUnavailable');
+    } else if (nativeSt.running) {
+      badge.className = 'pill ok';
+      badge.textContent = t('store.sidecarRunning');
+    } else {
+      badge.className = 'pill info';
+      badge.textContent = t('store.sidecarReady');
+    }
+  }
+
+  function setStoreTransportMsg(msg, kind) {
+    const el = $('storeTransportMsg');
+    if (!el) return;
+    const text = String(msg || '').trim();
+    el.textContent = text;
+    el.className = 'muted inline-msg' + (kind ? ' ' + kind : '') + (text ? '' : ' hidden');
+  }
+
+  function updateTransportControls(cat) {
+    const box = $('storeTransportBox');
+    const sel = $('storeTransportSelect');
+    const saveBtn = $('saveTransportBtn');
+    const dirtyBadge = $('storeTransportDirtyBadge');
+    const warnEl = $('storeTransportWarn');
+    const pillEl = $('storeGameTransportPill');
+    if (!box || !sel) return;
+
+    const connected = Boolean(overview && overview.connected);
+    if (!cat || !cat.spec || !connected) {
+      box.classList.add('hidden');
+      if (pillEl) pillEl.classList.add('hidden');
+      return;
+    }
+
+    box.classList.remove('hidden');
+    const installed = Boolean(cat.installed);
+    const busy = Boolean(cat.active_job && ['pending', 'running'].includes(cat.active_job.status));
+    const savedMode = getGameTransportMode(cat);
+    const selectedMode = sel.value === 'native' ? 'native' : 'browser';
+
+    if (pillEl) {
+      if (installed) {
+        pillEl.classList.remove('hidden');
+        pillEl.className = 'pill ' + (savedMode === 'native' ? 'info' : 'muted-pill');
+        pillEl.textContent = savedMode === 'native'
+          ? t('store.transportNativeShort')
+          : t('store.transportBrowserShort');
+      } else {
+        pillEl.classList.add('hidden');
+      }
+    }
+
+    sel.disabled = busy || transportSaving;
+
+    if (saveBtn) {
+      if (installed) {
+        saveBtn.classList.remove('hidden');
+        const dirty = selectedMode !== savedMode;
+        saveBtn.disabled = busy || transportSaving || !dirty;
+        saveBtn.textContent = transportSaving ? t('store.savingTransport') : t('store.saveTransport');
+        saveBtn.classList.toggle('is-dirty', dirty && !busy && !transportSaving);
+        if (dirtyBadge) {
+          dirtyBadge.classList.toggle('hidden', !dirty || transportSaving);
+        }
+      } else {
+        saveBtn.classList.add('hidden');
+        if (dirtyBadge) dirtyBadge.classList.add('hidden');
+      }
+    }
+
+    if (warnEl) {
+      const nativeSt = overview && overview.native_status && typeof overview.native_status === 'object'
+        ? overview.native_status
+        : null;
+      const sidecarUnavailable = Boolean(selectedMode === 'native' && nativeSt && nativeSt.available === false);
+      warnEl.textContent = sidecarUnavailable ? t('store.sidecarUnavailableWarn') : '';
+      warnEl.classList.toggle('hidden', !sidecarUnavailable);
+    }
+  }
+
   function renderStoreDropdown() {
+    renderNativeSidecarBadge();
     const sel = $('storeGameSelect');
     const prev = sel.value;
     sel.replaceChildren();
@@ -286,15 +388,19 @@
       $('storeStatusBadge').textContent = '-';
       $('storeGameMeta').classList.add('hidden');
       updateStoreButtons(null);
+      updateTransportControls(null);
       return;
     }
 
     catalog.forEach((item) => {
       const spec = item.spec || {};
       const st = statusLabelForGame(item);
+      const modeSuffix = item.installed && getGameTransportMode(item) === 'native'
+        ? ` · ${t('store.transportNativeShort')}`
+        : '';
       const opt = document.createElement('option');
       opt.value = spec.id;
-      opt.textContent = `${spec.game_name || spec.name} (${spec.id}) — [${st.text}]`;
+      opt.textContent = `${spec.game_name || spec.name} (${spec.id}) — [${st.text}${modeSuffix}]`;
       sel.appendChild(opt);
     });
 
@@ -327,6 +433,8 @@
       $('storeGameMeta').classList.add('hidden');
       $('storeStatusBadge').className = 'pill muted-pill';
       $('storeStatusBadge').textContent = '-';
+      setStoreTransportMsg('', '');
+      updateTransportControls(null);
       return;
     }
     const spec = cat.spec;
@@ -340,6 +448,13 @@
     $('storeGameStatePill').textContent = st.text;
     $('storeGameDesc').textContent = spec.description || '';
     $('storeBranchInput').placeholder = spec.default_branch || 'main';
+
+    const transportSel = $('storeTransportSelect');
+    if (transportSel) {
+      transportSel.value = cat.installed ? getGameTransportMode(cat) : 'browser';
+    }
+    setStoreTransportMsg('', '');
+    updateTransportControls(cat);
 
     const tagsEl = $('storeGameTags');
     tagsEl.replaceChildren();
@@ -447,6 +562,20 @@
       pill.className = 'pill ' + st.cls;
       pill.textContent = st.text;
       tdSt.appendChild(pill);
+
+      const tdTransport = document.createElement('td');
+      if (cat && cat.installed) {
+        const mode = getGameTransportMode(cat);
+        const modePill = document.createElement('span');
+        modePill.className = 'pill ' + (mode === 'native' ? 'info' : 'muted-pill');
+        modePill.textContent = mode === 'native'
+          ? t('store.transportNativeShort')
+          : t('store.transportBrowserShort');
+        tdTransport.appendChild(modePill);
+      } else {
+        tdTransport.textContent = '-';
+      }
+
       const tdTime = document.createElement('td');
       tdTime.textContent = s.auto_daily_enabled ? s.auto_daily_time : `${s.auto_daily_time} (${t('sched.disabledShort')})`;
       const tdTimeout = document.createElement('td');
@@ -456,7 +585,7 @@
       const tdAcc = document.createElement('td');
       tdAcc.textContent = `${b.accounts} / ${b.auto_daily}`;
 
-      tr.append(tdGame, tdSt, tdTime, tdTimeout, tdTrig, tdAcc);
+      tr.append(tdGame, tdSt, tdTransport, tdTime, tdTimeout, tdTrig, tdAcc);
       tbody.appendChild(tr);
     });
   }
@@ -974,6 +1103,10 @@
         if (action === 'install') {
           const branch = $('storeBranchInput').value.trim();
           if (branch) body.branch = branch;
+          const transportSel = $('storeTransportSelect');
+          if (transportSel && transportSel.value) {
+            body.transport_mode = transportSel.value;
+          }
         }
         data = await api(`/games/${encodeURIComponent(gid)}/${action}`, {
           method: 'POST',
@@ -1114,6 +1247,51 @@
     $('stopGameBtn').onclick = () => runGameAction('stop');
     $('restartGameBtn').onclick = () => runGameAction('restart');
     $('uninstallGameBtn').onclick = () => runGameAction('uninstall');
+
+    if ($('storeTransportSelect')) {
+      $('storeTransportSelect').onchange = () => {
+        const gid = $('storeGameSelect').value;
+        setStoreTransportMsg('', '');
+        updateTransportControls(getCatalogItem(gid));
+      };
+    }
+
+    if ($('saveTransportBtn')) {
+      $('saveTransportBtn').onclick = async () => {
+        if (transportSaving) return;
+        const gid = $('storeGameSelect').value;
+        const cat = getCatalogItem(gid);
+        if (!gid || !cat || !cat.installed) return;
+        const nextMode = ($('storeTransportSelect') && $('storeTransportSelect').value === 'native')
+          ? 'native'
+          : 'browser';
+        transportSaving = true;
+        setStoreTransportMsg(t('store.savingTransport'), '');
+        updateTransportControls(cat);
+        try {
+          const data = await api(`/games/${encodeURIComponent(gid)}/config`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ transport_mode: nextMode }),
+          });
+          const baseMsg = (data && data.manager_message)
+            || t('store.transportSaved', { game: gid, mode: nextMode });
+          const warnMsg = data && data.native_warning ? String(data.native_warning) : '';
+          const fullMsg = warnMsg ? `${baseMsg} (${warnMsg})` : baseMsg;
+          const msgKind = warnMsg ? 'warn' : 'ok';
+          showToast(fullMsg, false);
+          await refreshOverviewOnly();
+          setStoreTransportMsg(fullMsg, msgKind);
+        } catch (err) {
+          const errText = (err && err.message) || t('store.transportSaveFailed');
+          setStoreTransportMsg(errText, 'err');
+          showToast(errText, true);
+        } finally {
+          transportSaving = false;
+          updateTransportControls(getCatalogItem($('storeGameSelect').value));
+        }
+      };
+    }
 
     async function saveSchedule() {
       if (schedSaving) return;

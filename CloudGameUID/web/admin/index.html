@@ -105,7 +105,10 @@
     <section class="card">
       <div class="card-head">
         <h2 data-i18n="store.title">云游戏商店与安装管理</h2>
-        <span id="storeStatusBadge" class="pill muted-pill">-</span>
+        <div class="head-actions">
+          <span id="nativeSidecarBadge" class="pill muted-pill hidden">-</span>
+          <span id="storeStatusBadge" class="pill muted-pill">-</span>
+        </div>
       </div>
       <p class="muted" data-i18n="store.desc">从 CloudGameManager 支持列表中下拉选择云游戏进行安装、更新或启停。</p>
 
@@ -123,10 +126,32 @@
       <div id="storeGameMeta" class="meta-box hidden">
         <div class="meta-title-row">
           <strong id="storeGameName">-</strong>
-          <span id="storeGameStatePill" class="pill">-</span>
+          <div class="head-actions">
+            <span id="storeGameTransportPill" class="pill muted-pill hidden">-</span>
+            <span id="storeGameStatePill" class="pill">-</span>
+          </div>
         </div>
         <p id="storeGameDesc" class="muted" style="margin:6px 0 8px;"></p>
         <div id="storeGameTags" class="tags"></div>
+      </div>
+
+      <div id="storeTransportBox" class="transport-box hidden">
+        <div class="transport-row">
+          <div class="field transport-field">
+            <label for="storeTransportSelect" data-i18n="store.transportLabel">云游戏传输模式</label>
+            <select id="storeTransportSelect">
+              <option value="browser" data-i18n="store.transportBrowser">浏览器模式 (browser)</option>
+              <option value="native" data-i18n="store.transportNative">原生协议模式 (native · 低内存)</option>
+            </select>
+          </div>
+          <div class="transport-actions">
+            <button id="saveTransportBtn" class="btn primary hidden" type="button" data-i18n="store.saveTransport">保存传输模式</button>
+            <span id="storeTransportDirtyBadge" class="pill warn hidden" data-i18n="store.transportUnsaved">待保存</span>
+          </div>
+        </div>
+        <p id="storeTransportHint" class="muted transport-hint" data-i18n="store.transportHint">安装或切换为原生协议模式后，云游戏推流将优先走 cgm-webrtc 侧车；若游戏正在运行且无活动任务，保存后将自动重启生效。</p>
+        <div id="storeTransportWarn" class="transport-warn hidden"></div>
+        <div id="storeTransportMsg" class="muted inline-msg hidden" style="margin-left:0;margin-top:6px;"></div>
       </div>
 
       <div class="actions-row">
@@ -206,6 +231,7 @@
             <tr>
               <th data-i18n="table.game">游戏</th>
               <th data-i18n="table.status">后端状态</th>
+              <th data-i18n="table.transport">传输模式</th>
               <th data-i18n="table.dailyTime">每日时间</th>
               <th data-i18n="table.timeout">超时(分)</th>
               <th data-i18n="table.trigger">触发词</th>

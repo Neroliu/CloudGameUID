@@ -223,6 +223,31 @@ class CloudGameManagerClient:
         payload = await self._request_json("GET", "/api/manager/system-info")
         return payload.get("data") if isinstance(payload.get("data"), dict) else {}
 
+    async def get_native_status(self) -> dict[str, Any]:
+        payload = await self._request_json("GET", "/api/native/status", timeout=10.0)
+        return payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    async def get_game_config(self, game_id: str) -> dict[str, Any]:
+        gid = quote(game_id.strip().lower(), safe="")
+        payload = await self._request_json("GET", f"/api/manager/games/{gid}/config")
+        return payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    async def update_game_config(
+        self,
+        game_id: str,
+        config: dict[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        gid = quote(game_id.strip().lower(), safe="")
+        payload = await self._request_json(
+            "PUT",
+            f"/api/manager/games/{gid}/config",
+            json_body=dict(config or {}),
+            timeout=max(self.timeout, 60.0),
+        )
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        msg = str(payload.get("message") or "").strip()
+        return data, msg
+
     async def get_manager_update_status(self) -> dict[str, Any]:
         payload = await self._request_json("GET", "/api/manager/update/status", timeout=15.0)
         return payload.get("data") if isinstance(payload.get("data"), dict) else {}
