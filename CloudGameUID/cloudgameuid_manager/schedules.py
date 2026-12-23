@@ -123,6 +123,8 @@ PERSONAL_TASK_WHITELIST: dict[str, tuple[str, ...]] = {
     ),
     "oknte": (
         "DailyRoutineTask",
+        "AnomalyTask",
+        "AnomalyHunter",
         "AnomalyPilgrimage",
     ),
     "bgi": (

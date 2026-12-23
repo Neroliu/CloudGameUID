@@ -780,7 +780,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             ),
             (
                 "oknte",
-                ["DailyRoutineTask", "AnomalyPilgrimage"],
+                ["DailyRoutineTask", "AnomalyTask", "AnomalyHunter", "AnomalyPilgrimage"],
                 ["LauncherTask", "FishingTask", "RhythmTask", "VolleyballTask", "DartTask", "AutoHeistTask", "DebugCharTask"],
             ),
             (
@@ -3580,6 +3580,414 @@ vm.runInContext(APP_JS, ctx);
             stderr_text = stderr_bytes.decode("utf-8", errors="replace")
             self.assertEqual(proc.returncode, 0, f"Node admin transport check failed:\n{stdout_text}\n{stderr_text}")
             self.assertIn("ADMIN_TRANSPORT_NODE_OK", stdout_text)
+
+    async def test_oknte_anomaly_sub_configs_and_routine_jump_ui(self) -> None:
+        import asyncio
+        import shutil
+
+        normalize = self.user_web_mod.normalize_game_schema
+        filter_cached = self.user_web_mod._filter_cached_schema
+
+        raw_tasks = [
+            {"class_name": "DailyRoutineTask", "name": "日常任务"},
+            {"class_name": "AnomalyTask", "name": "AnomalyTask"},
+            {"class_name": "AnomalyHunter", "name": "AnomalyHunter"},
+            {"class_name": "AnomalyPilgrimage", "name": "异象巡礼"},
+        ]
+        raw_cfgs = {
+            "DailyRoutineTask": {
+                "name": "日常任务",
+                "fields": [
+                    {
+                        "key": "Routine Items",
+                        "label": "日常执行项目",
+                        "kind": "routine_items",
+                        "value": [
+                            {"id": "daily_anomaly", "enabled": True},
+                            {"id": "daily_anomaly_hunter", "enabled": False},
+                            {"id": "anomaly_pilgrimage", "enabled": False},
+                        ],
+                        "default": [
+                            {"id": "daily_anomaly", "enabled": True},
+                            {"id": "daily_anomaly_hunter", "enabled": False},
+                            {"id": "anomaly_pilgrimage", "enabled": False},
+                        ],
+                        "routine_meta": {
+                            "daily_anomaly": {"label": "异象界域", "exclusive_group": "daily_anomaly"},
+                            "daily_anomaly_hunter": {"label": "异象追猎", "exclusive_group": "daily_anomaly"},
+                            "anomaly_pilgrimage": {"label": "异象巡礼", "exclusive_group": None},
+                        },
+                    }
+                ],
+                "config": {},
+            },
+            "AnomalyTask": {
+                "name": "AnomalyTask",
+                "fields": [
+                    {
+                        "key": "目标消耗体力",
+                        "label": "目标消耗体力",
+                        "kind": "integer",
+                        "value": 180,
+                        "default": 180,
+                    },
+                    {
+                        "key": "任务类型",
+                        "label": "任务类型",
+                        "kind": "select",
+                        "value": "经验与甲硬币",
+                        "default": "经验与甲硬币",
+                        "options": ["经验与甲硬币", "异能升级材料", "弧盘突破材料", "空幕"],
+                        "sub_configs": {
+                            "经验与甲硬币": ["具体奖励目标"],
+                            "异能升级材料": ["异能材料序号"],
+                            "弧盘突破材料": ["弧盘材料序号"],
+                            "空幕": ["空幕序号"],
+                        },
+                    },
+                    {
+                        "key": "具体奖励目标",
+                        "label": "具体奖励目标",
+                        "kind": "select",
+                        "value": "角色经验",
+                        "default": "角色经验",
+                        "options": ["角色经验", "弧盘经验", "甲硬币"],
+                    },
+                    {
+                        "key": "异能材料序号",
+                        "label": "异能材料序号",
+                        "kind": "integer",
+                        "value": 1,
+                        "default": 1,
+                    },
+                    {
+                        "key": "弧盘材料序号",
+                        "label": "弧盘材料序号",
+                        "kind": "integer",
+                        "value": 1,
+                        "default": 1,
+                    },
+                    {
+                        "key": "空幕序号",
+                        "label": "空幕序号",
+                        "kind": "integer",
+                        "value": 1,
+                        "default": 1,
+                    },
+                    {
+                        "key": "循环模式",
+                        "label": "循环模式",
+                        "kind": "select",
+                        "value": "停用",
+                        "default": "停用",
+                        "options": ["停用", "自动循环序号/目标", "自定义循环"],
+                        "sub_configs": {"自定义循环": ["循环序列"]},
+                    },
+                    {
+                        "key": "循环序列",
+                        "label": "循环序列",
+                        "kind": "multi_selection",
+                        "value": [],
+                        "default": [],
+                        "options": ["角色经验", "甲硬币", "空幕: 1"],
+                    },
+                ],
+                "config": {},
+            },
+            "AnomalyHunter": {
+                "name": "AnomalyHunter",
+                "fields": [
+                    {
+                        "key": "追猎目标",
+                        "label": "追猎目标",
+                        "kind": "select",
+                        "value": "电离态伊格纳",
+                        "default": "电离态伊格纳",
+                        "options": ["电离态伊格纳", "梦魇"],
+                    }
+                ],
+                "config": {},
+            },
+            "AnomalyPilgrimage": {
+                "name": "异象巡礼",
+                "fields": [
+                    {
+                        "key": "目标",
+                        "label": "目标",
+                        "kind": "multi_selection",
+                        "allow_duplication": True,
+                        "value": [],
+                        "default": [],
+                        "options": ["法尼娅", "黑天鹅"],
+                    }
+                ],
+                "config": {"目标": []},
+            },
+        }
+        schema = normalize("oknte", raw_tasks, raw_cfgs)
+        task_names = {t["id"]: t["name"] for t in schema["tasks"]}
+        self.assertEqual(task_names["AnomalyTask"], "异象界域")
+        self.assertEqual(task_names["AnomalyHunter"], "异象追猎")
+
+        # Verify sub_configs survives both normalize_game_schema and _filter_cached_schema
+        filtered = filter_cached("oknte", schema)
+        anom_fields = {f["key"]: f for f in filtered["task_configs"]["AnomalyTask"]["fields"]}
+        self.assertEqual(
+            anom_fields["任务类型"]["sub_configs"],
+            {
+                "经验与甲硬币": ["具体奖励目标"],
+                "异能升级材料": ["异能材料序号"],
+                "弧盘突破材料": ["弧盘材料序号"],
+                "空幕": ["空幕序号"],
+            },
+        )
+        self.assertEqual(anom_fields["循环模式"]["sub_configs"], {"自定义循环": ["循环序列"]})
+
+        if shutil.which("node"):
+            tpl_html = (
+                ROOT / "CloudGameUID" / "cloudgameuid_manager" / "templates" / "user_task_config.html"
+            ).read_text(encoding="utf-8")
+            script_match = re.search(r"<script>([\s\S]*?)</script>", tpl_html)
+            assert script_match is not None
+            script_src = script_match.group(1)
+            boot_json = json.dumps(
+                {
+                    "api_base": "/api/cloudgameuid/u/api/config/testtok",
+                    "expires_at_ms": 4102444800000,
+                    "pin_verified": True,
+                    "pin_is_set": True,
+                    "claim_conflict": False,
+                }
+            )
+            script_src = script_src.replace("__BOOTSTRAP_JSON__", boot_json)
+            harness = r"""
+const vm = require('vm');
+class Elem {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.style = {};
+    this.dataset = {};
+    this._textContent = '';
+    this.value = '';
+    this.checked = false;
+    this.disabled = false;
+    this.placeholder = '';
+    this.title = '';
+    this.selectedIndex = 0;
+    this._classes = new Set();
+    this.classList = {
+      add: (...cs) => cs.forEach((c) => this._classes.add(c)),
+      remove: (...cs) => cs.forEach((c) => this._classes.delete(c)),
+      toggle: (c, f) => {
+        if (f === undefined) {
+          if (this._classes.has(c)) this._classes.delete(c); else this._classes.add(c);
+        } else if (f) this._classes.add(c); else this._classes.delete(c);
+      },
+      contains: (c) => this._classes.has(c),
+    };
+  }
+  get options() { return this.children.filter((c) => c.tagName === 'OPTION'); }
+  get className() { return Array.from(this._classes).join(' '); }
+  set className(v) { this._classes = new Set(String(v || '').split(/\s+/).filter(Boolean)); }
+  get textContent() { return this._textContent; }
+  set textContent(v) { this._textContent = String(v ?? ''); this.children = []; }
+  appendChild(c) { this.children.push(c); return c; }
+  addEventListener() {}
+  focus() {}
+  blur() {}
+  scrollIntoView() { this._scrolled = true; }
+}
+const elemsById = new Map();
+const document = {
+  activeElement: null,
+  createElement: (tag) => new Elem(tag),
+  createTextNode: (t) => ({ tagName: '#TEXT', textContent: String(t) }),
+  getElementById: (id) => {
+    if (!elemsById.has(id)) elemsById.set(id, new Elem('div'));
+    return elemsById.get(id);
+  },
+  querySelectorAll: () => [],
+};
+let putCalls = [];
+const fetch = async (url, opts) => {
+  if (url.endsWith('/state')) {
+    return {
+      status: 200,
+      json: async () => ({
+        ok: true,
+        selected_game_id: 'oknte',
+        games: [{
+          game_id: 'oknte',
+          display_name: '异环 (OK-NTE)',
+          trigger: 'oknte',
+          auto_daily_enabled: true,
+          auto_daily_time: '06:00',
+          task_timeout_minutes: 30,
+          default_tasks: ['DailyRoutineTask'],
+          active_alias: '默认账号',
+          accounts: [{
+            alias: '默认账号',
+            account_tag: 'oknte_1_1',
+            session_valid: true,
+            auto_daily: false,
+            tasks: ['DailyRoutineTask'],
+            task_configs: {},
+            extra_options: {},
+          }],
+        }],
+      }),
+    };
+  }
+  if (url.includes('/schema')) {
+    return { status: 200, json: async () => ({ ok: true, schema: SCHEMA }) };
+  }
+  if (url.endsWith('/account') && opts && opts.method === 'PUT') {
+    const body = JSON.parse(opts.body);
+    putCalls.push(body);
+    return {
+      status: 200,
+      json: async () => ({
+        ok: true,
+        message: '已保存',
+        account: {
+          alias: '默认账号',
+          account_tag: 'oknte_1_1',
+          session_valid: true,
+          auto_daily: false,
+          tasks: body.tasks,
+          task_configs: body.task_configs,
+          extra_options: body.extra_options,
+        },
+      }),
+    };
+  }
+  return { status: 404, json: async () => ({ ok: false }) };
+};
+const ctx = {
+  document,
+  fetch,
+  console,
+  setInterval: () => 0,
+  clearInterval: () => {},
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  confirm: () => true,
+  JSON,
+  Array,
+  Object,
+  String,
+  Number,
+  Boolean,
+  Set,
+  Map,
+  Math,
+  Date,
+  Promise,
+  encodeURIComponent,
+};
+vm.createContext(ctx);
+vm.runInContext(SCRIPT_SRC, ctx);
+
+function findNodes(root, pred, out = []) {
+  if (!root || typeof root !== 'object') return out;
+  if (pred(root)) out.push(root);
+  if (Array.isArray(root.children)) {
+    for (const c of root.children) findNodes(c, pred, out);
+  }
+  return out;
+}
+
+(async () => {
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+
+  // 1) Expand DailyRoutineTask and click "配置目标 ↗" on daily_anomaly -> expands AnomalyTask
+  const taskList = document.getElementById('taskList');
+  const drCard = taskList.children.find((c) => c.dataset.taskId === 'DailyRoutineTask');
+  const drCfgBtn = findNodes(drCard, (n) => n.tagName === 'BUTTON' && n.textContent.includes('配置项'))[0];
+  drCfgBtn.onclick();
+
+  const drCardOpen = taskList.children.find((c) => c.dataset.taskId === 'DailyRoutineTask');
+  const jumpBtns = findNodes(drCardOpen, (n) => n.tagName === 'BUTTON' && n.textContent === '配置目标 ↗');
+  if (jumpBtns.length !== 3) throw new Error('Expected 3 routine jump buttons, got ' + jumpBtns.length);
+  jumpBtns[0].onclick(); // daily_anomaly -> AnomalyTask
+
+  // 2) Verify AnomalyTask initial sub_configs visibility
+  const anomCard = taskList.children.find((c) => c.dataset.taskId === 'AnomalyTask');
+  const rowByKey = (card, k) => findNodes(card, (n) => n.dataset && n.dataset.fieldKey === k)[0];
+  if (!rowByKey(anomCard, '具体奖励目标') || rowByKey(anomCard, '具体奖励目标').classList.contains('hidden')) {
+    throw new Error('具体奖励目标 should be visible initially');
+  }
+  for (const hiddenKey of ['异能材料序号', '弧盘材料序号', '空幕序号', '循环序列']) {
+    const r = rowByKey(anomCard, hiddenKey);
+    if (!r || !r.classList.contains('hidden')) {
+      throw new Error(hiddenKey + ' should be hidden initially');
+    }
+  }
+
+  // 3) Switch 任务类型 -> 异能升级材料
+  const typeSel = findNodes(rowByKey(anomCard, '任务类型'), (n) => n.tagName === 'SELECT')[0];
+  typeSel.value = JSON.stringify('异能升级材料');
+  typeSel.onchange();
+  if (!rowByKey(anomCard, '具体奖励目标').classList.contains('hidden')) {
+    throw new Error('具体奖励目标 should hide when 任务类型=异能升级材料');
+  }
+  if (rowByKey(anomCard, '异能材料序号').classList.contains('hidden')) {
+    throw new Error('异能材料序号 should show when 任务类型=异能升级材料');
+  }
+
+  // 4) Switch 循环模式 -> 自定义循环
+  const cycleSel = findNodes(rowByKey(anomCard, '循环模式'), (n) => n.tagName === 'SELECT')[0];
+  cycleSel.value = JSON.stringify('自定义循环');
+  cycleSel.onchange();
+  if (rowByKey(anomCard, '循环序列').classList.contains('hidden')) {
+    throw new Error('循环序列 should show when 循环模式=自定义循环');
+  }
+
+  // 5) Enable anomaly_pilgrimage in Routine Items with empty AnomalyPilgrimage targets -> save guard triggers
+  const drCardNow = taskList.children.find((c) => c.dataset.taskId === 'DailyRoutineTask');
+  const routineCbs = findNodes(drCardNow, (n) => n.tagName === 'INPUT' && n.type === 'checkbox');
+  // First checkbox is DailyRoutineTask head checkbox; next 3 are routine items [daily_anomaly, daily_anomaly_hunter, anomaly_pilgrimage]
+  const pilgCb = routineCbs[3];
+  pilgCb.checked = true;
+  pilgCb.onchange();
+  await document.getElementById('saveBtn').onclick();
+  if (putCalls.length !== 0) throw new Error('Expected empty AnomalyPilgrimage target guard to block save');
+  const bannerText = document.getElementById('statusBanner').textContent;
+  if (!bannerText.includes('异象巡礼') || !bannerText.includes('添加目标')) {
+    throw new Error('Unexpected guard banner: ' + bannerText);
+  }
+
+  // 6) Add a target in AnomalyPilgrimage -> save succeeds
+  const pilgCard = taskList.children.find((c) => c.dataset.taskId === 'AnomalyPilgrimage');
+  const addTargetBtn = findNodes(pilgCard, (n) => n.tagName === 'BUTTON' && n.textContent === '+ 添加目标')[0];
+  addTargetBtn.onclick();
+  await document.getElementById('saveBtn').onclick();
+  if (putCalls.length !== 1) throw new Error('Expected save to succeed after adding target, got ' + putCalls.length);
+
+  console.log('OKNTE_ANOMALY_UI_NODE_OK');
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+            node_code = (
+                f"const SCHEMA = {json.dumps(filtered, ensure_ascii=False)};\n"
+                f"const SCRIPT_SRC = {json.dumps(script_src)};\n"
+                + harness
+            )
+            proc = await asyncio.create_subprocess_exec(
+                "node",
+                "-e",
+                node_code,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_bytes, stderr_bytes = await proc.communicate()
+            stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+            stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+            self.assertEqual(proc.returncode, 0, f"Node oknte anomaly UI check failed:\n{stdout_text}\n{stderr_text}")
+            self.assertIn("OKNTE_ANOMALY_UI_NODE_OK", stdout_text)
 
 
 if __name__ == "__main__":

@@ -311,10 +311,20 @@
     let draftTaskConfigs = {};
     let draftExtra = {};
     let expandedTasks = new Set();
+    let renderedTaskCards = new Map();
+    let renderedTaskRows = new Map();
     let isDirty = false;
     let isSaving = false;
     let invalidJsonFields = new Set();
     let toastTimer = null;
+
+    const ROUTINE_ITEM_TARGET_TASKS = {
+      oknte: {
+        daily_anomaly: 'AnomalyTask',
+        daily_anomaly_hunter: 'AnomalyHunter',
+        anomaly_pilgrimage: 'AnomalyPilgrimage',
+      },
+    };
 
     function setDirty(dirty) {
       isDirty = Boolean(dirty);
@@ -610,10 +620,82 @@
       return field.value !== undefined ? field.value : field.default;
     }
 
+    function computeFieldVisibility(taskId, fields) {
+      const fieldByKey = new Map();
+      const controllers = new Map();
+      fields.forEach((f) => {
+        if (f && f.key) fieldByKey.set(f.key, f);
+      });
+      fields.forEach((f) => {
+        if (!f || !f.key || !f.sub_configs || typeof f.sub_configs !== 'object') return;
+        Object.entries(f.sub_configs).forEach(([optVal, childList]) => {
+          const children = Array.isArray(childList) ? childList : (childList ? [childList] : []);
+          children.forEach((ck) => {
+            const childKey = String(ck || '').trim();
+            if (!childKey) return;
+            if (!controllers.has(childKey)) controllers.set(childKey, []);
+            let entry = controllers.get(childKey).find((e) => e.parent === f);
+            if (!entry) {
+              entry = { parent: f, values: new Set() };
+              controllers.get(childKey).push(entry);
+            }
+            entry.values.add(String(optVal));
+          });
+        });
+      });
+
+      const memo = new Map();
+      const visiting = new Set();
+      const isVisible = (key) => {
+        if (memo.has(key)) return memo.get(key);
+        const f = fieldByKey.get(key);
+        if (!f || f.visible === false) {
+          memo.set(key, false);
+          return false;
+        }
+        const ctrls = controllers.get(key);
+        if (!ctrls || ctrls.length === 0) {
+          memo.set(key, true);
+          return true;
+        }
+        if (visiting.has(key)) return true;
+        visiting.add(key);
+        const active = ctrls.some(({ parent, values }) => {
+          if (!isVisible(parent.key)) return false;
+          const curVal = getFieldValue(taskId, parent);
+          return values.has(String(curVal ?? ''));
+        });
+        visiting.delete(key);
+        memo.set(key, active);
+        return active;
+      };
+
+      const result = new Map();
+      fields.forEach((f) => {
+        if (f && f.key) result.set(f.key, isVisible(f.key));
+      });
+      return result;
+    }
+
+    function updateTaskFieldVisibility(taskId) {
+      const cfgMap = (currentSchema && currentSchema.task_configs) || {};
+      const taskCfg = cfgMap[taskId];
+      const fields = (taskCfg && Array.isArray(taskCfg.fields)) ? taskCfg.fields : [];
+      const rowMap = renderedTaskRows.get(taskId);
+      if (!fields.length || !rowMap) return;
+      const visMap = computeFieldVisibility(taskId, fields);
+      rowMap.forEach((rowEl, fk) => {
+        if (visMap.has(fk) && rowEl && rowEl.classList) {
+          rowEl.classList.toggle('hidden', !visMap.get(fk));
+        }
+      });
+    }
+
     function setFieldValue(taskId, key, val) {
       if (!draftTaskConfigs[taskId]) draftTaskConfigs[taskId] = {};
       draftTaskConfigs[taskId][key] = val;
       setDirty(true);
+      updateTaskFieldVisibility(taskId);
     }
 
     function formatDisplayScalar(val) {
@@ -842,6 +924,25 @@
 
             const actions = document.createElement('div');
             actions.className = 'routine-actions';
+            const jumpTargets = ROUTINE_ITEM_TARGET_TASKS[currentGameId] || {};
+            const jumpTaskId = jumpTargets[item.id];
+            const schemaCfgMap = (currentSchema && currentSchema.task_configs) || {};
+            if (jumpTaskId && schemaCfgMap[jumpTaskId]) {
+              const jumpBtn = document.createElement('button');
+              jumpBtn.type = 'button';
+              jumpBtn.className = 'secondary';
+              jumpBtn.textContent = '配置目标 ↗';
+              jumpBtn.title = `展开并跳转到「${schemaCfgMap[jumpTaskId].name || jumpTaskId}」配置目标`;
+              jumpBtn.onclick = () => {
+                expandedTasks.add(jumpTaskId);
+                renderTaskList();
+                const targetCard = renderedTaskCards.get(jumpTaskId);
+                if (targetCard && typeof targetCard.scrollIntoView === 'function') {
+                  targetCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }
+              };
+              actions.appendChild(jumpBtn);
+            }
             if (!locked && items.length > 1) {
               const upBtn = document.createElement('button');
               upBtn.type = 'button';
@@ -1147,6 +1248,8 @@
     function renderTaskList() {
       const container = $('taskList');
       container.textContent = '';
+      renderedTaskCards = new Map();
+      renderedTaskRows = new Map();
       const tasks = orderedTasks();
       if (!tasks.length) {
         const empty = document.createElement('div');
@@ -1165,6 +1268,8 @@
 
         const item = document.createElement('div');
         item.className = 'task-item';
+        if (item.dataset) item.dataset.taskId = task.id;
+        renderedTaskCards.set(task.id, item);
 
         const head = document.createElement('div');
         head.className = 'task-head';
@@ -1243,7 +1348,18 @@
         if (fields.length > 0 && expandedTasks.has(task.id)) {
           const body = document.createElement('div');
           body.className = 'task-body';
-          fields.forEach((f) => body.appendChild(renderFieldControl(task.id, f)));
+          const visMap = computeFieldVisibility(task.id, fields);
+          const rowMap = new Map();
+          fields.forEach((f) => {
+            const rowEl = renderFieldControl(task.id, f);
+            if (rowEl.dataset) rowEl.dataset.fieldKey = f.key;
+            if (visMap.get(f.key) === false && rowEl.classList) {
+              rowEl.classList.add('hidden');
+            }
+            rowMap.set(f.key, rowEl);
+            body.appendChild(rowEl);
+          });
+          renderedTaskRows.set(task.id, rowMap);
           const bodyActions = document.createElement('div');
           bodyActions.className = 'task-body-actions';
           const saveInlineBtn = document.createElement('button');
@@ -1317,6 +1433,28 @@
 
     $('refreshSchemaBtn').onclick = () => loadSchema(true);
 
+    function isOkntePilgrimageEnabledWithEmptyTargets() {
+      if (currentGameId !== 'oknte' || !currentSchema || !currentSchema.task_configs) return false;
+      const pilgCfg = currentSchema.task_configs.AnomalyPilgrimage;
+      if (!pilgCfg || !Array.isArray(pilgCfg.fields)) return false;
+      let enabled = draftTasks.includes('AnomalyPilgrimage');
+      if (!enabled && draftTasks.includes('DailyRoutineTask')) {
+        const drCfg = currentSchema.task_configs.DailyRoutineTask;
+        const routineField = drCfg && Array.isArray(drCfg.fields)
+          ? drCfg.fields.find((f) => f.key === 'Routine Items')
+          : null;
+        if (routineField) {
+          const items = normalizeRoutineItemsForUi(routineField, getFieldValue('DailyRoutineTask', routineField));
+          enabled = items.some((it) => it.id === 'anomaly_pilgrimage' && Boolean(it.enabled));
+        }
+      }
+      if (!enabled) return false;
+      const targetField = pilgCfg.fields.find((f) => f.key === '目标');
+      if (!targetField) return false;
+      const targets = getFieldValue('AnomalyPilgrimage', targetField);
+      return !Array.isArray(targets) || targets.length === 0;
+    }
+
     async function saveCurrentConfig() {
       if (isSaving) return;
       if (document.activeElement && typeof document.activeElement.blur === 'function') {
@@ -1328,6 +1466,16 @@
       }
       if (!draftTasks.length && !draftExtra.workflow_name && !draftExtra.plan_id) {
         setBanner('请至少勾选一个每日任务（或选择一个工作流/计划）', 'warn', true);
+        return;
+      }
+      if (isOkntePilgrimageEnabledWithEmptyTargets()) {
+        expandedTasks.add('AnomalyPilgrimage');
+        renderTaskList();
+        const targetCard = renderedTaskCards.get('AnomalyPilgrimage');
+        if (targetCard && typeof targetCard.scrollIntoView === 'function') {
+          targetCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+        setBanner('已启用「异象巡礼」但尚未添加任何目标！请展开下方「异象巡礼 → 目标」点击「+ 添加目标」后再保存。', 'warn', true);
         return;
       }
       isSaving = true;

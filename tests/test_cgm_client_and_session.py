@@ -1416,6 +1416,7 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
                         "tasks": [
                             {"class_name": "AnomalyPilgrimage", "name": "异象巡礼"},
                             {"class_name": "AnomalyHunter", "name": "异象追猎"},
+                            {"class_name": "FishingTask", "name": "自动钓鱼"},
                         ]
                     }
 
@@ -1431,7 +1432,7 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
 
             try:
                 with patch.object(self.session_mod.asyncio, "sleep", self._fast_sleep()):
-                    # "异象巡礼" resolves immediately via _FALLBACK_TASK_LABELS_ZH (no live catalog roundtrip needed)
+                    # "异象巡礼" and "异象追猎" resolve immediately via _FALLBACK_TASK_LABELS_ZH (no live catalog roundtrip needed)
                     reply_ap = await mgr.start_task(
                         _FakeSingleClient(),  # type: ignore[arg-type]
                         game_id="oknte",
@@ -1445,7 +1446,6 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("AnomalyPilgrimage", reply_ap)
                     self.assertEqual(list_calls, [])
 
-                    # "异象追猎" is not in static fallback -> falls back to live catalog lookup
                     reply_ah = await mgr.start_task(
                         _FakeSingleClient(),  # type: ignore[arg-type]
                         game_id="oknte",
@@ -1457,6 +1457,20 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
                         single_task_name="异象追猎",
                     )
                     self.assertIn("AnomalyHunter", reply_ah)
+                    self.assertEqual(list_calls, [])
+
+                    # "自动钓鱼" is not in static fallback -> falls back to live catalog lookup
+                    reply_fish = await mgr.start_task(
+                        _FakeSingleClient(),  # type: ignore[arg-type]
+                        game_id="oknte",
+                        user_id="7771",
+                        selector=None,
+                        send=_noop_send,
+                        cmd_prefix="oknte",
+                        poll_interval=0.01,
+                        single_task_name="自动钓鱼",
+                    )
+                    self.assertIn("FishingTask", reply_fish)
                     self.assertEqual(list_calls, ["oknte"])
 
                     bg = [t.bg_task for t in mgr._tracked.values() if t.bg_task is not None]
@@ -1464,7 +1478,7 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await mgr.shutdown()
 
-            self.assertEqual(len(submitted), 2)
+            self.assertEqual(len(submitted), 3)
             self.assertEqual(submitted[0]["payload"]["task"], "AnomalyPilgrimage")
             self.assertEqual(
                 submitted[0]["payload"]["task_config_overrides"],
@@ -1477,6 +1491,7 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
                 },
             )
             self.assertEqual(submitted[1]["payload"]["task"], "AnomalyHunter")
+            self.assertEqual(submitted[2]["payload"]["task"], "FishingTask")
 
     async def test_oknte_start_web_login_skips_browser_login_open(self) -> None:
         called_paths: list[str] = []

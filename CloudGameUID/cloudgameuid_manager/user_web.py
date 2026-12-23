@@ -1436,6 +1436,8 @@ class UnifiedLoginWebController:
 _FALLBACK_TASK_LABELS_ZH: dict[str, str] = {
     "DailyTask": "每日任务",
     "DailyRoutineTask": "日常任务",
+    "AnomalyTask": "异象界域",
+    "AnomalyHunter": "异象追猎",
     "AnomalyPilgrimage": "异象巡礼",
     "ActivityRewardTask": "活动奖励",
     "FarmEchoTask": "刷声骸",
@@ -1915,6 +1917,28 @@ def _normalize_field_schema(
 
     if "allow_duplication" in f_copy:
         f_copy["allow_duplication"] = bool(f_copy.get("allow_duplication"))
+
+    raw_sub_configs = f_copy.get("sub_configs")
+    if isinstance(raw_sub_configs, dict):
+        norm_sub: dict[str, list[str]] = {}
+        for sk, sv in raw_sub_configs.items():
+            if isinstance(sv, (list, tuple)):
+                child_keys = [
+                    str(x).strip()
+                    for x in sv
+                    if x is not None and str(x).strip() and not is_task_config_field_hidden(str(x))
+                ]
+            elif sv is not None and str(sv).strip() and not is_task_config_field_hidden(str(sv)):
+                child_keys = [str(sv).strip()]
+            else:
+                child_keys = []
+            norm_sub[str(sk)] = child_keys
+        if norm_sub:
+            f_copy["sub_configs"] = norm_sub
+        else:
+            f_copy.pop("sub_configs", None)
+    elif "sub_configs" in f_copy:
+        f_copy.pop("sub_configs", None)
 
     if fkey in locked:
         f_copy["locked"] = True
