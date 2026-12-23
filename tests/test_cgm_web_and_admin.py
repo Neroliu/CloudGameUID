@@ -3989,6 +3989,227 @@ function findNodes(root, pred, out = []) {
             self.assertEqual(proc.returncode, 0, f"Node oknte anomaly UI check failed:\n{stdout_text}\n{stderr_text}")
             self.assertIn("OKNTE_ANOMALY_UI_NODE_OK", stdout_text)
 
+    async def test_admin_first_entry_auto_update_check_and_banner_reminder(self) -> None:
+        import asyncio
+        import shutil
+
+        static_dir = ROOT / "CloudGameUID" / "web" / "admin"
+        admin_html = (static_dir / "index.html").read_text(encoding="utf-8")
+        admin_js = (static_dir / "app.js").read_text(encoding="utf-8")
+        zh_locale = json.loads((static_dir / "locales" / "zh-CN.json").read_text(encoding="utf-8"))
+
+        for token in (
+            'id="mgrUpdateBanner"',
+            'id="mgrUpdateBannerDetail"',
+            'id="mgrUpdateBannerGoBtn"',
+            'id="mgrUpdateBannerDismissBtn"',
+        ):
+            self.assertIn(token, admin_html)
+        self.assertNotIn("innerHTML", admin_js)
+
+        if shutil.which("node"):
+            harness = r"""
+const vm = require('vm');
+class Elem {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.style = {};
+    this._textContent = '';
+    this.value = '';
+    this.checked = false;
+    this.disabled = false;
+    this.placeholder = '';
+    this.scrolled = false;
+    this.focused = false;
+    this._classes = new Set();
+    this.classList = {
+      add: (...cs) => cs.forEach((c) => this._classes.add(c)),
+      remove: (...cs) => cs.forEach((c) => this._classes.delete(c)),
+      toggle: (c, f) => {
+        if (f === undefined) {
+          if (this._classes.has(c)) this._classes.delete(c); else this._classes.add(c);
+        } else if (f) this._classes.add(c); else this._classes.delete(c);
+      },
+      contains: (c) => this._classes.has(c),
+    };
+  }
+  get className() { return Array.from(this._classes).join(' '); }
+  set className(v) { this._classes = new Set(String(v || '').split(/\s+/).filter(Boolean)); }
+  get textContent() { return this._textContent; }
+  set textContent(v) { this._textContent = String(v ?? ''); this.children = []; }
+  appendChild(c) { this.children.push(c); return c; }
+  append(...cs) { cs.forEach((c) => this.children.push(c)); }
+  replaceChildren(...cs) { this.children = [...cs]; }
+  addEventListener() {}
+  getAttribute() { return ''; }
+  scrollIntoView() { this.scrolled = true; }
+  focus() { this.focused = true; }
+}
+function runScenario({ failCheck }) {
+  const elemsById = new Map();
+  const document = {
+    title: '',
+    createElement: (tag) => new Elem(tag),
+    getElementById: (id) => {
+      if (!elemsById.has(id)) {
+        const el = new Elem('div');
+        if (id === 'mgrUpdateBanner' || id === 'toast') el.classList.add('hidden');
+        elemsById.set(id, el);
+      }
+      return elemsById.get(id);
+    },
+    querySelectorAll: () => [],
+  };
+  let checkCount = 0;
+  function lookupI18n(obj, key) {
+    return key.split('.').reduce((acc, part) => (acc && acc[part] !== undefined ? acc[part] : undefined), obj);
+  }
+  const windowObj = {
+    GsHubPlugin: {
+      ready: Promise.resolve(),
+      t: (key, vars) => {
+        let val = lookupI18n(ZH_LOCALE, key);
+        if (typeof val !== 'string') return key;
+        if (vars) {
+          Object.entries(vars).forEach(([k, v]) => { val = val.replace(new RegExp('\\{' + k + '\\}', 'g'), String(v)); });
+        }
+        return val;
+      },
+      api: async (url, opts) => {
+        if (url.endsWith('/overview')) {
+          return {
+            connected: true,
+            manager_version: '0.2.0',
+            connection: { server_url: 'http://127.0.0.1:15080', has_access_token: true, public_url: '' },
+            manager_update: {
+              current_version: '0.2.0',
+              current_sha: '11111111aaaa',
+              remote_sha: '',
+              update_available: false,
+              commits: [],
+              mode: 'host_git',
+              branch: 'main',
+              last_checked_at: '',
+              last_error: '',
+              active_job: null,
+            },
+            catalog: [],
+            schedules: [],
+            binding_stats: {},
+            has_legacy_okww_bindings: false,
+          };
+        }
+        if (url.includes('/accounts')) {
+          return { accounts: [], orphan_subscriptions: [], total_accounts: 0, auto_daily_accounts: 0, total_subscriptions: 0 };
+        }
+        if (url.endsWith('/manager/update/check') && opts && opts.method === 'POST') {
+          checkCount += 1;
+          if (failCheck) throw new Error('network timeout');
+          return {
+            current_version: '0.2.0',
+            current_sha: '11111111aaaa',
+            remote_sha: '22222222bbbb',
+            update_available: true,
+            commits: [{ sha: '22222222bbbb', message: 'fix: BT.709 decoder' }],
+            mode: 'host_git',
+            branch: 'main',
+            last_checked_at: '2026-12-23T15:00:00Z',
+            last_error: '',
+            active_job: null,
+          };
+        }
+        return {};
+      },
+    },
+  };
+  const ctx = {
+    document,
+    window: windowObj,
+    console,
+    URLSearchParams,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    confirm: () => true,
+    JSON,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Set,
+    Map,
+    Math,
+    Date,
+    Promise,
+    encodeURIComponent,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(APP_JS, ctx);
+  return { document, getCheckCount: () => checkCount };
+}
+
+(async () => {
+  // Scenario 1: First entry auto-checks once, shows banner + toast, go-button scrolls, dismiss hides, reload does NOT re-check
+  const s1 = runScenario({ failCheck: false });
+  for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+  if (s1.getCheckCount() !== 1) throw new Error('Expected 1 auto update check on first entry, got ' + s1.getCheckCount());
+  const banner = s1.document.getElementById('mgrUpdateBanner');
+  if (banner.classList.contains('hidden')) throw new Error('Expected mgrUpdateBanner visible when update available');
+  const detail = s1.document.getElementById('mgrUpdateBannerDetail').textContent;
+  if (!detail.includes('11111111aaaa') || !detail.includes('22222222bbbb') || !detail.includes('BT.709')) {
+    throw new Error('Unexpected banner detail: ' + detail);
+  }
+  const toast = s1.document.getElementById('toast');
+  if (toast.classList.contains('hidden') || !toast.textContent.includes('22222222bbbb')) {
+    throw new Error('Expected update reminder toast, got: ' + toast.textContent);
+  }
+  // Clicking "前往更新" scrolls to mgrUpdateBox and focuses apply button
+  s1.document.getElementById('mgrUpdateBannerGoBtn').onclick();
+  if (!s1.document.getElementById('mgrUpdateBox').scrolled || !s1.document.getElementById('applyMgrUpdateBtn').focused) {
+    throw new Error('Expected go-to-update button to scroll & focus');
+  }
+  // Clicking "稍后提醒" hides banner
+  s1.document.getElementById('mgrUpdateBannerDismissBtn').onclick();
+  if (!banner.classList.contains('hidden')) throw new Error('Expected banner hidden after dismiss');
+  // Manual refresh does NOT trigger a second automatic /manager/update/check
+  await s1.document.getElementById('reloadAllBtn').onclick();
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  if (s1.getCheckCount() !== 1) throw new Error('Reload should not re-trigger first-entry auto-check, got ' + s1.getCheckCount());
+
+  // Scenario 2: Network error during background auto-check stays silent (no error toast)
+  const s2 = runScenario({ failCheck: true });
+  for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+  if (s2.getCheckCount() !== 1) throw new Error('Expected 1 attempted auto check in failure scenario');
+  const toast2 = s2.document.getElementById('toast');
+  if (!toast2.classList.contains('hidden')) throw new Error('Failure during background auto-check must stay silent, got toast: ' + toast2.textContent);
+
+  console.log('ADMIN_AUTO_UPDATE_NODE_OK');
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+            node_code = (
+                f"const APP_JS = {json.dumps(admin_js)};\n"
+                f"const ZH_LOCALE = {json.dumps(zh_locale)};\n"
+                + harness
+            )
+            proc = await asyncio.create_subprocess_exec(
+                "node",
+                "-e",
+                node_code,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_bytes, stderr_bytes = await proc.communicate()
+            stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+            stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+            self.assertEqual(proc.returncode, 0, f"Node admin auto-update check failed:\n{stdout_text}\n{stderr_text}")
+            self.assertIn("ADMIN_AUTO_UPDATE_NODE_OK", stdout_text)
+
 
 if __name__ == "__main__":
     unittest.main()

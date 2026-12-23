@@ -51,7 +51,12 @@
     "reconnecting": "Waiting for CloudGameManager to come back online (attempt {attempt})...",
     "reconnected": "CloudGameManager restarted and reconnected ({version})",
     "reconnectTimeout": "Timed out waiting for CloudGameManager to reconnect. Please refresh or test connection manually.",
-    "unsupportedHint": "The connected CloudGameManager version does not expose self-update endpoints."
+    "unsupportedHint": "The connected CloudGameManager version does not expose self-update endpoints.",
+    "bannerTitle": "CloudGameManager Update Available",
+    "bannerDetail": "Current {current} → Latest {remote}",
+    "bannerGo": "Go to Update",
+    "bannerDismiss": "Remind Later",
+    "autoCheckFound": "CloudGameManager update available ({sha}); click the top banner or update card to apply"
   },
   "store": {
     "title": "Cloud Game Store & Installer",

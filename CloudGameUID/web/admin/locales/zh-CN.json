@@ -51,7 +51,12 @@
     "reconnecting": "正在等待 CloudGameManager 重启恢复（第 {attempt} 次探测）...",
     "reconnected": "CloudGameManager 已重启并重新连接（{version}）",
     "reconnectTimeout": "等待 CloudGameManager 重启超时，请稍后手动点击刷新或测试连通性。",
-    "unsupportedHint": "当前连接的 CloudGameManager 版本暂不支持远程自更新接口。"
+    "unsupportedHint": "当前连接的 CloudGameManager 版本暂不支持远程自更新接口。",
+    "bannerTitle": "发现 CloudGameManager 新版本",
+    "bannerDetail": "当前 {current} → 最新 {remote}",
+    "bannerGo": "前往更新",
+    "bannerDismiss": "稍后提醒",
+    "autoCheckFound": "发现 CloudGameManager 新版本 ({sha})，可点击页面顶部提示或自更新卡片立即更新"
   },
   "store": {
     "title": "云游戏商店与安装管理",

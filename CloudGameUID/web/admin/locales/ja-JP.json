@@ -51,7 +51,12 @@
     "reconnecting": "CloudGameManager の再起動復旧を待機しています（{attempt} 回目）...",
     "reconnected": "CloudGameManager が再起動し再接続しました（{version}）",
     "reconnectTimeout": "CloudGameManager の再接続待機がタイムアウトしました。手動で更新または接続テストを行ってください。",
-    "unsupportedHint": "現在接続中の CloudGameManager はリモート自己更新 API に対応していません。"
+    "unsupportedHint": "現在接続中の CloudGameManager はリモート自己更新 API に対応していません。",
+    "bannerTitle": "CloudGameManager の新しいバージョンがあります",
+    "bannerDetail": "現在 {current} → 最新 {remote}",
+    "bannerGo": "更新へ移動",
+    "bannerDismiss": "後で確認",
+    "autoCheckFound": "CloudGameManager の新しいバージョンが見つかりました ({sha})。上部の通知または自己更新カードから更新できます"
   },
   "store": {
     "title": "クラウドゲームストア・導入管理",

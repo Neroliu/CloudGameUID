@@ -13,6 +13,9 @@
   let mgrUpdateChecking = false;
   let mgrUpdateApplying = false;
   let mgrReconnecting = false;
+  let mgrAutoUpdateChecked = false;
+  let mgrBannerDismissedSha = '';
+  let mgrLastAutoNotifiedSha = '';
   let toastTimer = null;
   let activeSchedGameId = '';
   let schedDirty = false;
@@ -107,9 +110,84 @@
     el.className = 'muted inline-msg' + (kind ? ' ' + kind : '');
   }
 
+  function renderManagerUpdateBanner() {
+    const banner = $('mgrUpdateBanner');
+    if (!banner) return;
+    const connected = Boolean(overview && overview.connected);
+    const st = overview && overview.manager_update && typeof overview.manager_update === 'object'
+      ? overview.manager_update
+      : null;
+    const activeJob = st && st.active_job && ['pending', 'running'].includes(st.active_job.status)
+      ? st.active_job
+      : null;
+    const isUpdating = Boolean(mgrUpdateApplying || mgrActiveJobId || activeJob);
+    const remKey = String((st && st.remote_sha) || '').trim() || 'latest';
+
+    if (!connected || !st || !st.update_available || isUpdating || mgrReconnecting || mgrBannerDismissedSha === remKey) {
+      banner.classList.add('hidden');
+      return;
+    }
+
+    banner.classList.remove('hidden');
+    const detailEl = $('mgrUpdateBannerDetail');
+    if (detailEl) {
+      const curShort = shortSha(st.current_sha) || (st.current_version ? `v${st.current_version}` : '?');
+      const remShort = shortSha(st.remote_sha) || 'latest';
+      const commits = Array.isArray(st.commits) ? st.commits : [];
+      const firstMsg = commits.length && commits[0] && commits[0].message ? String(commits[0].message).trim() : '';
+      const baseText = t('mgrUpdate.bannerDetail', { current: curShort, remote: remShort });
+      detailEl.textContent = firstMsg ? `${baseText} · ${firstMsg}` : baseText;
+    }
+  }
+
+  function notifyMgrUpdateIfAvailable(st) {
+    if (!st || !st.update_available) return;
+    const remKey = String(st.remote_sha || '').trim() || 'latest';
+    if (mgrLastAutoNotifiedSha === remKey) return;
+    mgrLastAutoNotifiedSha = remKey;
+    const shaLabel = shortSha(st.remote_sha) || 'latest';
+    const msg = t('mgrUpdate.autoCheckFound', { sha: shaLabel });
+    setMgrUpdateMsg(t('mgrUpdate.checkFound', { sha: shaLabel }), 'ok');
+    showToast(msg, false);
+  }
+
+  async function maybeAutoCheckManagerUpdate() {
+    if (mgrAutoUpdateChecked || mgrUpdateChecking || mgrUpdateApplying || mgrReconnecting || mgrActiveJobId) {
+      return;
+    }
+    if (!overview || !overview.connected || !overview.manager_update || typeof overview.manager_update !== 'object') {
+      return;
+    }
+    const st = overview.manager_update;
+    const activeJob = st.active_job && ['pending', 'running'].includes(st.active_job.status) ? st.active_job : null;
+    if (activeJob) {
+      mgrAutoUpdateChecked = true;
+      return;
+    }
+    mgrAutoUpdateChecked = true;
+    mgrUpdateChecking = true;
+    renderManagerUpdate();
+    try {
+      const data = await api('/manager/update/check', { method: 'POST' });
+      if (overview && data && typeof data === 'object') {
+        overview.manager_update = data;
+      }
+      notifyMgrUpdateIfAvailable(data);
+    } catch (_) {
+      // Silent on initial background check failure; still surface cached update notice if present
+      notifyMgrUpdateIfAvailable(overview && overview.manager_update);
+    } finally {
+      mgrUpdateChecking = false;
+      renderManagerUpdate();
+    }
+  }
+
   function renderManagerUpdate() {
     const box = $('mgrUpdateBox');
-    if (!box) return;
+    if (!box) {
+      renderManagerUpdateBanner();
+      return;
+    }
     const connected = Boolean(overview && overview.connected);
     const st = overview && overview.manager_update && typeof overview.manager_update === 'object'
       ? overview.manager_update
@@ -117,6 +195,7 @@
 
     if (!connected && !mgrReconnecting && !mgrActiveJobId) {
       box.classList.add('hidden');
+      renderManagerUpdateBanner();
       return;
     }
     box.classList.remove('hidden');
@@ -224,6 +303,7 @@
     if (activeJob && activeJob.job_id && !mgrActiveJobId && !mgrReconnecting) {
       startMgrUpdateJobPolling(activeJob.job_id, String(info.current_sha || ''));
     }
+    renderManagerUpdateBanner();
   }
 
   function getCatalogItem(gameId) {
@@ -947,6 +1027,9 @@
       renderScheduleDropdown();
       renderOverviewTable();
       renderAccountGameFilterOptions();
+      if (!mgrAutoUpdateChecked) {
+        void maybeAutoCheckManagerUpdate();
+      }
     } catch (err) {
       showToast(err.message || 'Load failed', true);
     }
@@ -1183,6 +1266,27 @@
         showToast(err.message || 'Migrate failed', true);
       }
     };
+
+    if ($('mgrUpdateBannerGoBtn')) {
+      $('mgrUpdateBannerGoBtn').onclick = () => {
+        const box = $('mgrUpdateBox');
+        if (box && typeof box.scrollIntoView === 'function') {
+          box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+        const applyBtn = $('applyMgrUpdateBtn');
+        if (applyBtn && typeof applyBtn.focus === 'function' && !applyBtn.disabled) {
+          applyBtn.focus();
+        }
+      };
+    }
+
+    if ($('mgrUpdateBannerDismissBtn')) {
+      $('mgrUpdateBannerDismissBtn').onclick = () => {
+        const st = overview && overview.manager_update;
+        mgrBannerDismissedSha = String((st && st.remote_sha) || '').trim() || 'latest';
+        renderManagerUpdateBanner();
+      };
+    }
 
     if ($('checkMgrUpdateBtn')) {
       $('checkMgrUpdateBtn').onclick = async () => {
