@@ -229,6 +229,7 @@ class CGMSessionManager:
         self.quota_grace_seconds = max(0.0, float(quota_grace_seconds))
         self.on_account_tag_rotated = on_account_tag_rotated
         self._tracked: dict[str, TrackedCGMTask] = {}
+        self._submitting_run_keys: set[tuple[str, str]] = set()
         self._lock = asyncio.Lock()
 
     async def _bind_account_with_tag_migration(
@@ -864,6 +865,148 @@ class CGMSessionManager:
 
     # ── Task Execution & Auto-Daily Queueing ──
 
+    @staticmethod
+    def _find_duplicate_in_queue_snapshot(
+        snap: dict[str, Any],
+        *,
+        game_id: str,
+        user_id: str,
+        account_tag: str = "",
+        match_account_only: bool = False,
+    ) -> tuple[str, dict[str, Any], int] | None:
+        """Return (state, task_dict, position) if a matching active execution task is in queue snapshot."""
+        gid = game_id.strip().lower()
+        uid = str(user_id).strip()
+        tag = str(account_tag or "").strip().lower()
+
+        def _matches(item: Any) -> bool:
+            if not isinstance(item, dict):
+                return False
+            if str(item.get("kind") or "").strip().lower() == "login_session":
+                return False
+            st = str(item.get("status") or "").strip().lower()
+            if st and st in _TERMINAL_QUEUE_STATES:
+                return False
+            if str(item.get("game_id") or "").strip().lower() != gid:
+                return False
+            item_tag = str(item.get("account_tag") or "").strip().lower()
+            if match_account_only:
+                return bool(tag and item_tag and item_tag == tag)
+            req = item.get("requester") if isinstance(item.get("requester"), dict) else {}
+            item_uid = str(req.get("user_id") or "").strip()
+            if uid and item_uid and item_uid == uid:
+                return True
+            if tag and item_tag and item_tag == tag:
+                return True
+            return False
+
+        cur = snap.get("current")
+        if _matches(cur):
+            return ("running", cur, 0)
+
+        waiting = snap.get("waiting")
+        if isinstance(waiting, list):
+            for idx, item in enumerate(waiting, start=1):
+                if _matches(item):
+                    return ("waiting", item, idx)
+        return None
+
+    async def _find_existing_execution_task(
+        self,
+        client: CloudGameManagerClient,
+        *,
+        game_id: str,
+        user_id: str,
+        account_tag: str = "",
+        match_account_only: bool = False,
+    ) -> tuple[str, dict[str, Any], int] | None:
+        get_snap = getattr(client, "get_queue_snapshot", None)
+        if not callable(get_snap):
+            return None
+        try:
+            snap = await get_snap(history_limit=0)
+        except CGMClientError:
+            snap = None
+        if isinstance(snap, dict):
+            return self._find_duplicate_in_queue_snapshot(
+                snap,
+                game_id=game_id,
+                user_id=user_id,
+                account_tag=account_tag,
+                match_account_only=match_account_only,
+            )
+
+        # Transient error querying CloudGameManager queue -> fall back to local active tracked tasks
+        gid = game_id.strip().lower()
+        uid = str(user_id).strip()
+        tag = str(account_tag or "").strip().lower()
+        async with self._lock:
+            for tracked in self._tracked.values():
+                if tracked.kind == "login_session":
+                    continue
+                if tracked.bg_task is not None and tracked.bg_task.done():
+                    continue
+                if tracked.game_id.lower() != gid:
+                    continue
+                if match_account_only:
+                    if not (tag and tracked.account_tag.lower() == tag):
+                        continue
+                else:
+                    if tracked.user_id != uid and not (tag and tracked.account_tag.lower() == tag):
+                        continue
+                state = "running" if tracked.running_since is not None else "waiting"
+                return (
+                    state,
+                    {
+                        "task_id": tracked.cgm_task_id,
+                        "game_id": tracked.game_id,
+                        "kind": tracked.kind,
+                        "account_tag": tracked.account_tag,
+                        "requester": {
+                            "user_id": tracked.user_id,
+                            "alias": tracked.alias,
+                            "auto_daily": tracked.is_auto_daily,
+                        },
+                    },
+                    0,
+                )
+        return None
+
+    @staticmethod
+    def _format_duplicate_queue_reply(
+        *,
+        game_label: str,
+        cmd_prefix: str,
+        state: str,
+        existing: dict[str, Any],
+        position: int,
+    ) -> str:
+        tid = str(existing.get("task_id") or "").strip()
+        req = existing.get("requester") if isinstance(existing.get("requester"), dict) else {}
+        alias = str(req.get("alias") or existing.get("account_tag") or "").strip()
+        auto_tag = "[自动每日] " if req.get("auto_daily") else ""
+        kind_label = {"single_task": "单任务", "run_tasks": "每日任务"}.get(
+            str(existing.get("kind") or "").strip().lower(), "任务"
+        )
+        parts: list[str] = []
+        if alias:
+            parts.append(f"账号：{alias}")
+        if state == "waiting" and position > 0:
+            parts.append(f"排队第 {position} 位")
+        if tid:
+            parts.append(f"队列号：#{tid}")
+        meta = f"（{' | '.join(parts)}）" if parts else ""
+        if state == "running":
+            return (
+                f"⏳ 你的 {auto_tag}[{game_label}] {kind_label}正在执行中{meta}，"
+                f"请等待本次任务完成后再试，不再重复加入队列。"
+            )
+        cancel_hint = f"\n💡 如需取消排队可发送 {cmd_prefix}取消 #{tid}。" if tid else ""
+        return (
+            f"⏳ 你的 {auto_tag}[{game_label}] {kind_label}已在等待队列中{meta}，"
+            f"无需重复加入队列。{cancel_hint}"
+        )
+
     async def start_task(
         self,
         client: CloudGameManagerClient,
@@ -887,64 +1030,91 @@ class CGMSessionManager:
                 f"请先发送 {cmd_prefix}重新登录 {account.alias}。"
             )
 
-        catalog_tasks: Any = None
-        if single_task_name:
-            raw_single = single_task_name.strip()
-            local_resolved = self.resolve_single_task_key(gid, raw_single, account=account)
-            known_local = (
-                local_resolved != raw_single
-                or raw_single in (PERSONAL_TASK_WHITELIST.get(gid) or ())
-                or raw_single in (account.task_configs or {})
-            )
-            if not known_local and hasattr(client, "list_game_tasks"):
-                with suppress(CGMClientError, Exception):
-                    catalog_tasks = await client.list_game_tasks(gid, auto_wake=False)
-
-        kind, payload, desc = self.build_task_payload(
-            gid,
-            account,
-            default_tasks=sched.default_tasks,
-            single_task_name=single_task_name,
-            catalog_tasks=catalog_tasks,
-        )
-        timeout_sec = sched.task_timeout_seconds
+        dedup_key = (gid, str(user_id))
+        async with self._lock:
+            if dedup_key in self._submitting_run_keys:
+                return f"⏳ 你的 [{sched.display_name}] 任务正在提交入队中，请勿重复发送。"
+            self._submitting_run_keys.add(dedup_key)
 
         try:
-            enq = await client.submit_task(
+            existing_hit = await self._find_existing_execution_task(
+                client,
                 game_id=gid,
-                kind=kind,
+                user_id=str(user_id),
                 account_tag=account.account_tag,
-                payload=payload,
-                source="cloudgameuid",
-                requester={"user_id": str(user_id), "alias": account.alias},
-                timeout_sec=timeout_sec,
+                match_account_only=False,
             )
-        except CGMClientError as exc:
-            return f"❌ 提交 [{sched.display_name}] {desc}失败：{exc.message}"
+            if existing_hit is not None:
+                dup_state, dup_task, dup_pos = existing_hit
+                return self._format_duplicate_queue_reply(
+                    game_label=sched.display_name,
+                    cmd_prefix=cmd_prefix,
+                    state=dup_state,
+                    existing=dup_task,
+                    position=dup_pos,
+                )
 
-        task_obj = enq.get("task") if isinstance(enq.get("task"), dict) else {}
-        cgm_task_id = str(task_obj.get("task_id") or "").strip()
-        pos = int(enq.get("position") or 0)
+            catalog_tasks: Any = None
+            if single_task_name:
+                raw_single = single_task_name.strip()
+                local_resolved = self.resolve_single_task_key(gid, raw_single, account=account)
+                known_local = (
+                    local_resolved != raw_single
+                    or raw_single in (PERSONAL_TASK_WHITELIST.get(gid) or ())
+                    or raw_single in (account.task_configs or {})
+                )
+                if not known_local and hasattr(client, "list_game_tasks"):
+                    with suppress(CGMClientError, Exception):
+                        catalog_tasks = await client.list_game_tasks(gid, auto_wake=False)
 
-        tasks_label = ", ".join(payload.get("tasks") or ([payload["task"]] if "task" in payload else []))
-        tracked = TrackedCGMTask(
-            cgm_task_id=cgm_task_id,
-            game_id=gid,
-            game_label=sched.display_name,
-            kind=kind,
-            user_id=str(user_id),
-            alias=account.alias,
-            account_tag=account.account_tag,
-            send=send,
-            cmd_prefix=cmd_prefix,
-            is_auto_daily=False,
-            tasks_label=tasks_label or desc,
-        )
-        tracked.bg_task = asyncio.create_task(
-            self._watch_execution_task(client, tracked, poll_interval=poll_interval)
-        )
-        async with self._lock:
-            self._tracked[cgm_task_id] = tracked
+            kind, payload, desc = self.build_task_payload(
+                gid,
+                account,
+                default_tasks=sched.default_tasks,
+                single_task_name=single_task_name,
+                catalog_tasks=catalog_tasks,
+            )
+            timeout_sec = sched.task_timeout_seconds
+
+            try:
+                enq = await client.submit_task(
+                    game_id=gid,
+                    kind=kind,
+                    account_tag=account.account_tag,
+                    payload=payload,
+                    source="cloudgameuid",
+                    requester={"user_id": str(user_id), "alias": account.alias},
+                    timeout_sec=timeout_sec,
+                )
+            except CGMClientError as exc:
+                return f"❌ 提交 [{sched.display_name}] {desc}失败：{exc.message}"
+
+            task_obj = enq.get("task") if isinstance(enq.get("task"), dict) else {}
+            cgm_task_id = str(task_obj.get("task_id") or "").strip()
+            pos = int(enq.get("position") or 0)
+
+            tasks_label = ", ".join(payload.get("tasks") or ([payload["task"]] if "task" in payload else []))
+            tracked = TrackedCGMTask(
+                cgm_task_id=cgm_task_id,
+                game_id=gid,
+                game_label=sched.display_name,
+                kind=kind,
+                user_id=str(user_id),
+                alias=account.alias,
+                account_tag=account.account_tag,
+                send=send,
+                cmd_prefix=cmd_prefix,
+                is_auto_daily=False,
+                tasks_label=tasks_label or desc,
+            )
+            tracked.bg_task = asyncio.create_task(
+                self._watch_execution_task(client, tracked, poll_interval=poll_interval)
+            )
+            async with self._lock:
+                self._tracked[cgm_task_id] = tracked
+        finally:
+            async with self._lock:
+                self._submitting_run_keys.discard(dedup_key)
 
         has_user_overrides = bool(filter_allowed_task_configs(gid, account.task_configs))
         override_note = "（已应用你的个人专属配置）" if has_user_overrides else ""
@@ -975,9 +1145,32 @@ class CGMSessionManager:
         except CGMClientError as exc:
             return [f"❌ [{sched.display_name}] 自动每日入队失败：无法连接 CloudGameManager（{exc.message}）"]
 
+        existing_snap: dict[str, Any] | None = None
+        get_snap = getattr(client, "get_queue_snapshot", None)
+        if callable(get_snap):
+            with suppress(CGMClientError):
+                raw_snap = await get_snap(history_limit=0)
+                if isinstance(raw_snap, dict):
+                    existing_snap = raw_snap
+
         summaries: list[str] = []
         timeout_sec = sched.task_timeout_seconds
         for uid, account in queue:
+            if existing_snap is not None:
+                dup = self._find_duplicate_in_queue_snapshot(
+                    existing_snap,
+                    game_id=gid,
+                    user_id=uid,
+                    account_tag=account.account_tag,
+                    match_account_only=True,
+                )
+                if dup is not None:
+                    dup_state, dup_task, _ = dup
+                    dup_tid = str(dup_task.get("task_id") or "")
+                    state_zh = "正在执行" if dup_state == "running" else "已在队列"
+                    summaries.append(f"⏭️ {account.alias} {state_zh} (#{dup_tid})，跳过重复入队")
+                    continue
+
             send = await send_resolver(gid, uid, account)
             kind, payload, desc = self.build_task_payload(
                 gid,
