@@ -425,7 +425,7 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
         start, done = pushed
         self.assertEqual(start[0], {"type": "at", "data": "9001"})
         start_text = start[1]["data"]
-        for expected in ("任务开始执行", "云·鸣潮", "主号", "DailyTask, FarmEchoTask", "#t_watch"):
+        for expected in ("任务开始执行", "云·鸣潮", "主号", "每日任务、刷声骸", "#t_watch"):
             self.assertIn(expected, start_text)
         self.assertNotIn("耗时", start_text)
         self.assertEqual(done[0], {"type": "at", "data": "9001"})
@@ -457,7 +457,7 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(starts), 1)
         self.assertEqual(starts[0][0], {"type": "at", "data": "9001"})
         self.assertIn("[自动每日]", starts[0][1]["data"])
-        self.assertIn("DailyTask", starts[0][1]["data"])
+        self.assertIn("每日任务", starts[0][1]["data"])
         self.assertIn("执行失败", pushed[-1][1]["data"])
 
     async def test_elapsed_falls_back_to_first_running_observation_not_submit_time(self) -> None:
@@ -644,7 +644,7 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
                         poll_interval=0.01,
                     )
                     self.assertIn("开始执行与执行完成时将自动 @ 通知你", reply)
-                    self.assertIn("任务：DailyTask", reply)
+                    self.assertIn("任务：每日任务", reply)
                     summaries = await mgr.enqueue_auto_daily_game(
                         client,
                         game_id="okww",
@@ -661,7 +661,7 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(manual_msgs), 2)
         self.assertEqual(manual_msgs[0][0], {"type": "at", "data": "5555"})
         self.assertIn("任务开始执行", manual_msgs[0][1]["data"])
-        self.assertIn("DailyTask", manual_msgs[0][1]["data"])
+        self.assertIn("每日任务", manual_msgs[0][1]["data"])
         self.assertIn("耗时 4分10秒", manual_msgs[1][1]["data"])
         self.assertEqual(len(auto_msgs), 2)
         self.assertIsInstance(auto_msgs[0], str)  # private chat -> direct message, no @ segment
@@ -1356,7 +1356,7 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(kind_zh, "single_task")
             self.assertEqual(payload_zh["task"], "AnomalyPilgrimage")
-            self.assertEqual(desc_zh, "单任务【AnomalyPilgrimage】")
+            self.assertEqual(desc_zh, "单任务【异象巡礼】")
             self.assertEqual(
                 payload_zh["task_config_overrides"],
                 {
@@ -1443,7 +1443,7 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
                         poll_interval=0.01,
                         single_task_name="异象巡礼",
                     )
-                    self.assertIn("AnomalyPilgrimage", reply_ap)
+                    self.assertIn("任务：异象巡礼", reply_ap)
                     self.assertEqual(list_calls, [])
 
                     reply_ah = await mgr.start_task(
@@ -1456,7 +1456,7 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
                         poll_interval=0.01,
                         single_task_name="异象追猎",
                     )
-                    self.assertIn("AnomalyHunter", reply_ah)
+                    self.assertIn("任务：异象追猎", reply_ah)
                     self.assertEqual(list_calls, [])
 
                     # "自动钓鱼" is not in static fallback -> falls back to live catalog lookup
@@ -1470,7 +1470,7 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
                         poll_interval=0.01,
                         single_task_name="自动钓鱼",
                     )
-                    self.assertIn("FishingTask", reply_fish)
+                    self.assertIn("任务：自动钓鱼", reply_fish)
                     self.assertEqual(list_calls, ["oknte"])
 
                     bg = [t.bg_task for t in mgr._tracked.values() if t.bg_task is not None]
@@ -1869,6 +1869,60 @@ class CGMClientAndSessionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 with patch.object(self.session_mod.asyncio, "sleep", self._fast_sleep()):
                     await mgr.shutdown()
+
+    async def test_task_start_notifications_use_chinese_names_across_all_games(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
+            schedules = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json")
+            schema_cache = self.schedules_mod.CGMSchemaCacheStore(Path(tmp) / "c.json")
+            schema_cache.set(
+                "zzz",
+                {
+                    "tasks": [
+                        {"id": "random_play", "name": "录像店营业"},
+                        {"id": "custom_event", "name": "限时活动"},
+                    ]
+                },
+            )
+            mgr = self.session_mod.CGMSessionManager(
+                bindings=bindings,
+                schedules=schedules,
+                schema_cache=schema_cache,
+            )
+
+            cases = [
+                ("okww", ["DailyTask", "FarmEchoTask", "GardenTask"], "每日任务、刷声骸、自动周常乐园"),
+                ("m7a", ["main", "power", "divergent", "currencywars"], "完整运行、清体力、差分宇宙、货币战争"),
+                ("okef", ["DailyTask", "ActivityRewardTask"], "每日任务、活动奖励"),
+                ("oknte", ["DailyRoutineTask", "AnomalyTask", "AnomalyHunter"], "日常任务、异象界域、异象追猎"),
+                ("bgi", ["one_dragon", "one_dragon:默认配置", "claim_daily_rewards"], "一条龙、一条龙（默认配置）、领取每日奖励"),
+                ("zzz", ["one_dragon", "random_play", "coffee", "custom_event"], "一条龙、录像店营业、咖啡店、限时活动"),
+            ]
+            for gid, raw_tasks, expected_zh in cases:
+                self.assertEqual(mgr.format_tasks_label(gid, raw_tasks), expected_zh)
+
+            # Verify _notify_task_started translates raw English keys too
+            pushed: list = []
+
+            async def _send(payload):
+                pushed.append(payload)
+
+            _send.is_group = False  # type: ignore[attr-defined]
+            tracked = self.session_mod.TrackedCGMTask(
+                cgm_task_id="t_zh_1",
+                game_id="zzz",
+                game_label="绝区零 (OneDragon)",
+                kind="run_tasks",
+                user_id="8001",
+                alias="主号",
+                account_tag="zzz_8001_main",
+                send=_send,
+                cmd_prefix="zod",
+                tasks_label="one_dragon, random_play",
+            )
+            await mgr._notify_task_started(tracked)
+            self.assertEqual(len(pushed), 1)
+            self.assertIn("任务：一条龙、录像店营业 | 队列号：#t_zh_1", pushed[0])
 
 
 if __name__ == "__main__":

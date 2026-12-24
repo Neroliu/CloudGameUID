@@ -533,7 +533,7 @@ async def handle_game_command(bot: Bot, ev: Event, game_id: str, action: str, re
             st = "✅有效" if acc.session_valid else "⚠️需重登"
             daily = " | ⏰自动每日" if acc.auto_daily else ""
             paid_tag = " | 💳钱包优先" if acc.extra_options.get("use_paid_time") else ""
-            tasks = ", ".join(acc.tasks) if acc.tasks else "默认"
+            tasks = _SESSION_MANAGER.format_tasks_label(gid, acc.tasks) if acc.tasks else "默认"
             custom = f" | 专属项:{len(acc.task_configs)}" if acc.task_configs else ""
             lines.append(f"{idx}. {acc.alias}{star} | {st}{daily}{paid_tag} | 任务:{tasks}{custom}")
         lines.append(f"💡 发送 {cmd}任务配置 打开网页自定义每日任务与参数，或 {cmd}运行 立即执行。")

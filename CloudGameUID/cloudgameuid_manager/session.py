@@ -29,6 +29,7 @@ from .user_web import (
     UnifiedLoginSession,
     UnifiedLoginSessionStore,
     build_login_link_message,
+    format_tasks_display_label,
     resolve_task_key_alias,
 )
 from ..utils.sender import (
@@ -307,6 +308,27 @@ class CGMSessionManager:
             known_keys=known_keys,
         )
 
+    def format_tasks_label(
+        self,
+        game_id: str,
+        task_ids: list[str] | tuple[str, ...],
+        *,
+        catalog_tasks: Any = None,
+    ) -> str:
+        """Format task keys into localized Chinese display names for chat replies & notifications."""
+        gid = str(game_id or "").strip().lower()
+        cached_schema = (
+            self.schema_cache.get(gid, allow_stale=True)
+            if self.schema_cache is not None
+            else None
+        )
+        return format_tasks_display_label(
+            gid,
+            task_ids,
+            catalog_tasks=catalog_tasks,
+            schema=cached_schema,
+        )
+
     def build_task_payload(
         self,
         game_id: str,
@@ -345,7 +367,8 @@ class CGMSessionManager:
                 payload["task_config_overrides"] = {resolved_task: overrides[resolved_task]}
             elif overrides:
                 payload["task_config_overrides"] = overrides
-            desc = f"单任务【{resolved_task}】"
+            task_zh = self.format_tasks_label(gid, [resolved_task], catalog_tasks=catalog_tasks) or resolved_task
+            desc = f"单任务【{task_zh}】"
         else:
             kind = "run_tasks"
             sanitized_user_tasks = (
@@ -1098,7 +1121,8 @@ class CGMSessionManager:
             cgm_task_id = str(task_obj.get("task_id") or "").strip()
             pos = int(enq.get("position") or 0)
 
-            tasks_label = ", ".join(payload.get("tasks") or ([payload["task"]] if "task" in payload else []))
+            task_keys = list(payload.get("tasks") or ([payload["task"]] if "task" in payload else []))
+            tasks_label = self.format_tasks_label(gid, task_keys, catalog_tasks=catalog_tasks)
             tracked = TrackedCGMTask(
                 cgm_task_id=cgm_task_id,
                 game_id=gid,
@@ -1201,6 +1225,7 @@ class CGMSessionManager:
 
             task_obj = enq.get("task") if isinstance(enq.get("task"), dict) else {}
             cgm_task_id = str(task_obj.get("task_id") or "").strip()
+            auto_task_keys = list(payload.get("tasks") or ([payload["task"]] if "task" in payload else []))
             tracked = TrackedCGMTask(
                 cgm_task_id=cgm_task_id,
                 game_id=gid,
@@ -1212,7 +1237,7 @@ class CGMSessionManager:
                 send=send,
                 cmd_prefix=cmd_prefix,
                 is_auto_daily=True,
-                tasks_label=", ".join(payload.get("tasks") or ([payload["task"]] if "task" in payload else [])) or desc,
+                tasks_label=self.format_tasks_label(gid, auto_task_keys) or desc,
             )
             tracked.bg_task = asyncio.create_task(
                 self._watch_execution_task(client, tracked, poll_interval=poll_interval)
@@ -1235,9 +1260,15 @@ class CGMSessionManager:
         if tracked.running_since is None:
             tracked.running_since = time.monotonic()
         auto_tag = "[自动每日] " if tracked.is_auto_daily else ""
+        raw_label = str(tracked.tasks_label or "").strip()
+        if raw_label:
+            parts = [p.strip() for p in raw_label.replace("，", ",").replace("、", ",").split(",") if p.strip()]
+            display_tasks = self.format_tasks_label(tracked.game_id, parts) or raw_label
+        else:
+            display_tasks = raw_label
         lines = [
             f"▶️ {auto_tag}[{tracked.game_label}] 账号【{tracked.alias}】任务开始执行",
-            f"任务：{tracked.tasks_label} | 队列号：#{tracked.cgm_task_id}",
+            f"任务：{display_tasks} | 队列号：#{tracked.cgm_task_id}",
         ]
         quota_line = format_cloud_quota_summary(cloud_quota)
         if quota_line:

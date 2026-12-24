@@ -1434,6 +1434,7 @@ class UnifiedLoginWebController:
 # ── Per-User Task Config Web Controller ──
 
 _FALLBACK_TASK_LABELS_ZH: dict[str, str] = {
+    # OK-WW / OK-EF / OK-NTE
     "DailyTask": "每日任务",
     "DailyRoutineTask": "日常任务",
     "AnomalyTask": "异象界域",
@@ -1443,8 +1444,37 @@ _FALLBACK_TASK_LABELS_ZH: dict[str, str] = {
     "FarmEchoTask": "刷声骸",
     "NightmareNestTask": "噩梦巢穴",
     "GardenTask": "自动周常乐园",
+    # M7A (Honkai: Star Rail)
+    "main": "完整运行",
+    "routine": "日常任务",
+    "daily": "每日任务",
+    "power": "清体力",
+    "universe": "模拟宇宙",
+    "divergent": "差分宇宙",
+    "currencywars": "货币战争",
+    "unknowable": "不可知域",
+    "forgottenhall": "混沌回忆",
+    "purefiction": "虚构叙事",
+    "apocalyptic": "末日幻影",
+    # BGI (Genshin Impact) & ZZZ (Zenless Zone Zero OneDragon)
     "one_dragon": "一条龙",
     "claim_daily_rewards": "领取每日奖励",
+    "daily_signin": "每日抽签",
+    "random_play": "录像店营业",
+    "coffee": "咖啡店",
+    "charge_plan": "体力刷本",
+    "engagement_reward": "活跃度奖励",
+    "city_fund": "丽都城募",
+    "ridu_weekly": "丽都周纪",
+    "notorious_hunt": "恶名狩猎",
+    "lost_void": "迷失之地",
+    "suibian_temple": "随便观",
+    "shiyu_defense": "式舆防卫战",
+    "intel_board": "情报板",
+    "drive_disc_dismantle": "驱动盘拆解",
+    "email": "邮件领取",
+    "redemption_code": "兑换码",
+    "game": "仅启动云游戏",
 }
 
 _FALLBACK_FIELD_LABELS_ZH: dict[str, str] = {
@@ -1520,11 +1550,111 @@ _KIND_ALIAS_MAP: dict[str, str] = {
 }
 
 
+def _contains_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
 def _fallback_task_label(task_id: str, raw_label: str) -> str:
     clean_label = str(raw_label or "").strip()
+    if clean_label and clean_label != task_id and _contains_cjk(clean_label):
+        return clean_label
+    if task_id in _FALLBACK_TASK_LABELS_ZH:
+        return _FALLBACK_TASK_LABELS_ZH[task_id]
     if clean_label and clean_label != task_id:
         return clean_label
-    return _FALLBACK_TASK_LABELS_ZH.get(task_id, clean_label or task_id)
+    return clean_label or task_id
+
+
+def format_task_display_name(
+    game_id: str,
+    task_id: str,
+    *,
+    catalog_tasks: Any = None,
+    schema: dict[str, Any] | None = None,
+) -> str:
+    """Resolve a canonical task key (or prefix like ``one_dragon:xxx``) to its Chinese display name."""
+    raw = str(task_id or "").strip()
+    if not raw:
+        return ""
+
+    # Handle BGI named one_dragon config (e.g. "one_dragon:默认配置") before CJK short-circuit
+    if ":" in raw:
+        prefix, suffix = raw.split(":", 1)
+        prefix_clean = prefix.strip()
+        suffix_clean = suffix.strip()
+        if prefix_clean in _FALLBACK_TASK_LABELS_ZH and suffix_clean:
+            return f"{_FALLBACK_TASK_LABELS_ZH[prefix_clean]}（{suffix_clean}）"
+
+    if _contains_cjk(raw):
+        return raw
+
+    needle = raw.lower()
+    candidates: list[str] = []
+
+    def _scan_items(source: Any) -> None:
+        items = source.get("tasks") if isinstance(source, dict) else source
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("class_name") or item.get("id") or item.get("name") or "").strip()
+            if tid != raw and tid.lower() != needle:
+                continue
+            for k in ("name_zh", "display_name", "name", "label"):
+                lbl = str(item.get(k) or "").strip()
+                if lbl and lbl != tid and lbl not in candidates:
+                    candidates.append(lbl)
+
+    _scan_items(catalog_tasks)
+    if isinstance(schema, dict):
+        _scan_items(schema)
+        raw_cfgs = schema.get("task_configs")
+        if isinstance(raw_cfgs, dict):
+            for tid_raw, detail in raw_cfgs.items():
+                tid = str(tid_raw or "").strip()
+                if (tid == raw or tid.lower() == needle) and isinstance(detail, dict):
+                    lbl = str(detail.get("name") or "").strip()
+                    if lbl and lbl != tid and lbl not in candidates:
+                        candidates.append(lbl)
+
+    # Prefer CJK display name from live catalog / cached schema first
+    for lbl in candidates:
+        if _contains_cjk(lbl):
+            return lbl
+
+    # Next use static Chinese fallback table (exact then case-insensitive)
+    if raw in _FALLBACK_TASK_LABELS_ZH:
+        return _FALLBACK_TASK_LABELS_ZH[raw]
+    for k, zh in _FALLBACK_TASK_LABELS_ZH.items():
+        if k.lower() == needle:
+            return zh
+
+    if candidates:
+        return candidates[0]
+    return raw
+
+
+def format_tasks_display_label(
+    game_id: str,
+    task_ids: Iterable[str],
+    *,
+    catalog_tasks: Any = None,
+    schema: dict[str, Any] | None = None,
+    sep: str = "、",
+) -> str:
+    """Format a sequence of task keys into a Chinese display string."""
+    labels: list[str] = []
+    for tid in task_ids:
+        lbl = format_task_display_name(
+            game_id,
+            tid,
+            catalog_tasks=catalog_tasks,
+            schema=schema,
+        )
+        if lbl:
+            labels.append(lbl)
+    return sep.join(labels)
 
 
 def resolve_task_key_alias(
