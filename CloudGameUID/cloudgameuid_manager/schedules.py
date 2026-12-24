@@ -367,6 +367,7 @@ class CGMGameSchedule:
     auto_daily_hour: int = 5
     auto_daily_minute: int = 0
     task_timeout_minutes: int = 30
+    queue_timeout_minutes: int = 0
     default_tasks: list[str] = field(default_factory=list)
 
     @property
@@ -376,6 +377,10 @@ class CGMGameSchedule:
     @property
     def task_timeout_seconds(self) -> int:
         return max(60, int(self.task_timeout_minutes) * 60)
+
+    @property
+    def queue_timeout_seconds(self) -> int:
+        return max(0, int(self.queue_timeout_minutes) * 60)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -439,6 +444,13 @@ class CGMGameSchedule:
             timeout_min = base.task_timeout_minutes
         timeout_min = max(1, min(180, timeout_min))
 
+        raw_q_timeout = raw.get("queue_timeout_minutes", base.queue_timeout_minutes)
+        try:
+            q_timeout_min = int(raw_q_timeout)
+        except (TypeError, ValueError):
+            q_timeout_min = base.queue_timeout_minutes
+        q_timeout_min = max(0, min(180, q_timeout_min))
+
         raw_tasks = raw.get("default_tasks")
         if isinstance(raw_tasks, list):
             tasks = [str(t).strip() for t in raw_tasks if str(t).strip()]
@@ -455,6 +467,7 @@ class CGMGameSchedule:
             auto_daily_hour=hour,
             auto_daily_minute=minute,
             task_timeout_minutes=timeout_min,
+            queue_timeout_minutes=q_timeout_min,
             default_tasks=tasks,
         )
 
@@ -576,6 +589,15 @@ class CGMGameScheduleStore:
                 if not (1 <= timeout_min <= 180):
                     raise ValueError("单任务超时时间需在 1~180 分钟之间")
                 current.task_timeout_minutes = timeout_min
+
+            if "queue_timeout_minutes" in patch and patch["queue_timeout_minutes"] is not None:
+                try:
+                    q_timeout_min = int(patch["queue_timeout_minutes"])
+                except (TypeError, ValueError) as err:
+                    raise ValueError("排队超时时间必须为整数（分钟）") from err
+                if not (0 <= q_timeout_min <= 180):
+                    raise ValueError("云游戏排队超时时间需在 0~180 分钟之间（0 表示跟随单任务超时）")
+                current.queue_timeout_minutes = q_timeout_min
 
             if "default_tasks" in patch and patch["default_tasks"] is not None:
                 raw_tasks = patch["default_tasks"]

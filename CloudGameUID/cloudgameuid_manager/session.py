@@ -1075,6 +1075,9 @@ class CGMSessionManager:
                 catalog_tasks=catalog_tasks,
             )
             timeout_sec = sched.task_timeout_seconds
+            if sched.queue_timeout_seconds > 0:
+                payload["max_queue_time"] = sched.queue_timeout_seconds
+                payload["queue_timeout"] = sched.queue_timeout_seconds
 
             try:
                 enq = await client.submit_task(
@@ -1177,6 +1180,9 @@ class CGMSessionManager:
                 account,
                 default_tasks=sched.default_tasks,
             )
+            if sched.queue_timeout_seconds > 0:
+                payload["max_queue_time"] = sched.queue_timeout_seconds
+                payload["queue_timeout"] = sched.queue_timeout_seconds
             try:
                 enq = await client.submit_task(
                     game_id=gid,

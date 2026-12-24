@@ -96,6 +96,7 @@
     "enabledText": "启用该游戏的每日自动队列执行",
     "dailyTime": "每日执行时间 (HH:MM)",
     "timeout": "单任务超时时间（分钟，1~180）",
+    "queueTimeout": "云游戏排队超时（分钟，0=跟随任务超时）",
     "trigger": "快捷指令触发词（修改后需重载插件）",
     "defaultTasks": "默认每日任务列表（英文逗号分隔）",
     "save": "保存该游戏配置",
@@ -105,6 +106,7 @@
     "confirmDiscard": "当前游戏有未保存的修改，切换游戏将放弃这些修改，是否继续？",
     "invalidTime": "每日执行时间必须为 HH:MM 格式（例如 05:30）",
     "invalidTimeout": "单任务超时时间需为 1~180 之间的整数（分钟）",
+    "invalidQueueTimeout": "云游戏排队超时需为 0~180 之间的整数（分钟，0 表示跟随任务超时）",
     "invalidTrigger": "快捷指令触发词不能为空",
     "invalidTasks": "默认每日任务列表不能为空",
     "disabledShort": "已关闭"

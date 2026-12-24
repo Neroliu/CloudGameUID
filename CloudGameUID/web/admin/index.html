@@ -211,18 +211,22 @@
         </div>
       </div>
 
-      <div class="grid-3" style="margin-top:10px;">
+      <div class="grid-2" style="margin-top:10px;">
         <div class="field">
           <label for="schedTimeInput" data-i18n="sched.dailyTime">每日执行时间 (HH:MM)</label>
           <input id="schedTimeInput" type="time" value="05:00" />
+        </div>
+        <div class="field">
+          <label for="schedTriggerInput" data-i18n="sched.trigger">快捷指令触发词（重载生效）</label>
+          <input id="schedTriggerInput" type="text" placeholder="okww" />
         </div>
         <div class="field">
           <label for="schedTimeoutInput" data-i18n="sched.timeout">单任务超时时间（分钟）</label>
           <input id="schedTimeoutInput" type="number" min="1" max="180" value="30" />
         </div>
         <div class="field">
-          <label for="schedTriggerInput" data-i18n="sched.trigger">快捷指令触发词（重载生效）</label>
-          <input id="schedTriggerInput" type="text" placeholder="okww" />
+          <label for="schedQueueTimeoutInput" data-i18n="sched.queueTimeout">云游戏排队超时（分钟，0=跟随任务超时）</label>
+          <input id="schedQueueTimeoutInput" type="number" min="0" max="180" value="0" />
         </div>
       </div>
 

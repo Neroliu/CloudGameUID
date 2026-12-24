@@ -38,6 +38,7 @@ class CGMBindingsAndSchedulesTests(unittest.TestCase):
                     "auto_daily_enabled": False,
                     "auto_daily_time": "07:15",
                     "task_timeout_minutes": 60,
+                    "queue_timeout_minutes": 25,
                     "trigger": "hsr",
                     "default_tasks": ["main", "universe"],
                 },
@@ -45,6 +46,8 @@ class CGMBindingsAndSchedulesTests(unittest.TestCase):
             self.assertFalse(updated.auto_daily_enabled)
             self.assertEqual(updated.auto_daily_time, "07:15")
             self.assertEqual(updated.task_timeout_minutes, 60)
+            self.assertEqual(updated.queue_timeout_minutes, 25)
+            self.assertEqual(updated.queue_timeout_seconds, 1500)
             self.assertEqual(updated.trigger, "hsr")
             self.assertEqual(updated.default_tasks, ["main", "universe"])
             self.assertEqual(store.resolve_game_id("hsr"), "m7a")

@@ -96,6 +96,7 @@
     "enabledText": "Enable scheduled daily queue execution for this game",
     "dailyTime": "Daily Run Time (HH:MM)",
     "timeout": "Task Timeout (minutes, 1-180)",
+    "queueTimeout": "Cloud Queue Timeout (min, 0=follow task timeout)",
     "trigger": "Shortcut Command Trigger (reload required)",
     "defaultTasks": "Default Daily Tasks (comma-separated)",
     "save": "Save Game Config",
@@ -105,6 +106,7 @@
     "confirmDiscard": "You have unsaved changes for this game. Discard them and switch?",
     "invalidTime": "Daily run time must be in HH:MM format (e.g. 05:30)",
     "invalidTimeout": "Task timeout must be an integer between 1 and 180 minutes",
+    "invalidQueueTimeout": "Cloud queue timeout must be an integer between 0 and 180 minutes (0 follows task timeout)",
     "invalidTrigger": "Shortcut command trigger cannot be empty",
     "invalidTasks": "Default daily tasks cannot be empty",
     "disabledShort": "off"

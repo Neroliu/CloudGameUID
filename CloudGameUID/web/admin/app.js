@@ -611,6 +611,9 @@
     $('schedEnabledCheck').checked = Boolean(sched.auto_daily_enabled);
     $('schedTimeInput').value = sched.auto_daily_time || '05:00';
     $('schedTimeoutInput').value = String(sched.task_timeout_minutes || 30);
+    if ($('schedQueueTimeoutInput')) {
+      $('schedQueueTimeoutInput').value = String(sched.queue_timeout_minutes || 0);
+    }
     $('schedTriggerInput').value = sched.trigger || nextGid;
     $('schedDefaultTasksInput').value = Array.isArray(sched.default_tasks) ? sched.default_tasks.join(', ') : '';
     setSchedDirty(false);
@@ -1215,7 +1218,7 @@
     $('storeGameSelect').onchange = onStoreGameSelected;
     $('schedGameSelect').onchange = () => onSchedGameSelected(false);
 
-    ['schedEnabledCheck', 'schedTimeInput', 'schedTimeoutInput', 'schedTriggerInput', 'schedDefaultTasksInput'].forEach(
+    ['schedEnabledCheck', 'schedTimeInput', 'schedTimeoutInput', 'schedQueueTimeoutInput', 'schedTriggerInput', 'schedDefaultTasksInput'].forEach(
       (id) => {
         const el = $(id);
         if (!el) return;
@@ -1424,6 +1427,14 @@
         showToast(errText, true);
         return;
       }
+      const rawQueueTimeout = $('schedQueueTimeoutInput') ? $('schedQueueTimeoutInput').value.trim() : '0';
+      const queueTimeoutVal = rawQueueTimeout === '' ? 0 : Number(rawQueueTimeout);
+      if (!Number.isInteger(queueTimeoutVal) || queueTimeoutVal < 0 || queueTimeoutVal > 180) {
+        const errText = t('sched.invalidQueueTimeout');
+        setSchedMsg(errText, 'err');
+        showToast(errText, true);
+        return;
+      }
       if (!triggerVal) {
         const errText = t('sched.invalidTrigger');
         setSchedMsg(errText, 'err');
@@ -1447,6 +1458,7 @@
             auto_daily_enabled: $('schedEnabledCheck').checked,
             auto_daily_time: rawTime,
             task_timeout_minutes: timeoutVal,
+            queue_timeout_minutes: queueTimeoutVal,
             trigger: triggerVal,
             default_tasks: tasks,
           }),
