@@ -367,6 +367,8 @@ class CGMSessionManager:
         for key in ("workflow_name", "workflow_step_path", "one_dragon_config", "plan_id"):
             if extra.get(key):
                 payload[key] = extra[key]
+        if "use_paid_time" in extra and extra.get("use_paid_time") is not None:
+            payload["use_paid_time"] = bool(extra["use_paid_time"])
         return kind, payload, desc
 
     async def start_web_login(

@@ -587,6 +587,10 @@ class CGMBindingStore:
                     val = extra_options.get(key)
                     if isinstance(val, str) and val.strip():
                         cleaned_extra[key] = val.strip()
+                if "use_paid_time" in extra_options and extra_options.get("use_paid_time") is not None:
+                    cleaned_extra["use_paid_time"] = bool(extra_options["use_paid_time"])
+                elif "use_paid_time" in (target.extra_options or {}):
+                    cleaned_extra["use_paid_time"] = bool(target.extra_options["use_paid_time"])
                 target.extra_options = cleaned_extra
 
             users[uid] = {
@@ -595,6 +599,31 @@ class CGMBindingStore:
             }
             self._write_raw(payload)
             return target, "ok"
+
+    def set_use_paid_time(
+        self,
+        game_id: str,
+        user_id: str,
+        selector: str | None,
+        *,
+        enabled: bool,
+    ) -> CGMBoundAccount | None:
+        gid = str(game_id or "").strip().lower()
+        uid = str(user_id)
+        with self._lock:
+            payload = self._read_raw()
+            users = self._game_users_locked(payload, gid)
+            accounts, active_alias = self._parse_user_entry(gid, users.get(uid))
+            target = self._resolve_in_accounts(accounts, active_alias, selector)
+            if target is None:
+                return None
+            target.extra_options["use_paid_time"] = bool(enabled)
+            users[uid] = {
+                "active_alias": active_alias,
+                "accounts": [acc.to_dict() for acc in accounts],
+            }
+            self._write_raw(payload)
+            return target
 
     def reset_task_profile(
         self,

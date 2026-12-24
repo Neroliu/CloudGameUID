@@ -301,6 +301,16 @@ _GAME_USER_SUBCOMMANDS: dict[str, str] = {
     "打开自动每日": "auto_daily_on",
     "关闭自动每日": "auto_daily_off",
     "取消自动每日": "auto_daily_off",
+    "开启钱包时长": "paid_time_on",
+    "开启付费时长": "paid_time_on",
+    "钱包时长": "paid_time_on",
+    "付费时长": "paid_time_on",
+    "优先钱包": "paid_time_on",
+    "优先付费": "paid_time_on",
+    "关闭钱包时长": "paid_time_off",
+    "关闭付费时长": "paid_time_off",
+    "免费时长": "paid_time_off",
+    "优先免费": "paid_time_off",
     "自动每日列表": "auto_daily_list",
     "自动每日队列": "auto_daily_list",
     "自动每日": "auto_daily_list",
@@ -404,6 +414,7 @@ def _format_game_help(game_id: str) -> str:
             f"• {cmd}用户列表[全部] / {cmd}切换<序号/别名> / {cmd}解绑<序号/别名>：管理已绑定账号",
             f"• {cmd}运行[序号/别名] / {cmd}单任务<任务名>[ 别名]：按个人配置提交至全局共享队列执行",
             f"• {cmd}开启自动每日[别名] / {cmd}关闭自动每日[别名] / {cmd}自动每日列表：自动每日（{daily_text}，超时 {sched.task_timeout_minutes} 分钟）",
+            f"• {cmd}钱包时长[别名] / {cmd}免费时长[别名]：切换优先使用钱包/付费时长或免费时长",
             f"• {cmd}状态 / {cmd}停止 / {cmd}取消排队 / {cmd}截图：查看队列、停止或查看实时画面",
             f"• {cmd}重置密码 / cg重置密码：无需验证直接重置你的 4 位网页安全密码",
             f"• [仅主人] {cmd}立即自动每日 / {cmd}日志[条数]：手动触发自动每日或查看日志",
@@ -521,9 +532,10 @@ async def handle_game_command(bot: Bot, ev: Event, game_id: str, action: str, re
             star = " ⭐[当前]" if acc.alias == active_alias else ""
             st = "✅有效" if acc.session_valid else "⚠️需重登"
             daily = " | ⏰自动每日" if acc.auto_daily else ""
+            paid_tag = " | 💳钱包优先" if acc.extra_options.get("use_paid_time") else ""
             tasks = ", ".join(acc.tasks) if acc.tasks else "默认"
             custom = f" | 专属项:{len(acc.task_configs)}" if acc.task_configs else ""
-            lines.append(f"{idx}. {acc.alias}{star} | {st}{daily} | 任务:{tasks}{custom}")
+            lines.append(f"{idx}. {acc.alias}{star} | {st}{daily}{paid_tag} | 任务:{tasks}{custom}")
         lines.append(f"💡 发送 {cmd}任务配置 打开网页自定义每日任务与参数，或 {cmd}运行 立即执行。")
         await bot.send("\n".join(lines))
         return
@@ -573,6 +585,25 @@ async def handle_game_command(bot: Bot, ev: Event, game_id: str, action: str, re
             return
         await _remove_auto_daily_subscribe(ev, gid, acc, user_id=user_id)
         await bot.send(f"✅ 已关闭 [{sched.display_name}] 账号【{acc.alias}】的自动每日。")
+        return
+
+    if action in ("paid_time_on", "paid_time_off"):
+        use_paid = action == "paid_time_on"
+        acc = _BINDING_STORE.set_use_paid_time(gid, user_id, rest or None, enabled=use_paid)
+        if acc is None:
+            await bot.send(f"❌ 未找到已绑定账号，请先发送 {cmd}登录。")
+            return
+        if use_paid:
+            await bot.send(
+                f"💳 已将 [{sched.display_name}] 账号【{acc.alias}】切换为：**优先使用钱包/付费时长**。\n"
+                f"下次运行将优先走付费快捷通道（若钱包无可用付费时长则自动回退免费时长）；"
+                f"如需切回免费时长，请发送 `{cmd}免费时长`。"
+            )
+        else:
+            await bot.send(
+                f"🆓 已将 [{sched.display_name}] 账号【{acc.alias}】切换回：**优先使用免费时长**。\n"
+                f"如需切回钱包时长，请发送 `{cmd}钱包时长`。"
+            )
         return
 
     if action == "auto_daily_list":

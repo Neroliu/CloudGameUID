@@ -168,6 +168,32 @@ class CGMBindingsAndSchedulesTests(unittest.TestCase):
             self.assertEqual(migrated.account_tag, "okww_20002_main")
             self.assertTrue(migrated.auto_daily)
 
+    def test_set_use_paid_time_persists_across_task_profile_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.bindings_mod.CGMBindingStore(Path(tmp) / "bindings.json")
+            store.bind_account("zzz", "30003", "主号", "zzz_30003_main", set_active=True, session_valid=True)
+
+            acc = store.set_use_paid_time("zzz", "30003", None, enabled=True)
+            assert acc is not None
+            self.assertTrue(acc.extra_options.get("use_paid_time"))
+
+            # Saving web task config without extra_options["use_paid_time"] must preserve preference
+            updated, status = store.update_task_profile(
+                "zzz",
+                "30003",
+                None,
+                tasks=["one_dragon"],
+                extra_options={},
+            )
+            self.assertEqual(status, "ok")
+            assert updated is not None
+            self.assertTrue(updated.extra_options.get("use_paid_time"))
+
+            # Switching back to free time works cleanly
+            acc2 = store.set_use_paid_time("zzz", "30003", "主号", enabled=False)
+            assert acc2 is not None
+            self.assertFalse(acc2.extra_options.get("use_paid_time"))
+
 
 if __name__ == "__main__":
     unittest.main()
