@@ -764,7 +764,7 @@ async def handle_cg_unified_action(bot: Bot, ev: Event, action: str, rest: str, 
     if action == "config":
         gid = _SCHEDULE_STORE.resolve_game_id(rest) if rest.strip() else ""
         if rest.strip() and not gid:
-            await bot.send(f"❌ 未识别的游戏「{rest.strip()}」，可选：okww / m7a / okef / oknte / bgi。")
+            await bot.send(f"❌ 未识别的游戏「{rest.strip()}」，可选：okww / m7a / okef / oknte / bgi / zod。")
             return True
         await issue_user_config_link(bot, ev, gid or "")
         return True
@@ -772,11 +772,11 @@ async def handle_cg_unified_action(bot: Bot, ev: Event, action: str, rest: str, 
     if action in ("login", "relogin", "run"):
         parts = rest.strip().split(maxsplit=1)
         if not parts or not parts[0]:
-            await bot.send(f"用法：{cmd}{action} <游戏名(okww/m7a/okef/oknte/bgi)> [账号别名]")
+            await bot.send(f"用法：{cmd}{action} <游戏名(okww/m7a/okef/oknte/bgi/zod)> [账号别名]")
             return True
         gid = _SCHEDULE_STORE.resolve_game_id(parts[0])
         if not gid:
-            await bot.send(f"❌ 未识别的游戏「{parts[0]}」，支持：okww(鸣潮) / m7a(星铁) / okef(终末地) / oknte(异环) / bgi(原神)。")
+            await bot.send(f"❌ 未识别的游戏「{parts[0]}」，支持：okww(鸣潮) / m7a(星铁) / okef(终末地) / oknte(异环) / bgi(原神) / zod(绝区零)。")
             return True
         sub_rest = parts[1].strip() if len(parts) > 1 else ""
         await handle_game_command(bot, ev, gid, action, sub_rest)
@@ -862,7 +862,7 @@ async def handle_cg_unified_action(bot: Bot, ev: Event, action: str, rest: str, 
     return False
 
 
-# ── Register Per-Game SVs (okww / m7a / okef / oknte / bgi) ──
+# ── Register Per-Game SVs (okww / m7a / okef / oknte / bgi / zzz) ──
 
 
 def _register_per_game_svs() -> None:

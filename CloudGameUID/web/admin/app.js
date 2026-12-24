@@ -353,7 +353,8 @@
   }
 
   function getGameTransportMode(cat) {
-    const raw = cat && cat.instance && cat.instance.transport_mode;
+    const raw = (cat && cat.instance && cat.instance.transport_mode)
+      || (cat && cat.spec && cat.spec.default_transport_mode);
     const mode = String(raw || 'browser').trim().toLowerCase();
     return mode === 'native' ? 'native' : 'browser';
   }

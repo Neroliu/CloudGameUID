@@ -765,7 +765,7 @@ class CloudGameManagerClient:
             raise
 
     async def login_qrcode_start(self, game_id: str, *, account_tag: str = "") -> dict[str, Any]:
-        # m7a & bgi expose POST /api/cloudgame/login/qrcode/start;
+        # m7a, bgi & zzz expose POST /api/cloudgame/login/qrcode/start;
         # okef & oknte expose GET /api/cloudgame/login/qrcode?refresh=false
         body: dict[str, Any] = {"account_tag": account_tag} if account_tag else {}
         try:

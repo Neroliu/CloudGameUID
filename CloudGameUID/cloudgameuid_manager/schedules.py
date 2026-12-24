@@ -10,7 +10,7 @@ from typing import Any
 
 from ..utils.sender import sanitize_token
 
-SUPPORTED_GAME_IDS: tuple[str, ...] = ("okww", "m7a", "okef", "oknte", "bgi")
+SUPPORTED_GAME_IDS: tuple[str, ...] = ("okww", "m7a", "okef", "oknte", "bgi", "zzz")
 
 DEFAULT_GAME_METADATA: dict[str, dict[str, Any]] = {
     "okww": {
@@ -68,6 +68,17 @@ DEFAULT_GAME_METADATA: dict[str, dict[str, Any]] = {
         "login_modes": ["qrcode", "text", "captcha"],
         "locked_task_fields": {},
     },
+    "zzz": {
+        "display_name": "绝区零 (OneDragon)",
+        "trigger": "zod",
+        "auto_daily_enabled": True,
+        "auto_daily_hour": 7,
+        "auto_daily_minute": 0,
+        "task_timeout_minutes": 40,
+        "default_tasks": ["one_dragon"],
+        "login_modes": ["qrcode"],
+        "locked_task_fields": {},
+    },
 }
 
 GAME_ALIASES: dict[str, str] = {
@@ -94,6 +105,12 @@ GAME_ALIASES: dict[str, str] = {
     "gi": "bgi",
     "原神": "bgi",
     "云原神": "bgi",
+    "zzz": "zzz",
+    "zod": "zzz",
+    "nap": "zzz",
+    "绝区零": "zzz",
+    "云绝区零": "zzz",
+    "绝区零一条龙": "zzz",
 }
 
 # Per-game personal daily/weekly task whitelist (only allowed tasks appear in user config & execute)
@@ -130,6 +147,24 @@ PERSONAL_TASK_WHITELIST: dict[str, tuple[str, ...]] = {
     "bgi": (
         "one_dragon",
         "claim_daily_rewards",
+    ),
+    "zzz": (
+        "one_dragon",
+        "daily_signin",
+        "random_play",
+        "coffee",
+        "charge_plan",
+        "engagement_reward",
+        "city_fund",
+        "ridu_weekly",
+        "notorious_hunt",
+        "lost_void",
+        "suibian_temple",
+        "shiyu_defense",
+        "intel_board",
+        "drive_disc_dismantle",
+        "email",
+        "redemption_code",
     ),
 }
 

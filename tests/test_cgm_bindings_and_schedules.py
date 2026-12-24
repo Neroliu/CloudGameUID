@@ -24,9 +24,13 @@ class CGMBindingsAndSchedulesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "schedules.json")
             all_scheds = store.list_all()
-            self.assertEqual([s.game_id for s in all_scheds], ["okww", "m7a", "okef", "oknte", "bgi"])
+            self.assertEqual([s.game_id for s in all_scheds], ["okww", "m7a", "okef", "oknte", "bgi", "zzz"])
             self.assertEqual(store.get("okww").auto_daily_time, "04:30")
             self.assertEqual(store.get("bgi").task_timeout_minutes, 45)
+            zzz_sched = store.get("zzz")
+            self.assertEqual(zzz_sched.trigger, "zod")
+            self.assertEqual(zzz_sched.default_tasks, ["one_dragon"])
+            self.assertEqual(self.schedules_mod.DEFAULT_GAME_METADATA["zzz"]["login_modes"], ["qrcode"])
 
             updated = store.update(
                 "m7a",
@@ -46,6 +50,13 @@ class CGMBindingsAndSchedulesTests(unittest.TestCase):
             self.assertEqual(store.resolve_game_id("hsr"), "m7a")
             self.assertEqual(store.resolve_game_id("原神"), "bgi")
             self.assertEqual(store.resolve_game_id("异环"), "oknte")
+            self.assertEqual(store.resolve_game_id("绝区零"), "zzz")
+            self.assertEqual(store.resolve_game_id("云绝区零"), "zzz")
+            self.assertEqual(store.resolve_game_id("zod"), "zzz")
+            self.assertEqual(store.resolve_game_id("nap"), "zzz")
+            self.assertTrue(self.schedules_mod.is_task_allowed_for_game("zzz", "one_dragon"))
+            self.assertTrue(self.schedules_mod.is_task_allowed_for_game("zzz", "charge_plan"))
+            self.assertFalse(self.schedules_mod.is_task_allowed_for_game("zzz", "game"))
 
             with self.assertRaises(ValueError):
                 store.update("okww", {"auto_daily_time": "25:99"})

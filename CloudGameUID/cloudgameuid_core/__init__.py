@@ -135,8 +135,8 @@ def _format_cg_help(cmd: str) -> str:
         f"• [仅主人] {cmd}清空队列 / {cmd}强停全部 / {cmd}立即自动每日：全局队列与定时控制",
         "",
         "📦 CloudGameManager 支持快捷指令（默认触发词，可在管理控制台修改）：",
-        "• okww（鸣潮） / m7a（星穹铁道） / okef（终末地） / oknte（异环） / bgi（原神 BetterGI）",
-        "  例：okww登录 / okww任务配置 / m7a登录 / bgi运行（发送 <触发词>帮助 查看完整说明）",
+        "• okww（鸣潮） / m7a（星穹铁道） / okef（终末地） / oknte（异环） / bgi（原神 BetterGI） / zod（绝区零 OneDragon）",
+        "  例：okww登录 / m7a任务配置 / zod登录 / zod运行（发送 <触发词>帮助 查看完整说明）",
     ]
     adapters = GLOBAL_GAME_REGISTRY.all_adapters()
     if adapters:
