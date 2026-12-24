@@ -504,6 +504,21 @@ class CloudGameManagerClient:
     async def get_game_screenshot(self, game_id: str) -> tuple[bytes, str]:
         return await self.game_bytes(game_id, "/api/backend/screenshot", timeout=20.0)
 
+    async def get_game_cloud_status(self, game_id: str) -> dict[str, Any]:
+        try:
+            payload = await self.game_json(
+                game_id,
+                "GET",
+                "/api/cloudgame/status",
+                auto_wake=False,
+                timeout=8.0,
+                require_success=False,
+            )
+        except CGMClientError:
+            return {}
+        data = payload.get("data")
+        return data if isinstance(data, dict) else {}
+
     async def get_game_logs(self, game_id: str, *, limit: int = 40) -> list[Any]:
         payload = await self.game_json(
             game_id,
