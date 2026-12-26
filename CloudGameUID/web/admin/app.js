@@ -2,11 +2,57 @@
   'use strict';
 
   const API_BASE = '/api/cloudgameuid/admin';
+  const sdk = window.GsHubPlugin;
+
+  function t(key, vars) {
+    if (sdk && typeof sdk.t === 'function') {
+      const out = sdk.t(key, vars);
+      if (out !== key) return out;
+    }
+    return key;
+  }
   const $ = (id) => document.getElementById(id);
+
+  const GAME_THEMES = {
+    okww: { glyph: '鸣' },
+    m7a: { glyph: '穹' },
+    okef: { glyph: '终' },
+    oknte: { glyph: '环' },
+    bgi: { glyph: '原' },
+    zzz: { glyph: '绝' },
+  };
+
+  const GAME_NAMES = {
+    okww: { zh: '鸣潮', en: 'Wuthering Waves' },
+    m7a: { zh: '崩坏：星穹铁道', en: 'Honkai: Star Rail' },
+    okef: { zh: '明日方舟：终末地', en: 'Arknights: Endfield' },
+    oknte: { zh: '异环', en: 'Neverness to Everness' },
+    bgi: { zh: '原神', en: 'Genshin Impact' },
+    zzz: { zh: '绝区零', en: 'Zenless Zone Zero' },
+  };
+
+  const GAME_LOGOS_PRESENT = { okww: 1, m7a: 1, okef: 1, oknte: 1, bgi: 1, zzz: 1 };
+
+  function setAttr(el, name, value) {
+    if (el && typeof el.setAttribute === 'function') el.setAttribute(name, value);
+  }
+
+  function gameNames(spec) {
+    const gid = String((spec && spec.id) || '').toLowerCase();
+    if (GAME_NAMES[gid]) return GAME_NAMES[gid];
+    const raw = String((spec && spec.game_name) || '').trim();
+    const matched = raw.match(/^(.*?)[（(]\s*([^（）()]+?)\s*[）)]$/);
+    if (matched) return { zh: matched[1].trim(), en: matched[2].trim() };
+    return { zh: raw || String((spec && spec.name) || gid), en: String((spec && spec.name) || gid) };
+  }
 
   let overview = null;
   let accountsData = null;
   let activeJobTimer = null;
+  const jobPanels = new Map();
+  const pollingJobs = new Set();
+  const finishedJobIds = new Set();
+  const gameUpdateChecks = new Map();
   let mgrUpdateJobTimer = null;
   let mgrReconnectTimer = null;
   let mgrActiveJobId = '';
@@ -25,13 +71,10 @@
   let accOnlyAutoDaily = false;
   let accSearchText = '';
   let accActionBusy = false;
-
-  function t(key, vars) {
-    if (window.GsHubPlugin && typeof window.GsHubPlugin.t === 'function') {
-      return window.GsHubPlugin.t(key, vars);
-    }
-    return key;
-  }
+  let activePage = 'console';
+  let settingsLoaded = false;
+  let settingsSaving = false;
+  let queueData = null;
 
   function applyI18n() {
     document.title = t('title');
@@ -49,6 +92,20 @@
         el.placeholder = translated;
       }
     });
+    document.querySelectorAll('[data-i18n-title]').forEach((el) => {
+      const k = el.getAttribute('data-i18n-title');
+      const translated = t(k);
+      if (translated && translated !== k) {
+        el.title = translated;
+      }
+    });
+    document.querySelectorAll('[data-i18n-aria-label]').forEach((el) => {
+      const k = el.getAttribute('data-i18n-aria-label');
+      const translated = t(k);
+      if (translated && translated !== k) {
+        setAttr(el, 'aria-label', translated);
+      }
+    });
   }
 
   function showToast(msg, isError) {
@@ -60,7 +117,48 @@
   }
 
   async function api(path, opts) {
-    return window.GsHubPlugin.api(API_BASE + path, opts);
+    if (!sdk || typeof sdk.api !== 'function') {
+      throw new Error('GsHubPlugin SDK unavailable');
+    }
+    return sdk.api(API_BASE + String(path || ''), opts);
+  }
+
+  // AstrBot 的沙箱 iframe 没有 allow-modals，window.confirm 会被静默拦截，这里用页内对话框代替。
+  function confirmDialog(message) {
+    return new Promise((resolve) => {
+      const overlay = document.createElement('div');
+      overlay.className = 'cg-confirm-overlay';
+      const box = document.createElement('div');
+      box.className = 'cg-confirm-box';
+      const text = document.createElement('p');
+      text.className = 'cg-confirm-text';
+      text.textContent = String(message || '');
+      const actions = document.createElement('div');
+      actions.className = 'cg-confirm-actions';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'btn secondary';
+      cancelBtn.textContent = t('common.cancel');
+      const okBtn = document.createElement('button');
+      okBtn.type = 'button';
+      okBtn.className = 'btn primary';
+      okBtn.textContent = t('common.confirm');
+      actions.appendChild(cancelBtn);
+      actions.appendChild(okBtn);
+      box.appendChild(text);
+      box.appendChild(actions);
+      overlay.appendChild(box);
+      document.body.appendChild(overlay);
+      const close = (result) => {
+        overlay.remove();
+        resolve(result);
+      };
+      cancelBtn.onclick = () => close(false);
+      okBtn.onclick = () => close(true);
+      overlay.onclick = (ev) => {
+        if (ev.target === overlay) close(false);
+      };
+    });
   }
 
   function stopJobPolling() {
@@ -68,6 +166,20 @@
       clearInterval(activeJobTimer);
       activeJobTimer = null;
     }
+  }
+
+  function syncJobTimer() {
+    if (pollingJobs.size > 0) {
+      if (!activeJobTimer) {
+        activeJobTimer = setInterval(() => {
+          pollingJobs.forEach((jobId) => {
+            void pollJobOnce(jobId);
+          });
+        }, 2000);
+      }
+      return;
+    }
+    stopJobPolling();
   }
 
   function stopMgrUpdateJobPolling() {
@@ -145,19 +257,12 @@
     const remKey = String(st.remote_sha || '').trim() || 'latest';
     if (mgrLastAutoNotifiedSha === remKey) return;
     mgrLastAutoNotifiedSha = remKey;
-    const shaLabel = shortSha(st.remote_sha) || 'latest';
-    const msg = t('mgrUpdate.autoCheckFound', { sha: shaLabel });
-    setMgrUpdateMsg(t('mgrUpdate.checkFound', { sha: shaLabel }), 'ok');
-    showToast(msg, false);
+    showToast(t('mgrUpdate.autoCheckFound', { sha: shortSha(st.remote_sha) || 'latest' }), false);
   }
 
   async function maybeAutoCheckManagerUpdate() {
-    if (mgrAutoUpdateChecked || mgrUpdateChecking || mgrUpdateApplying || mgrReconnecting || mgrActiveJobId) {
-      return;
-    }
-    if (!overview || !overview.connected || !overview.manager_update || typeof overview.manager_update !== 'object') {
-      return;
-    }
+    if (mgrAutoUpdateChecked || mgrUpdateChecking || mgrUpdateApplying || mgrReconnecting || mgrActiveJobId) return;
+    if (!overview || !overview.connected || !overview.manager_update || typeof overview.manager_update !== 'object') return;
     const st = overview.manager_update;
     const activeJob = st.active_job && ['pending', 'running'].includes(st.active_job.status) ? st.active_job : null;
     if (activeJob) {
@@ -169,12 +274,9 @@
     renderManagerUpdate();
     try {
       const data = await api('/manager/update/check', { method: 'POST' });
-      if (overview && data && typeof data === 'object') {
-        overview.manager_update = data;
-      }
+      if (overview && data && typeof data === 'object') overview.manager_update = data;
       notifyMgrUpdateIfAvailable(data);
     } catch (_) {
-      // Silent on initial background check failure; still surface cached update notice if present
       notifyMgrUpdateIfAvailable(overview && overview.manager_update);
     } finally {
       mgrUpdateChecking = false;
@@ -183,11 +285,9 @@
   }
 
   function renderManagerUpdate() {
+    renderManagerUpdateBanner();
     const box = $('mgrUpdateBox');
-    if (!box) {
-      renderManagerUpdateBanner();
-      return;
-    }
+    if (!box) return;
     const connected = Boolean(overview && overview.connected);
     const st = overview && overview.manager_update && typeof overview.manager_update === 'object'
       ? overview.manager_update
@@ -195,7 +295,6 @@
 
     if (!connected && !mgrReconnecting && !mgrActiveJobId) {
       box.classList.add('hidden');
-      renderManagerUpdateBanner();
       return;
     }
     box.classList.remove('hidden');
@@ -303,7 +402,6 @@
     if (activeJob && activeJob.job_id && !mgrActiveJobId && !mgrReconnecting) {
       startMgrUpdateJobPolling(activeJob.job_id, String(info.current_sha || ''));
     }
-    renderManagerUpdateBanner();
   }
 
   function getCatalogItem(gameId) {
@@ -324,6 +422,13 @@
     return { text: t('status.stopped'), cls: 'warn' };
   }
 
+  function statusDotClass(cls) {
+    if (cls === 'ok') return 'ok';
+    if (cls === 'warn') return 'warn';
+    if (cls === 'err') return 'err';
+    return 'idle';
+  }
+
   function renderConnection() {
     const conn = (overview && overview.connection) || {};
     $('serverUrlInput').value = conn.server_url || '';
@@ -333,18 +438,11 @@
       ? t('conn.tokenSetPlaceholder')
       : t('conn.tokenEmptyPlaceholder');
 
-    const badge = $('connBadge');
     if (overview && overview.connected) {
-      badge.className = 'pill ok';
-      badge.textContent = `CloudGameManager v${overview.manager_version || ''}`;
       $('connMsg').textContent = '';
     } else if (conn.server_url) {
-      badge.className = 'pill err';
-      badge.textContent = t('conn.disconnected');
       $('connMsg').textContent = (overview && overview.error) || '';
     } else {
-      badge.className = 'pill muted-pill';
-      badge.textContent = t('conn.unconfigured');
       $('connMsg').textContent = '';
     }
 
@@ -353,8 +451,7 @@
   }
 
   function getGameTransportMode(cat) {
-    const raw = (cat && cat.instance && cat.instance.transport_mode)
-      || (cat && cat.spec && cat.spec.default_transport_mode);
+    const raw = cat && cat.instance && cat.instance.transport_mode;
     const mode = String(raw || 'browser').trim().toLowerCase();
     return mode === 'native' ? 'native' : 'browser';
   }
@@ -414,14 +511,12 @@
     const selectedMode = sel.value === 'native' ? 'native' : 'browser';
 
     if (pillEl) {
+      pillEl.classList.toggle('hidden', !installed);
       if (installed) {
-        pillEl.classList.remove('hidden');
-        pillEl.className = 'pill ' + (savedMode === 'native' ? 'info' : 'muted-pill');
+        pillEl.className = savedMode === 'native' ? 'pill info' : 'pill muted-pill';
         pillEl.textContent = savedMode === 'native'
           ? t('store.transportNativeShort')
           : t('store.transportBrowserShort');
-      } else {
-        pillEl.classList.add('hidden');
       }
     }
 
@@ -456,24 +551,28 @@
   function renderStoreDropdown() {
     renderNativeSidecarBadge();
     const sel = $('storeGameSelect');
-    const prev = sel.value;
+    const prev = activeSchedGameId || sel.value;
     sel.replaceChildren();
-    const catalog = (overview && overview.catalog) || [];
+    const entries = getSwitcherEntries();
 
-    if (!catalog.length) {
+    if (!entries.length) {
       const opt = document.createElement('option');
       opt.value = '';
       opt.textContent = overview && overview.connected ? t('store.empty') : t('store.needConnect');
       sel.appendChild(opt);
-      $('storeStatusBadge').className = 'pill muted-pill';
-      $('storeStatusBadge').textContent = '-';
+      activeSchedGameId = '';
       $('storeGameMeta').classList.add('hidden');
+      if ($('storeEmptyHint')) {
+        $('storeEmptyHint').textContent = overview && overview.connected ? t('store.empty') : t('store.needConnect');
+        $('storeEmptyHint').classList.remove('hidden');
+      }
       updateStoreButtons(null);
       updateTransportControls(null);
+      renderGameSwitcher();
       return;
     }
 
-    catalog.forEach((item) => {
+    entries.forEach((item) => {
       const spec = item.spec || {};
       const st = statusLabelForGame(item);
       const modeSuffix = item.installed && getGameTransportMode(item) === 'native'
@@ -485,57 +584,305 @@
       sel.appendChild(opt);
     });
 
-    if (prev && catalog.some((c) => c.spec && c.spec.id === prev)) {
+    if (prev && entries.some((c) => c.spec && c.spec.id === prev)) {
       sel.value = prev;
+    } else if (entries[0].spec && entries[0].spec.id) {
+      sel.value = entries[0].spec.id;
     }
-    onStoreGameSelected();
+    onStoreGameSelected(true);
+  }
+
+  function getSwitcherEntries() {
+    const catalog = ((overview && overview.catalog) || []).filter((item) => item && item.spec && item.spec.id);
+    const entries = catalog.slice();
+    const seen = new Set(entries.map((item) => String(item.spec.id)));
+    ((overview && overview.schedules) || []).forEach((s) => {
+      if (!s || !s.game_id || seen.has(s.game_id)) return;
+      seen.add(s.game_id);
+      entries.push({
+        spec: {
+          id: s.game_id,
+          name: String(s.game_id).toUpperCase(),
+          game_name: s.display_name || s.game_id,
+          description: '',
+          tags: [],
+        },
+      });
+    });
+    return entries;
+  }
+
+  function gameGlyph(spec) {
+    const gid = String((spec && spec.id) || '');
+    if (GAME_THEMES[gid]) return GAME_THEMES[gid].glyph;
+    const label = String((spec && (spec.game_name || spec.name)) || gid || '?');
+    return label.slice(0, 1);
+  }
+
+  function renderGameSwitcher() {
+    const host = $('gameSwitcher');
+    if (!host) return;
+    host.replaceChildren();
+    const entries = getSwitcherEntries();
+    if (!entries.length) {
+      host.appendChild(createEl('p', 'muted switcher-empty', overview && overview.connected ? t('store.empty') : t('store.needConnect')));
+      return;
+    }
+    entries.forEach((item) => {
+      const spec = item.spec || {};
+      const gid = String(spec.id || '');
+      const st = statusLabelForGame(item);
+      const names = gameNames(spec);
+      const schedule = getScheduleItem(gid);
+      const trigger = String((schedule && schedule.trigger) || gid);
+      const installed = Boolean(item && item.installed);
+      const running = Boolean(installed && item.process && item.process.running);
+      const busy = Boolean(item && item.active_job && ['pending', 'running'].includes(item.active_job.status));
+      const canToggle = Boolean(overview && overview.connected && installed && !busy);
+      const hasLogo = Boolean(GAME_LOGOS_PRESENT[gid]);
+
+      const card = document.createElement('div');
+      card.className = 'game-card art-' + gid + (gid === activeSchedGameId ? ' is-active' : '');
+      card.tabIndex = 0;
+      setAttr(card, 'role', 'tab');
+      setAttr(card, 'aria-selected', gid === activeSchedGameId ? 'true' : 'false');
+      card.onclick = () => selectGame(gid);
+      card.onkeydown = (ev) => {
+        if (ev && (ev.key === 'Enter' || ev.key === ' ') && typeof ev.preventDefault === 'function') {
+          ev.preventDefault();
+          selectGame(gid);
+        }
+      };
+
+      const art = createEl('span', 'game-card-art art-' + gid + (hasLogo ? ' has-logo' : ''));
+      if (!hasLogo) art.appendChild(createEl('span', 'game-card-glyph', gameGlyph(spec)));
+      const power = document.createElement('button');
+      power.type = 'button';
+      power.className = 'game-switch' + (running ? ' is-on' : '') + (canToggle ? '' : ' is-disabled');
+      power.disabled = !canToggle;
+      power.title = running ? t('store.stop') : t('store.start');
+      setAttr(power, 'role', 'switch');
+      setAttr(power, 'aria-checked', running ? 'true' : 'false');
+      setAttr(power, 'aria-label', `${running ? t('store.stop') : t('store.start')} ${names.zh}`);
+      power.onclick = (ev) => toggleGamePower(gid, running, ev);
+      const track = createEl('span', 'game-switch-track');
+      track.appendChild(createEl('span', 'game-switch-thumb'));
+      power.appendChild(track);
+
+      const text = createEl('div', 'game-card-text');
+      text.appendChild(createEl('strong', 'game-card-name', names.zh));
+      text.appendChild(createEl('span', 'game-card-en', names.en));
+      const meta = createEl('div', 'game-card-meta');
+      meta.appendChild(createEl('span', 'game-card-code', trigger));
+      const status = createEl('span', 'game-card-status');
+      status.appendChild(createEl('span', 'status-dot ' + statusDotClass(st.cls)));
+      status.appendChild(createEl('span', '', st.text));
+      meta.appendChild(status);
+      text.appendChild(meta);
+      card.append(art, text, power);
+      host.appendChild(card);
+    });
+  }
+
+  async function selectGame(gid) {
+    if (!gid || gid === activeSchedGameId) return;
+    if (schedDirty && activeSchedGameId) {
+      if (!(await confirmDialog(t('sched.confirmDiscard')))) return;
+    }
+    const sel = $('storeGameSelect');
+    if (sel) sel.value = gid;
+    onStoreGameSelected(true);
+  }
+
+  // 首页的「全部游戏调度概览」点游戏 → 切到「游戏控制台」并选中它
+  function openGameInConsole(gid) {
+    if (!gid) return;
+    if (activePage !== 'console') setActivePage('console');
+    if (gid !== activeSchedGameId) selectGame(gid);
+  }
+
+  async function toggleGamePower(gid, running, ev) {
+    if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+    if (!gid) return;
+    if (gid !== activeSchedGameId) {
+      if (schedDirty && activeSchedGameId) {
+        if (!(await confirmDialog(t('sched.confirmDiscard')))) return;
+      }
+      const sel = $('storeGameSelect');
+      if (sel) sel.value = gid;
+      onStoreGameSelected(true);
+    }
+    await runGameAction(running ? 'stop' : 'start', gid);
   }
 
   function updateStoreButtons(cat) {
     const hasCat = Boolean(cat && overview && overview.connected);
     const installed = Boolean(hasCat && cat.installed);
-    const running = Boolean(installed && cat.process && cat.process.running);
     const busy = Boolean(hasCat && cat.active_job && ['pending', 'running'].includes(cat.active_job.status));
 
-    $('installGameBtn').disabled = !hasCat || installed || busy;
-    $('updateGameBtn').disabled = !installed || busy;
-    $('startGameBtn').disabled = !installed || running || busy;
-    $('stopGameBtn').disabled = !installed || !running || busy;
+    // 没安装只给「安装游戏」，安装了只给「更新游戏」——两个按钮不同时出现
+    const installBtn = $('installGameBtn');
+    if (installBtn) {
+      installBtn.classList.toggle('hidden', installed);
+      installBtn.disabled = !hasCat || busy;
+    }
+    const updateBtn = $('updateGameBtn');
+    if (updateBtn) {
+      updateBtn.classList.toggle('hidden', !installed);
+      updateBtn.disabled = busy;
+    }
     $('restartGameBtn').disabled = !installed || busy;
     $('uninstallGameBtn').disabled = !installed || busy;
   }
 
-  function onStoreGameSelected() {
-    const gid = $('storeGameSelect').value;
-    const cat = getCatalogItem(gid);
-    updateStoreButtons(cat);
+  function gameUpdateCacheKey(gid, cat, spec) {
+    const inst = (cat && cat.instance) || {};
+    const repo = String(inst.repo_url || (spec && spec.default_repo_url) || '').trim();
+    const branch = String(inst.branch || (spec && spec.default_branch) || 'main').trim();
+    const commit = String(inst.commit_sha || '').trim();
+    return `${gid}|${repo}|${branch}|${commit}`;
+  }
 
-    if (!cat || !cat.spec) {
-      $('storeGameMeta').classList.add('hidden');
-      $('storeStatusBadge').className = 'pill muted-pill';
-      $('storeStatusBadge').textContent = '-';
-      setStoreTransportMsg('', '');
-      updateTransportControls(null);
+  function setGameUpdateStatus(text, highlight) {
+    const statusEl = $('gameUpdateStatus');
+    if (statusEl) {
+      statusEl.textContent = text || '';
+      statusEl.className = 'muted inline-msg game-update-status' + (highlight ? ' is-update' : '');
+    }
+    const updateBtn = $('updateGameBtn');
+    if (updateBtn) updateBtn.className = 'btn ' + (highlight ? 'primary' : 'secondary');
+  }
+
+  function applyGameUpdateCheck(gid, key) {
+    if (gid !== activeSchedGameId) return;
+    const entry = gameUpdateChecks.get(key);
+    if (!entry || entry.status === 'loading') {
+      setGameUpdateStatus(t('store.updateCheckLoading'), false);
       return;
     }
-    const spec = cat.spec;
+    if (entry.status === 'available') {
+      setGameUpdateStatus(
+        t('store.updateAvailable', {
+          current: shortSha(entry.currentSha) || '-',
+          remote: shortSha(entry.remoteSha) || '-',
+        }),
+        true
+      );
+      return;
+    }
+    if (entry.status === 'latest') {
+      setGameUpdateStatus(t('store.updateLatest'), false);
+      return;
+    }
+    setGameUpdateStatus(t('store.updateUnknown'), false);
+  }
+
+  function ensureGameUpdateCheck(gid, cat, spec) {
+    if (!cat || !cat.installed) {
+      setGameUpdateStatus('', false);
+      return;
+    }
+    const key = gameUpdateCacheKey(gid, cat, spec);
+    if (gameUpdateChecks.has(key)) {
+      applyGameUpdateCheck(gid, key);
+      return;
+    }
+    gameUpdateChecks.set(key, { status: 'loading' });
+    applyGameUpdateCheck(gid, key);
+    api(`/games/${encodeURIComponent(gid)}/update/check`)
+      .then((data) => {
+        const result = data && typeof data === 'object' ? data : {};
+        const entry = { status: 'unknown', currentSha: '', remoteSha: '' };
+        if (result.checkable === false || typeof result.update_available !== 'boolean') {
+          entry.status = 'unknown';
+        } else if (result.update_available) {
+          entry.status = 'available';
+          entry.currentSha = String(result.current_sha || '');
+          entry.remoteSha = String(result.remote_sha || '');
+        } else {
+          entry.status = 'latest';
+        }
+        gameUpdateChecks.set(key, entry);
+      })
+      .catch(() => {
+        gameUpdateChecks.set(key, { status: 'unknown' });
+      })
+      .finally(() => {
+        if (activeSchedGameId === gid) applyGameUpdateCheck(gid, key);
+      });
+  }
+
+  function onStoreGameSelected(forceReload) {
+    const gid = $('storeGameSelect').value;
+    const cat = getCatalogItem(gid);
+    const entry = getSwitcherEntries().find((item) => item.spec && item.spec.id === gid) || null;
+    if (gid && entry) activeSchedGameId = gid;
+    syncActiveJobsFromOverview();
+    updateStoreButtons(cat);
+    renderGameSwitcher();
+    renderOverviewTable();
+
+    const heroCard = $('gameHeroCard');
+    if (heroCard) {
+      Object.keys(GAME_NAMES).forEach((g) => heroCard.classList.remove('art-' + g));
+      if (gid) heroCard.classList.add('art-' + gid);
+    }
+
+    if (!entry || !entry.spec) {
+      $('storeGameMeta').classList.add('hidden');
+      if ($('storeGameNameEn')) $('storeGameNameEn').textContent = '-';
+      if ($('storeGameTriggerPill')) $('storeGameTriggerPill').classList.add('hidden');
+      if ($('storeGameStatePill')) $('storeGameStatePill').classList.add('hidden');
+      if ($('storeEmptyHint')) {
+        $('storeEmptyHint').textContent = overview && overview.connected ? t('store.empty') : t('store.needConnect');
+        $('storeEmptyHint').classList.remove('hidden');
+      }
+      setStoreTransportMsg('', '');
+      updateTransportControls(null);
+      setGameUpdateStatus('', false);
+      return;
+    }
+    const spec = entry.spec;
     const st = statusLabelForGame(cat);
-    $('storeStatusBadge').className = 'pill ' + st.cls;
-    $('storeStatusBadge').textContent = st.text;
+    const names = gameNames(spec);
+    const schedule = getScheduleItem(gid);
+    const hasLogo = Boolean(GAME_LOGOS_PRESENT[gid]);
 
     $('storeGameMeta').classList.remove('hidden');
-    $('storeGameName').textContent = `${spec.name} · ${spec.game_name}`;
-    $('storeGameStatePill').className = 'pill ' + st.cls;
-    $('storeGameStatePill').textContent = st.text;
-    $('storeGameDesc').textContent = spec.description || '';
+    if ($('storeEmptyHint')) $('storeEmptyHint').classList.add('hidden');
+    $('storeGameName').textContent = names.zh;
+    if ($('storeGameNameEn')) $('storeGameNameEn').textContent = names.en;
+    const cover = $('storeGameCover');
+    if (cover) {
+      cover.className = 'hero-cover art-' + gid + (hasLogo ? ' has-logo' : '');
+      cover.replaceChildren();
+      if (!hasLogo) cover.appendChild(createEl('span', 'hero-cover-glyph', gameGlyph(spec)));
+    }
+    if ($('storeGameTriggerPill')) {
+      $('storeGameTriggerPill').className = 'pill muted-pill';
+      $('storeGameTriggerPill').textContent = String((schedule && schedule.trigger) || gid);
+    }
+    const statePill = $('storeGameStatePill');
+    if (statePill) {
+      statePill.classList.remove('hidden');
+      statePill.className = 'pill ' + st.cls;
+      statePill.textContent = st.text;
+    }
+    const descEl = $('storeGameDesc');
+    if (descEl) {
+      const desc = String(spec.description || '').replace(/\s+/g, ' ').trim();
+      descEl.textContent = desc;
+      descEl.title = '';
+    }
     $('storeBranchInput').placeholder = spec.default_branch || 'main';
 
     const transportSel = $('storeTransportSelect');
     if (transportSel) {
-      transportSel.value = cat.installed ? getGameTransportMode(cat) : 'browser';
+      transportSel.value = cat && cat.installed ? getGameTransportMode(cat) : 'browser';
     }
     setStoreTransportMsg('', '');
     updateTransportControls(cat);
+    ensureGameUpdateCheck(gid, cat, spec);
 
     const tagsEl = $('storeGameTags');
     tagsEl.replaceChildren();
@@ -546,18 +893,15 @@
       tagsEl.appendChild(span);
     });
 
-    if (cat.active_job && ['pending', 'running'].includes(cat.active_job.status)) {
-      startJobPolling(cat.active_job.job_id);
-    }
+    loadScheduleForGame(gid, forceReload !== false);
   }
 
   function setSchedDirty(dirty) {
     schedDirty = Boolean(dirty);
     const badge = $('schedDirtyBadge');
     if (badge) badge.classList.toggle('hidden', !schedDirty);
-    [$('saveSchedBtn'), $('saveSchedBtnTop')].forEach((btn) => {
-      if (btn) btn.classList.toggle('is-dirty', schedDirty);
-    });
+    const btn = $('saveSchedBtn');
+    if (btn) btn.classList.toggle('is-dirty', schedDirty);
   }
 
   function setSchedMsg(msg, kind) {
@@ -570,40 +914,16 @@
   function setSchedSaving(saving) {
     schedSaving = Boolean(saving);
     const label = saving ? t('sched.saving') : t('sched.save');
-    [$('saveSchedBtn'), $('saveSchedBtnTop')].forEach((btn) => {
-      if (!btn) return;
-      btn.disabled = schedSaving;
-      btn.textContent = label;
-    });
+    const btn = $('saveSchedBtn');
+    if (!btn) return;
+    btn.disabled = schedSaving;
+    btn.textContent = label;
   }
 
-  function renderScheduleDropdown() {
-    const sel = $('schedGameSelect');
-    const prev = activeSchedGameId || sel.value;
-    sel.replaceChildren();
-    const schedules = (overview && overview.schedules) || [];
-    schedules.forEach((s) => {
-      const cat = getCatalogItem(s.game_id);
-      const instTag = cat ? (cat.installed ? '✓' : '○') : '';
-      const opt = document.createElement('option');
-      opt.value = s.game_id;
-      opt.textContent = `${instTag ? instTag + ' ' : ''}${s.display_name} (${s.game_id})`;
-      sel.appendChild(opt);
-    });
-    if (prev && schedules.some((s) => s.game_id === prev)) {
-      sel.value = prev;
-    }
-    onSchedGameSelected(true);
-  }
-
-  function onSchedGameSelected(forceReload) {
-    const sel = $('schedGameSelect');
-    const nextGid = sel.value;
+  function loadScheduleForGame(nextGid, forceReload) {
+    if (!nextGid) return;
     if (!forceReload && schedDirty && activeSchedGameId && nextGid !== activeSchedGameId) {
-      if (!confirm(t('sched.confirmDiscard'))) {
-        sel.value = activeSchedGameId;
-        return;
-      }
+      return;
     }
     activeSchedGameId = nextGid;
     const sched = getScheduleItem(nextGid);
@@ -618,59 +938,79 @@
     $('schedDefaultTasksInput').value = Array.isArray(sched.default_tasks) ? sched.default_tasks.join(', ') : '';
     setSchedDirty(false);
     setSchedMsg('', '');
-    renderOverviewTable();
   }
 
   function renderOverviewTable() {
-    const tbody = $('overviewTableBody');
-    tbody.replaceChildren();
+    const grid = $('fleetGrid');
+    if (!grid) return;
+    grid.replaceChildren();
     const schedules = (overview && overview.schedules) || [];
     const stats = (overview && overview.binding_stats) || {};
+    if (!schedules.length) {
+      grid.appendChild(createEl('p', 'muted', t('overview.noGames')));
+      return;
+    }
+
     schedules.forEach((s) => {
-      const cat = getCatalogItem(s.game_id);
+      const gid = String(s.game_id || '');
+      const cat = getCatalogItem(gid);
       const st = statusLabelForGame(cat);
-      const b = stats[s.game_id] || { users: 0, accounts: 0, auto_daily: 0 };
-      const tr = document.createElement('tr');
-      tr.className = 'clickable-row' + (s.game_id === activeSchedGameId ? ' active-row' : '');
-      tr.onclick = () => {
-        if ($('schedGameSelect').value !== s.game_id) {
-          $('schedGameSelect').value = s.game_id;
-          onSchedGameSelected(false);
+      const b = stats[gid] || { users: 0, accounts: 0, auto_daily: 0 };
+      const spec = (cat && cat.spec) || { id: gid, game_name: s.display_name || gid };
+      const names = gameNames(spec);
+      const hasLogo = Boolean(GAME_LOGOS_PRESENT[gid]);
+
+      const item = createEl('div', 'fleet-item art-' + gid);
+      item.tabIndex = 0;
+      setAttr(item, 'role', 'button');
+      setAttr(item, 'aria-label', names.zh);
+      item.onclick = () => {
+        openGameInConsole(gid);
+      };
+      item.onkeydown = (ev) => {
+        if (ev && (ev.key === 'Enter' || ev.key === ' ') && typeof ev.preventDefault === 'function') {
+          ev.preventDefault();
+          openGameInConsole(gid);
         }
       };
 
-      const tdGame = document.createElement('td');
-      tdGame.textContent = `${s.display_name} (${s.game_id})`;
-      const tdSt = document.createElement('td');
-      const pill = document.createElement('span');
-      pill.className = 'pill ' + st.cls;
-      pill.textContent = st.text;
-      tdSt.appendChild(pill);
+      const top = createEl('div', 'fleet-top');
+      const art = createEl('span', 'fleet-art art-' + gid + (hasLogo ? ' has-logo' : ''));
+      if (!hasLogo) art.appendChild(createEl('span', 'fleet-art-glyph', gameGlyph(spec)));
+      const nameBox = createEl('div', 'fleet-name');
+      nameBox.appendChild(createEl('strong', '', names.zh));
+      nameBox.appendChild(createEl('span', 'fleet-id', gid));
+      const status = createEl('span', 'fleet-status');
+      status.appendChild(createEl('span', 'status-dot ' + statusDotClass(st.cls)));
+      status.appendChild(createEl('span', '', st.text));
+      top.append(art, nameBox, status);
 
-      const tdTransport = document.createElement('td');
+      let transportText = '-';
       if (cat && cat.installed) {
         const mode = getGameTransportMode(cat);
-        const modePill = document.createElement('span');
-        modePill.className = 'pill ' + (mode === 'native' ? 'info' : 'muted-pill');
-        modePill.textContent = mode === 'native'
+        transportText = mode === 'native'
           ? t('store.transportNativeShort')
           : t('store.transportBrowserShort');
-        tdTransport.appendChild(modePill);
-      } else {
-        tdTransport.textContent = '-';
       }
 
-      const tdTime = document.createElement('td');
-      tdTime.textContent = s.auto_daily_enabled ? s.auto_daily_time : `${s.auto_daily_time} (${t('sched.disabledShort')})`;
-      const tdTimeout = document.createElement('td');
-      tdTimeout.textContent = `${s.task_timeout_minutes} min`;
-      const tdTrig = document.createElement('td');
-      tdTrig.textContent = s.trigger;
-      const tdAcc = document.createElement('td');
-      tdAcc.textContent = `${b.accounts} / ${b.auto_daily}`;
+      const metrics = createEl('div', 'fleet-metrics');
+      const addMetric = (labelKey, value, extraClass) => {
+        const box = createEl('div', 'fleet-metric' + (extraClass ? ' ' + extraClass : ''));
+        box.appendChild(createEl('span', 'fleet-metric-label', t(labelKey)));
+        box.appendChild(createEl('span', 'fleet-metric-value', value));
+        metrics.appendChild(box);
+      };
+      const timeText = s.auto_daily_enabled
+        ? s.auto_daily_time
+        : `${s.auto_daily_time} (${t('sched.disabledShort')})`;
+      addMetric('table.dailyTime', timeText || '-');
+      addMetric('table.timeout', `${s.task_timeout_minutes} min`);
+      addMetric('table.trigger', s.trigger || '-');
+      addMetric('table.transport', transportText);
+      addMetric('table.accounts', `${b.accounts} / ${b.auto_daily}`, 'fleet-metric-wide');
 
-      tr.append(tdGame, tdSt, tdTransport, tdTime, tdTimeout, tdTrig, tdAcc);
-      tbody.appendChild(tr);
+      item.append(top, metrics);
+      grid.appendChild(item);
     });
   }
 
@@ -937,7 +1277,7 @@
         user: item.user_id,
         alias: item.alias,
       });
-      if (!confirm(msg)) return;
+      if (!(await confirmDialog(msg))) return;
     }
     accActionBusy = true;
     renderAccountsSection();
@@ -972,7 +1312,7 @@
       user: item.user_id,
       alias: item.alias,
     });
-    if (!confirm(msg)) return;
+    if (!(await confirmDialog(msg))) return;
     accActionBusy = true;
     renderAccountsSection();
     try {
@@ -1001,7 +1341,7 @@
       game: sub.game_label || sub.game_id,
       user: sub.user_id,
     });
-    if (!confirm(msg)) return;
+    if (!(await confirmDialog(msg))) return;
     accActionBusy = true;
     renderAccountsSection();
     try {
@@ -1028,12 +1368,11 @@
       overview = await api('/overview');
       renderConnection();
       renderStoreDropdown();
-      renderScheduleDropdown();
       renderOverviewTable();
       renderAccountGameFilterOptions();
-      if (!mgrAutoUpdateChecked) {
-        void maybeAutoCheckManagerUpdate();
-      }
+      renderOverviewPage();
+      renderManagerUpdateBanner();
+      void maybeAutoCheckManagerUpdate();
     } catch (err) {
       showToast(err.message || 'Load failed', true);
     }
@@ -1041,24 +1380,186 @@
 
   async function refreshOverview() {
     await Promise.all([refreshOverviewOnly(), refreshAccounts()]);
+    if (activePage === 'queue') await loadQueue();
+  }
+
+  const PAGE_NAMES = ['home', 'console', 'accounts', 'queue', 'system'];
+
+  function setActivePage(page) {
+    const next = PAGE_NAMES.includes(page) ? page : 'home';
+    activePage = next;
+    const titleEl = $('pageTitle');
+    const descEl = $('pageDesc');
+    if (titleEl) {
+      setAttr(titleEl, 'data-i18n', `page.${next}.title`);
+      titleEl.textContent = t(`page.${next}.title`);
+    }
+    if (descEl) {
+      setAttr(descEl, 'data-i18n', `page.${next}.desc`);
+      descEl.textContent = t(`page.${next}.desc`);
+    }
+    document.querySelectorAll('.page-section').forEach((section) => {
+      section.classList.toggle('hidden', section.getAttribute('data-page') !== next);
+    });
+    document.querySelectorAll('.nav-item').forEach((btn) => {
+      const on = btn.getAttribute('data-page') === next;
+      btn.classList.toggle('is-active', on);
+      if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    if (next === 'system' && !settingsLoaded) loadSettings();
+    if (next === 'queue') loadQueue();
+    if (typeof window.scrollTo === 'function') window.scrollTo(0, 0);
+  }
+
+  function setSettingsMsg(msg, kind) {
+    const el = $('settingsMsg');
+    if (!el) return;
+    el.textContent = msg || '';
+    el.className = 'muted inline-msg' + (kind ? ' ' + kind : '');
+  }
+
+  function applySettingsData(data) {
+    if (!data || typeof data !== 'object') return;
+    const setValue = (id, value) => {
+      const el = $(id);
+      if (el) el.value = value === undefined || value === null ? '' : String(value);
+    };
+    const setChecked = (id, value) => {
+      const el = $(id);
+      if (el) el.checked = Boolean(value);
+    };
+    setValue('setCgTrigger', data.CGTrigger);
+    setValue('setLoginTtl', data.CGMLoginTTL);
+    setChecked('setLoginQr', data.CGMLoginQR);
+    setChecked('setGroupConfirm', data.CGMGroupLoginRequireConfirm);
+    setValue('setConfigTtl', data.CGMConfigTTL);
+    setValue('setHelpTheme', data.CGHelpTheme || '红黑');
+    setValue('setPollInterval', data.CGMPollInterval);
+    setValue('setRequestTimeout', data.CGMRequestTimeout);
+  }
+
+  async function loadSettings() {
+    setSettingsMsg(t('settings.loading'), '');
+    try {
+      const data = await api('/settings');
+      applySettingsData(data || {});
+      settingsLoaded = true;
+      setSettingsMsg('', '');
+    } catch (err) {
+      const msg = (err && err.message) || t('settings.loadFailed');
+      setSettingsMsg(msg, 'err');
+      showToast(msg, true);
+    }
+  }
+
+  async function saveSettings() {
+    if (settingsSaving) return;
+    const numVal = (id) => {
+      const el = $(id);
+      const raw = el ? String(el.value || '').trim() : '';
+      return raw === '' ? NaN : Number(raw);
+    };
+    const payload = {
+      CGTrigger: String($('setCgTrigger').value || '').trim(),
+      CGMLoginTTL: numVal('setLoginTtl'),
+      CGMLoginQR: Boolean($('setLoginQr').checked),
+      CGMGroupLoginRequireConfirm: Boolean($('setGroupConfirm').checked),
+      CGMConfigTTL: numVal('setConfigTtl'),
+      CGHelpTheme: String($('setHelpTheme').value || '红黑'),
+      CGMPollInterval: numVal('setPollInterval'),
+      CGMRequestTimeout: numVal('setRequestTimeout'),
+    };
+    const numericKeys = ['CGMLoginTTL', 'CGMConfigTTL', 'CGMPollInterval', 'CGMRequestTimeout'];
+    if (numericKeys.some((key) => !Number.isFinite(payload[key]))) {
+      const msg = t('settings.invalidNumber');
+      setSettingsMsg(msg, 'err');
+      showToast(msg, true);
+      return;
+    }
+    settingsSaving = true;
+    setSettingsMsg(t('settings.saving'), '');
+    try {
+      const data = await api('/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (data && typeof data === 'object') applySettingsData(data);
+      settingsLoaded = true;
+      const okText = t('settings.saved');
+      setSettingsMsg(okText, 'ok');
+      showToast(okText, false);
+    } catch (err) {
+      const msg = (err && err.message) || t('settings.saveFailed');
+      setSettingsMsg(msg, 'err');
+      showToast(msg, true);
+    } finally {
+      settingsSaving = false;
+    }
+  }
+
+  function createJobPanel(jobId) {
+    const existing = jobPanels.get(jobId);
+    if (existing) return existing;
+
+    const panel = createEl('div', 'job-panel');
+    const head = createEl('div', 'meta-title-row');
+    const titleEl = createEl('strong', 'job-title', '任务执行中...');
+    const progressTextEl = createEl('span', 'muted job-progress-text', '0%');
+    head.appendChild(titleEl);
+    head.appendChild(progressTextEl);
+    const track = createEl('div', 'progress-track');
+    const progressBarEl = createEl('div', 'progress-bar');
+    progressBarEl.style.width = '0%';
+    track.appendChild(progressBarEl);
+    const logEl = createEl('pre', 'log-box', '');
+    panel.appendChild(head);
+    panel.appendChild(track);
+    panel.appendChild(logEl);
+
+    const list = $('jobList');
+    if (list) {
+      if (list.firstChild && typeof list.insertBefore === 'function') {
+        list.insertBefore(panel, list.firstChild);
+      } else {
+        list.appendChild(panel);
+      }
+      list.classList.remove('hidden');
+    }
+
+    const refs = { panel, titleEl, progressTextEl, progressBarEl, logEl, inFlight: false };
+    jobPanels.set(jobId, refs);
+    return refs;
+  }
+
+  function syncActiveJobsFromOverview() {
+    ((overview && overview.catalog) || []).forEach((item) => {
+      const activeJob = item && item.active_job;
+      if (activeJob && activeJob.job_id && ['pending', 'running'].includes(activeJob.status)) {
+        startJobPolling(activeJob.job_id);
+      }
+    });
   }
 
   async function pollJobOnce(jobId) {
+    const refs = jobPanels.get(jobId);
+    if (!refs || refs.inFlight) return;
+    refs.inFlight = true;
     try {
       const data = await api(`/jobs/${encodeURIComponent(jobId)}`);
       const job = data.job || {};
       const logs = data.logs || [];
-      $('jobPanel').classList.remove('hidden');
-      $('jobTitle').textContent = `[${job.game_id}] ${job.action} · ${job.stage || job.status}`;
+      refs.titleEl.textContent = `[${job.game_id}] ${job.action} · ${job.stage || job.status}`;
       const pct = Math.max(0, Math.min(100, Number(job.progress || 0)));
-      $('jobProgressText').textContent = `${pct}% (${job.status})`;
-      $('jobProgressBar').style.width = `${pct}%`;
-      const logEl = $('jobLogs');
-      logEl.textContent = logs.map((e) => `[${e.level || 'INFO'}] ${e.message || ''}`).join('\n');
-      logEl.scrollTop = logEl.scrollHeight;
+      refs.progressTextEl.textContent = `${pct}% (${job.status})`;
+      refs.progressBarEl.style.width = `${pct}%`;
+      refs.logEl.textContent = logs.map((e) => `[${e.level || 'INFO'}] ${e.message || ''}`).join('\n');
+      if (typeof refs.logEl.scrollHeight === 'number') refs.logEl.scrollTop = refs.logEl.scrollHeight;
 
       if (!['pending', 'running'].includes(job.status)) {
-        stopJobPolling();
+        finishedJobIds.add(jobId);
+        pollingJobs.delete(jobId);
+        syncJobTimer();
         showToast(
           job.status === 'succeeded'
             ? `${job.game_id} ${job.action} ${t('job.succeeded')}`
@@ -1068,14 +1569,21 @@
         await refreshOverview();
       }
     } catch (err) {
-      stopJobPolling();
+      finishedJobIds.add(jobId);
+      pollingJobs.delete(jobId);
+      syncJobTimer();
+      refs.progressTextEl.textContent = (err && err.message) || t('job.failed');
+    } finally {
+      refs.inFlight = false;
     }
   }
 
   function startJobPolling(jobId) {
-    stopJobPolling();
-    pollJobOnce(jobId);
-    activeJobTimer = setInterval(() => pollJobOnce(jobId), 2000);
+    if (!jobId || finishedJobIds.has(jobId) || pollingJobs.has(jobId)) return;
+    createJobPanel(jobId);
+    pollingJobs.add(jobId);
+    void pollJobOnce(jobId);
+    syncJobTimer();
   }
 
   function startMgrReconnectPolling(preUpdateSha, initialSawDisconnect) {
@@ -1177,10 +1685,10 @@
     mgrUpdateJobTimer = setInterval(() => pollMgrUpdateJobOnce(jobId, preUpdateSha), 2000);
   }
 
-  async function runGameAction(action) {
-    const gid = $('storeGameSelect').value;
+  async function runGameAction(action, gidOverride) {
+    const gid = gidOverride || $('storeGameSelect').value;
     if (!gid) return;
-    if (action === 'uninstall' && !confirm(t('store.confirmUninstall', { game: gid }))) return;
+    if (action === 'uninstall' && !(await confirmDialog(t('store.confirmUninstall', { game: gid })))) return;
     try {
       let data;
       if (action === 'uninstall') {
@@ -1213,10 +1721,193 @@
     }
   }
 
+
+  function createEl(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
+  }
+
+  function queueParts(snap) {
+    const s = snap && typeof snap === 'object' ? snap : {};
+    let loginCurrent = s.login_current || null;
+    let loginWaiting = Array.isArray(s.login_waiting) ? s.login_waiting : [];
+    if (s.queues && typeof s.queues === 'object' && s.queues.login) {
+      const lq = s.queues.login;
+      if (!loginCurrent) loginCurrent = lq.current || null;
+      if (!loginWaiting.length && Array.isArray(lq.waiting)) loginWaiting = lq.waiting;
+    }
+    return {
+      current: s.current || null,
+      waiting: Array.isArray(s.waiting) ? s.waiting : [],
+      loginCurrent: loginCurrent || null,
+      loginWaiting: loginWaiting,
+    };
+  }
+
+  function queueKindLabel(kind) {
+    const k = String(kind || '');
+    if (k === 'login_session') return t('queue.kindLogin');
+    if (k === 'single_task') return t('queue.kindSingle');
+    if (k === 'run_tasks') return t('queue.kindRunTasks');
+    return k || '-';
+  }
+
+  function queueItemText(item) {
+    const row = item && typeof item === 'object' ? item : {};
+    const requester = row.requester && typeof row.requester === 'object' ? row.requester : {};
+    const gid = String(row.game_id || '');
+    const sched = ((overview && overview.schedules) || []).find((s) => s && s.game_id === gid);
+    const game = (sched && sched.display_name) || row.game_label || gid || '-';
+    const alias = String(requester.alias || row.account_tag || '');
+    const uid = String(requester.user_id || '');
+    const parts = [`#${row.task_id !== undefined ? row.task_id : '-'}`, `[${game}]`, queueKindLabel(row.kind)];
+    if (alias) parts.push(alias);
+    if (uid) parts.push(`QQ ${uid}`);
+    if (row.status) parts.push(`(${row.status})`);
+    return parts.join(' ');
+  }
+
+  function renderOverviewPage() {
+    const data = overview || {};
+    const conn = data.connection || {};
+    const catalog = Array.isArray(data.catalog) ? data.catalog : [];
+    const stats = data.binding_stats || {};
+    const connected = Boolean(data.connected);
+
+    const connEl = $('ovConnState');
+    if (connEl) {
+      if (connected) {
+        connEl.textContent = t('overview.connected');
+        connEl.className = 'stat-value ok';
+      } else if (conn.server_url) {
+        connEl.textContent = t('overview.connectionError');
+        connEl.className = 'stat-value err';
+      } else {
+        connEl.textContent = t('overview.unconfigured');
+        connEl.className = 'stat-value';
+      }
+    }
+    const mgrEl = $('ovManagerVersion');
+    if (mgrEl) mgrEl.textContent = data.manager_version || '-';
+    const installed = catalog.filter((item) => item && item.installed).length;
+    const running = catalog.filter((item) => item && item.process && item.process.running).length;
+    let accounts = 0;
+    let autoDaily = 0;
+    Object.values(stats).forEach((value) => {
+      if (value && typeof value === 'object') {
+        accounts += Number(value.accounts || 0);
+        autoDaily += Number(value.auto_daily || 0);
+      }
+    });
+    const setText = (id, text) => { const el = $(id); if (el) el.textContent = text; };
+    setText('ovGamesInstalled', `${installed} / ${catalog.length}`);
+    setText('ovRunningCount', String(running));
+    setText('ovBoundAccounts', String(accounts));
+    setText('ovAutoDailyAccounts', String(autoDaily));
+
+    const parts = queueParts(data.queue || {});
+    const summaryBits = [];
+    if (parts.current) summaryBits.push(`${t('queue.current')}: ${queueItemText(parts.current)}`);
+    else summaryBits.push(t('overview.queueEmpty'));
+    if (parts.waiting.length) summaryBits.push(t('overview.queueWaiting', { count: parts.waiting.length }));
+    if (parts.loginCurrent) summaryBits.push(`${t('queue.loginCurrent')}: ${queueItemText(parts.loginCurrent)}`);
+    if (parts.loginWaiting.length) summaryBits.push(t('overview.loginWaiting', { count: parts.loginWaiting.length }));
+    const summaryEl = $('ovQueueSummary');
+    if (summaryEl) summaryEl.textContent = summaryBits.join(' · ');
+  }
+
+  function renderQueueCurrent(elId, item, emptyKey) {
+    const el = $(elId);
+    if (!el) return;
+    el.replaceChildren();
+    if (!item) {
+      el.appendChild(createEl('span', 'muted', t(emptyKey)));
+      return;
+    }
+    el.appendChild(createEl('span', 'queue-item-text', queueItemText(item)));
+  }
+
+  function renderQueueWaiting(hostId, items) {
+    const host = $(hostId);
+    if (!host) return;
+    host.replaceChildren();
+    if (!items || !items.length) {
+      host.appendChild(createEl('p', 'muted', t('queue.emptyWaiting')));
+      return;
+    }
+    const list = createEl('ul', 'queue-list');
+    items.forEach((item) => {
+      const li = createEl('li', 'queue-list-item');
+      li.appendChild(createEl('span', 'queue-item-text', queueItemText(item)));
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-sm danger';
+      btn.textContent = t('queue.cancel');
+      btn.onclick = () => queueAction('cancel_task', { task_id: item && item.task_id });
+      li.appendChild(btn);
+      list.appendChild(li);
+    });
+    host.appendChild(list);
+  }
+
+  function renderQueuePage() {
+    const snap = queueData || (overview && overview.queue) || {};
+    const parts = queueParts(snap);
+    renderQueueCurrent('queueTaskCurrent', parts.current, 'queue.empty');
+    renderQueueWaiting('queueTaskWaiting', parts.waiting);
+    renderQueueCurrent('queueLoginCurrent', parts.loginCurrent, 'queue.empty');
+    renderQueueWaiting('queueLoginWaiting', parts.loginWaiting);
+  }
+
+  async function loadQueue() {
+    try {
+      const snap = await api('/queue');
+      queueData = snap && typeof snap === 'object' ? snap : {};
+      renderQueuePage();
+    } catch (err) {
+      showToast((err && err.message) || t('queue.loadFailed'), true);
+    }
+  }
+
+  async function queueAction(action, payload) {
+    try {
+      const data = await api('/queue/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(Object.assign({ action }, payload || {})),
+      });
+      if (data && typeof data === 'object') queueData = data;
+      renderQueuePage();
+      showToast(t('queue.actionDone'), false);
+      await refreshOverviewOnly();
+    } catch (err) {
+      showToast((err && err.message) || t('queue.actionFailed'), true);
+    }
+  }
+
   function bindEvents() {
     $('reloadAllBtn').onclick = refreshOverview;
-    $('storeGameSelect').onchange = onStoreGameSelected;
-    $('schedGameSelect').onchange = () => onSchedGameSelected(false);
+    document.querySelectorAll('.nav-item').forEach((btn) => {
+      btn.onclick = () => setActivePage(btn.getAttribute('data-page'));
+    });
+    if ($('ovGoQueueBtn')) $('ovGoQueueBtn').onclick = () => setActivePage('queue');
+    if ($('refreshQueueBtn')) $('refreshQueueBtn').onclick = loadQueue;
+    if ($('queueStopTaskBtn')) $('queueStopTaskBtn').onclick = () => queueAction('stop_current', { pool: 'task' });
+    if ($('queueClearTaskBtn')) {
+      $('queueClearTaskBtn').onclick = async () => {
+        if (await confirmDialog(t('queue.confirmClear'))) queueAction('clear_waiting', { pool: 'task' });
+      };
+    }
+    if ($('queueStopLoginBtn')) $('queueStopLoginBtn').onclick = () => queueAction('stop_current', { pool: 'login' });
+    if ($('queueClearLoginBtn')) {
+      $('queueClearLoginBtn').onclick = async () => {
+        if (await confirmDialog(t('queue.confirmClear'))) queueAction('clear_waiting', { pool: 'login' });
+      };
+    }
+    if ($('saveSettingsBtn')) $('saveSettingsBtn').onclick = saveSettings;
+    if ($('storeGameSelect')) $('storeGameSelect').onchange = () => onStoreGameSelected(true);
 
     ['schedEnabledCheck', 'schedTimeInput', 'schedTimeoutInput', 'schedQueueTimeoutInput', 'schedTriggerInput', 'schedDefaultTasksInput'].forEach(
       (id) => {
@@ -1271,27 +1962,6 @@
       }
     };
 
-    if ($('mgrUpdateBannerGoBtn')) {
-      $('mgrUpdateBannerGoBtn').onclick = () => {
-        const box = $('mgrUpdateBox');
-        if (box && typeof box.scrollIntoView === 'function') {
-          box.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-        const applyBtn = $('applyMgrUpdateBtn');
-        if (applyBtn && typeof applyBtn.focus === 'function' && !applyBtn.disabled) {
-          applyBtn.focus();
-        }
-      };
-    }
-
-    if ($('mgrUpdateBannerDismissBtn')) {
-      $('mgrUpdateBannerDismissBtn').onclick = () => {
-        const st = overview && overview.manager_update;
-        mgrBannerDismissedSha = String((st && st.remote_sha) || '').trim() || 'latest';
-        renderManagerUpdateBanner();
-      };
-    }
-
     if ($('checkMgrUpdateBtn')) {
       $('checkMgrUpdateBtn').onclick = async () => {
         if (mgrUpdateChecking || mgrUpdateApplying || mgrReconnecting) return;
@@ -1317,10 +1987,28 @@
       };
     }
 
+    if ($('mgrUpdateBannerGoBtn')) {
+      $('mgrUpdateBannerGoBtn').onclick = () => {
+        setActivePage('system');
+        const box = $('mgrUpdateBox');
+        if (box && typeof box.scrollIntoView === 'function') box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        const applyBtn = $('applyMgrUpdateBtn');
+        if (applyBtn && typeof applyBtn.focus === 'function') applyBtn.focus();
+      };
+    }
+
+    if ($('mgrUpdateBannerDismissBtn')) {
+      $('mgrUpdateBannerDismissBtn').onclick = () => {
+        const st = overview && overview.manager_update;
+        mgrBannerDismissedSha = String((st && st.remote_sha) || '').trim() || 'latest';
+        renderManagerUpdateBanner();
+      };
+    }
+
     if ($('applyMgrUpdateBtn')) {
       $('applyMgrUpdateBtn').onclick = async () => {
         if (mgrUpdateChecking || mgrUpdateApplying || mgrReconnecting || mgrActiveJobId) return;
-        if (!confirm(t('mgrUpdate.confirmApply'))) return;
+        if (!(await confirmDialog(t('mgrUpdate.confirmApply')))) return;
         const preSha = String((overview && overview.manager_update && overview.manager_update.current_sha) || '').trim();
         mgrUpdateApplying = true;
         setMgrUpdateMsg(t('mgrUpdate.applying'), '');
@@ -1351,8 +2039,6 @@
 
     $('installGameBtn').onclick = () => runGameAction('install');
     $('updateGameBtn').onclick = () => runGameAction('update');
-    $('startGameBtn').onclick = () => runGameAction('start');
-    $('stopGameBtn').onclick = () => runGameAction('stop');
     $('restartGameBtn').onclick = () => runGameAction('restart');
     $('uninstallGameBtn').onclick = () => runGameAction('uninstall');
 
@@ -1403,12 +2089,14 @@
 
     async function saveSchedule() {
       if (schedSaving) return;
-      const gid = $('schedGameSelect').value;
+      const gid = activeSchedGameId || $('storeGameSelect').value;
       if (!gid) return;
 
       const rawTime = $('schedTimeInput').value.trim();
       const rawTimeout = $('schedTimeoutInput').value.trim();
       const timeoutVal = Number(rawTimeout);
+      const rawQueueTimeout = $('schedQueueTimeoutInput') ? $('schedQueueTimeoutInput').value.trim() : '0';
+      const queueTimeoutVal = rawQueueTimeout === '' ? 0 : Number(rawQueueTimeout);
       const triggerVal = $('schedTriggerInput').value.trim();
       const tasks = $('schedDefaultTasksInput').value
         .split(/[,，]/)
@@ -1427,8 +2115,6 @@
         showToast(errText, true);
         return;
       }
-      const rawQueueTimeout = $('schedQueueTimeoutInput') ? $('schedQueueTimeoutInput').value.trim() : '0';
-      const queueTimeoutVal = rawQueueTimeout === '' ? 0 : Number(rawQueueTimeout);
       if (!Number.isInteger(queueTimeoutVal) || queueTimeoutVal < 0 || queueTimeoutVal > 180) {
         const errText = t('sched.invalidQueueTimeout');
         setSchedMsg(errText, 'err');
@@ -1478,7 +2164,6 @@
     }
 
     $('saveSchedBtn').onclick = saveSchedule;
-    if ($('saveSchedBtnTop')) $('saveSchedBtnTop').onclick = saveSchedule;
 
     if ($('refreshAccountsBtn')) {
       $('refreshAccountsBtn').onclick = refreshAccounts;
@@ -1513,9 +2198,17 @@
     }
   }
 
-  window.GsHubPlugin.ready.then(() => {
+  const readyPromise = sdk && sdk.ready ? sdk.ready : Promise.resolve();
+  readyPromise.then(() => {
     applyI18n();
     bindEvents();
+    setActivePage('home');
     refreshOverview();
+  }).catch((err) => {
+    const notice = document.createElement('p');
+    notice.style.padding = '24px';
+    notice.style.fontSize = '16px';
+    notice.textContent = '视图初始化失败：' + String((err && err.message) || err);
+    document.body.replaceChildren(notice);
   });
 })();
