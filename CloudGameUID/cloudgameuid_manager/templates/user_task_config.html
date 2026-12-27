@@ -644,26 +644,36 @@
         });
       });
 
+      const matchesParentVal = (values, curVal) => {
+        if (Array.isArray(curVal)) {
+          return curVal.some((v) => matchesParentVal(values, v));
+        }
+        if (typeof curVal === 'boolean') {
+          return values.has(curVal ? 'true' : 'false') || values.has(curVal ? 'True' : 'False');
+        }
+        return values.has(String(curVal ?? ''));
+      };
+
       const memo = new Map();
       const visiting = new Set();
       const isVisible = (key) => {
         if (memo.has(key)) return memo.get(key);
         const f = fieldByKey.get(key);
-        if (!f || f.visible === false) {
+        if (!f) {
           memo.set(key, false);
           return false;
         }
         const ctrls = controllers.get(key);
         if (!ctrls || ctrls.length === 0) {
-          memo.set(key, true);
-          return true;
+          const vis = f.visible !== false;
+          memo.set(key, vis);
+          return vis;
         }
         if (visiting.has(key)) return true;
         visiting.add(key);
         const active = ctrls.some(({ parent, values }) => {
           if (!isVisible(parent.key)) return false;
-          const curVal = getFieldValue(taskId, parent);
-          return values.has(String(curVal ?? ''));
+          return matchesParentVal(values, getFieldValue(taskId, parent));
         });
         visiting.delete(key);
         memo.set(key, active);

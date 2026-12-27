@@ -4210,6 +4210,332 @@ function runScenario({ failCheck }) {
             self.assertEqual(proc.returncode, 0, f"Node admin auto-update check failed:\n{stdout_text}\n{stderr_text}")
             self.assertIn("ADMIN_AUTO_UPDATE_NODE_OK", stdout_text)
 
+    async def test_okww_farm_echo_sub_configs_with_initial_visible_false(self) -> None:
+        """okww FarmEchoTask child fields with server-side visible=False must show when parent sub_configs activates."""
+        import asyncio
+        import re
+        import shutil
+
+        raw_tasks = {
+            "tasks": [
+                {"class_name": "FarmEchoTask", "name": "🌀 副本/大世界刷4C声骸", "kind": "onetime"},
+            ]
+        }
+        raw_cfgs = {
+            "FarmEchoTask": {
+                "name": "🌀 副本/大世界刷4C声骸",
+                "fields": [
+                    {
+                        "key": "Teleport to Boss",
+                        "label": "传送至Boss",
+                        "kind": "select",
+                        "value": "No",
+                        "default": "No",
+                        "visible": True,
+                        "options": [
+                            {"value": "No", "label": "否"},
+                            {"value": "Weekly Challenge", "label": "战歌重奏"},
+                            {"value": "Boss Challenge", "label": "讨伐强敌"},
+                            {"value": "Special Nightmare", "label": "特异梦魇"},
+                        ],
+                        "sub_configs": {
+                            "Weekly Challenge": ["Which Weekly Boss to Teleport", "Boss Level"],
+                            "Boss Challenge": ["Which Boss Challenge to Teleport", "Boss Level"],
+                            "Special Nightmare": ["Which Special Nightmare to Teleport", "Boss Level"],
+                        },
+                    },
+                    {
+                        "key": "Boss Level",
+                        "label": "Boss等级",
+                        "kind": "select",
+                        "value": "80",
+                        "default": "80",
+                        "visible": False,
+                        "options": [{"value": v, "label": v} for v in ("50", "60", "70", "80", "90")],
+                    },
+                    {
+                        "key": "Which Weekly Boss to Teleport",
+                        "label": "传送到第几个周常Boss",
+                        "kind": "integer",
+                        "value": 1,
+                        "default": 1,
+                        "visible": False,
+                    },
+                    {
+                        "key": "Which Boss Challenge to Teleport",
+                        "label": "传送到第几个Boss挑战",
+                        "kind": "integer",
+                        "value": 1,
+                        "default": 1,
+                        "visible": False,
+                    },
+                    {
+                        "key": "Which Special Nightmare to Teleport",
+                        "label": "传送到第几个特异梦魇",
+                        "kind": "integer",
+                        "value": 1,
+                        "default": 1,
+                        "visible": False,
+                    },
+                    {
+                        "key": "Static Hidden Field",
+                        "label": "静态隐藏项",
+                        "kind": "text",
+                        "value": "",
+                        "default": "",
+                        "visible": False,
+                    },
+                    {
+                        "key": "Enable External Cmd",
+                        "label": "执行外部命令",
+                        "kind": "boolean",
+                        "value": False,
+                        "default": False,
+                        "visible": True,
+                        "sub_configs": {"True": ["External Cmd Path"]},
+                    },
+                    {
+                        "key": "External Cmd Path",
+                        "label": "外部命令",
+                        "kind": "text",
+                        "value": "",
+                        "default": "",
+                        "visible": False,
+                    },
+                    {
+                        "key": "Region Modes",
+                        "label": "地区建设",
+                        "kind": "multi_selection",
+                        "value": ["据点兑换"],
+                        "default": ["据点兑换"],
+                        "visible": True,
+                        "options": [
+                            {"value": "据点兑换", "label": "据点兑换"},
+                            {"value": "买卖货", "label": "买卖货"},
+                        ],
+                        "sub_configs": {
+                            "据点兑换": ["Only Priority"],
+                            "买卖货": ["Buy Only"],
+                        },
+                    },
+                    {
+                        "key": "Only Priority",
+                        "label": "仅购买优先商品",
+                        "kind": "boolean",
+                        "value": False,
+                        "default": False,
+                        "visible": True,
+                    },
+                    {
+                        "key": "Buy Only",
+                        "label": "只买不卖",
+                        "kind": "boolean",
+                        "value": False,
+                        "default": False,
+                        "visible": False,
+                    },
+                ],
+            }
+        }
+        schema = self.user_web_mod.normalize_game_schema("okww", raw_tasks, raw_cfgs)
+
+        template_path = ROOT / "CloudGameUID" / "cloudgameuid_manager" / "templates" / "user_task_config.html"
+        html_text = template_path.read_text(encoding="utf-8")
+        m = re.search(r"<script>\s*(.*)\s*</script>", html_text, re.DOTALL)
+        self.assertIsNotNone(m)
+        script_src = m.group(1).replace(
+            "__BOOTSTRAP_JSON__",
+            json.dumps({
+                "api_base": "/api",
+                "token": "tok",
+                "user_id": "u1",
+                "require_pin": False,
+                "pin_verified": True,
+                "expires_at": 4102444800,
+            }),
+        )
+
+        if shutil.which("node"):
+            harness = r"""
+const vm = require('vm');
+class Elem {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.style = {};
+    this.dataset = {};
+    this.classList = new Set();
+    this.classList.add = (...cs) => cs.forEach((c) => Set.prototype.add.call(this.classList, c));
+    this.classList.remove = (...cs) => cs.forEach((c) => Set.prototype.delete.call(this.classList, c));
+    this.classList.toggle = (c, f) => {
+      if (f === undefined) {
+        if (this.classList.has(c)) this.classList.delete(c); else this.classList.add(c);
+      } else if (f) this.classList.add(c); else this.classList.delete(c);
+    };
+    this.classList.contains = (c) => this.classList.has(c);
+    this._textContent = '';
+    this.value = '';
+    this.checked = false;
+    this.disabled = false;
+  }
+  get textContent() { return this._textContent; }
+  set textContent(v) { this._textContent = String(v ?? ''); this.children = []; }
+  appendChild(c) { this.children.push(c); return c; }
+  addEventListener() {}
+  setAttribute(k, v) { this[k] = v; }
+  scrollIntoView() {}
+  focus() {}
+}
+function findNodes(root, pred, out = []) {
+  if (!root) return out;
+  if (pred(root)) out.push(root);
+  for (const c of (root.children || [])) findNodes(c, pred, out);
+  return out;
+}
+const elemsById = new Map();
+const document = {
+  getElementById(id) {
+    if (!elemsById.has(id)) elemsById.set(id, new Elem('div'));
+    return elemsById.get(id);
+  },
+  createElement(tag) { return new Elem(tag); },
+  createTextNode(t) { return { tagName: '#TEXT', textContent: String(t) }; },
+  querySelectorAll() { return []; },
+};
+const stateResp = {
+  ok: true,
+  selected_game_id: 'okww',
+  games: [{
+    game_id: 'okww',
+    display_name: '鸣潮 (OK-WW)',
+    trigger: 'okww',
+    auto_daily_enabled: true,
+    auto_daily_time: '04:30',
+    task_timeout_minutes: 90,
+    default_tasks: ['DailyTask'],
+    active_alias: '账号1',
+    accounts: [{
+      alias: '账号1',
+      account_tag: 'okww_u1',
+      session_valid: true,
+      auto_daily: false,
+      tasks: ['FarmEchoTask'],
+      task_configs: {},
+      extra_options: {},
+    }],
+  }],
+};
+const fetch = async (url) => {
+  if (url.endsWith('/state')) return { status: 200, ok: true, json: async () => stateResp };
+  if (url.includes('/schema')) return { status: 200, ok: true, json: async () => ({ ok: true, schema: SCHEMA }) };
+  return { status: 200, ok: true, json: async () => ({ ok: true }) };
+};
+const sandbox = {
+  window: { __USER_CONFIG_BOOT__: { api_base: '/api', token: 'tok', user_id: 'u1' }, addEventListener() {} },
+  document, fetch, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {}, encodeURIComponent, console, JSON, Map, Set, Array, Object, String, Number, Boolean, Error,
+};
+vm.createContext(sandbox);
+vm.runInContext(SCRIPT_SRC, sandbox);
+
+(async () => {
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  const taskList = document.getElementById('taskList');
+  const card = taskList.children.find((c) => c.dataset.taskId === 'FarmEchoTask');
+  const cfgBtn = findNodes(card, (n) => n.tagName === 'BUTTON' && n.textContent.includes('配置项'))[0];
+  cfgBtn.onclick();
+
+  const openCard = taskList.children.find((c) => c.dataset.taskId === 'FarmEchoTask');
+  const rowByKey = (k) => findNodes(openCard, (n) => n.dataset && n.dataset.fieldKey === k)[0];
+  const isHidden = (k) => {
+    const r = rowByKey(k);
+    if (!r) throw new Error('Missing field row: ' + k);
+    return r.classList.contains('hidden');
+  };
+
+  // Initially Teleport to Boss = 'No' -> all 4 boss sub-configs + static hidden field are hidden
+  for (const k of ['Boss Level', 'Which Weekly Boss to Teleport', 'Which Boss Challenge to Teleport', 'Which Special Nightmare to Teleport', 'Static Hidden Field']) {
+    if (!isHidden(k)) throw new Error('Expected initially hidden: ' + k);
+  }
+
+  const tpSel = findNodes(rowByKey('Teleport to Boss'), (n) => n.tagName === 'SELECT')[0];
+
+  // Switch -> Weekly Challenge (战歌重奏)
+  tpSel.value = JSON.stringify('Weekly Challenge');
+  tpSel.onchange();
+  if (isHidden('Which Weekly Boss to Teleport') || isHidden('Boss Level')) {
+    throw new Error('Weekly Challenge must reveal Which Weekly Boss to Teleport & Boss Level');
+  }
+  if (!isHidden('Which Boss Challenge to Teleport') || !isHidden('Which Special Nightmare to Teleport') || !isHidden('Static Hidden Field')) {
+    throw new Error('Other boss sub-configs & static hidden field must remain hidden for Weekly Challenge');
+  }
+
+  // Switch -> Boss Challenge (讨伐强敌)
+  tpSel.value = JSON.stringify('Boss Challenge');
+  tpSel.onchange();
+  if (isHidden('Which Boss Challenge to Teleport') || isHidden('Boss Level')) {
+    throw new Error('Boss Challenge must reveal Which Boss Challenge to Teleport & Boss Level');
+  }
+  if (!isHidden('Which Weekly Boss to Teleport') || !isHidden('Which Special Nightmare to Teleport')) {
+    throw new Error('Other boss sub-configs must hide for Boss Challenge');
+  }
+
+  // Switch -> Special Nightmare (特异梦魇)
+  tpSel.value = JSON.stringify('Special Nightmare');
+  tpSel.onchange();
+  if (isHidden('Which Special Nightmare to Teleport') || isHidden('Boss Level')) {
+    throw new Error('Special Nightmare must reveal Which Special Nightmare to Teleport & Boss Level');
+  }
+  if (!isHidden('Which Weekly Boss to Teleport') || !isHidden('Which Boss Challenge to Teleport')) {
+    throw new Error('Other boss sub-configs must hide for Special Nightmare');
+  }
+
+  // Switch back -> No
+  tpSel.value = JSON.stringify('No');
+  tpSel.onchange();
+  for (const k of ['Boss Level', 'Which Weekly Boss to Teleport', 'Which Boss Challenge to Teleport', 'Which Special Nightmare to Teleport']) {
+    if (!isHidden(k)) throw new Error('Expected hidden again for No: ' + k);
+  }
+
+  // Boolean sub_configs ("True" from Python vs JS boolean true)
+  if (!isHidden('External Cmd Path')) throw new Error('Expected External Cmd Path hidden when checkbox=false');
+  const extChk = findNodes(rowByKey('Enable External Cmd'), (n) => n.tagName === 'INPUT' && n.type === 'checkbox')[0];
+  extChk.checked = true;
+  extChk.onchange();
+  if (isHidden('External Cmd Path')) throw new Error('Expected External Cmd Path visible when checkbox=true (Python "True" key)');
+
+  // Multi-selection array sub_configs
+  if (isHidden('Only Priority') || !isHidden('Buy Only')) {
+    throw new Error('Expected Only Priority visible and Buy Only hidden initially for Region Modes=["据点兑换"]');
+  }
+  const regionChks = findNodes(rowByKey('Region Modes'), (n) => n.tagName === 'INPUT' && n.type === 'checkbox');
+  regionChks[1].checked = true; // enable "买卖货"
+  regionChks[1].onchange();
+  if (isHidden('Buy Only')) throw new Error('Expected Buy Only visible after checking "买卖货"');
+
+  console.log('OKWW_FARM_ECHO_SUB_CONFIGS_OK');
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+            node_code = (
+                f"const SCHEMA = {json.dumps(schema, ensure_ascii=False)};\n"
+                f"const SCRIPT_SRC = {json.dumps(script_src)};\n"
+                + harness
+            )
+            proc = await asyncio.create_subprocess_exec(
+                "node",
+                "-e",
+                node_code,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_bytes, stderr_bytes = await proc.communicate()
+            stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+            stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+            self.assertEqual(proc.returncode, 0, f"Node okww FarmEchoTask sub_configs check failed:\n{stdout_text}\n{stderr_text}")
+            self.assertIn("OKWW_FARM_ECHO_SUB_CONFIGS_OK", stdout_text)
+
 
 if __name__ == "__main__":
     unittest.main()
