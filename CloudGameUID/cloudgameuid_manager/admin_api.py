@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+import asyncio
 import math
 from pathlib import Path
 import re
@@ -56,6 +57,8 @@ _AUTO_DAILY_SUB_RE = re.compile(r"^\[云游戏CGM自动每日\]\[([^\]]+)\](.*)$
 VALID_TRANSPORT_MODES = ("browser", "native")
 _GAME_UPDATE_CACHE_TTL = 300.0
 _GAME_UPDATE_FAILURE_TTL = 60.0
+_GAME_UPDATE_HTTP_TIMEOUT = 5.0
+_GITHUB_MIRROR_PREFIX = "https://gh-proxy.com/"
 
 
 def _normalize_repo_url(repo_url: str) -> str:
@@ -83,29 +86,91 @@ def _same_commit(current_sha: str, remote_sha: str) -> bool:
     return len(shorter) >= 7 and longer.startswith(shorter)
 
 
+async def _race_first_sha(
+    probes: list[Awaitable[tuple[str, str]]],
+) -> tuple[str, str]:
+    """Run remote SHA probes concurrently and return the first valid 40-char SHA."""
+    if not probes:
+        return "", ""
+    tasks = [asyncio.create_task(coro) for coro in probes]
+    pending = set(tasks)
+    last_error = ""
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                try:
+                    sha, err = task.result()
+                except Exception as exc:
+                    last_error = str(exc) or exc.__class__.__name__
+                    continue
+                if sha:
+                    return sha, ""
+                if err:
+                    last_error = err
+    finally:
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+    return "", last_error
+
+
 async def _remote_head_sha(repo_url: str, branch: str) -> tuple[str, str]:
     """读取远程仓库指定分支的最新 commit；返回 (sha, 错误信息)。"""
     base = _normalize_repo_url(repo_url)
     if not base.startswith(("http://", "https://")):
         return "", "不支持的仓库地址"
     headers = {"User-Agent": "gsuid-core-CloudGameUID"}
-    last_error = ""
-    try:
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=headers) as http:
-            resp = await http.get(f"{base}.git/info/refs?service=git-upload-pack")
-            resp.raise_for_status()
-        text = resp.content.decode("utf-8", errors="ignore")
-        matched = re.search(
-            r"([0-9a-fA-F]{40}) refs/heads/" + re.escape(branch) + r"(?:\x00|\s)",
-            text,
-        )
-        if matched:
-            return matched.group(1).lower(), ""
-        last_error = f"远程仓库中未找到分支 {branch}"
-    except Exception as exc:
-        last_error = str(exc) or exc.__class__.__name__
+    ref_pattern = re.compile(
+        r"([0-9a-fA-F]{40}) refs/heads/" + re.escape(branch) + r"(?:\x00|\s)"
+    )
+
+    async def _probe_info_refs(target_url: str) -> tuple[str, str]:
+        try:
+            async with httpx.AsyncClient(
+                timeout=_GAME_UPDATE_HTTP_TIMEOUT,
+                follow_redirects=True,
+                headers=headers,
+            ) as http:
+                resp = await http.get(target_url)
+                resp.raise_for_status()
+            text = resp.content.decode("utf-8", errors="ignore")
+            matched = ref_pattern.search(text)
+            if matched:
+                return matched.group(1).lower(), ""
+            return "", f"远程仓库中未找到分支 {branch}"
+        except Exception as exc:
+            return "", str(exc) or exc.__class__.__name__
+
+    async def _probe_github_api(target_url: str) -> tuple[str, str]:
+        try:
+            async with httpx.AsyncClient(
+                timeout=_GAME_UPDATE_HTTP_TIMEOUT,
+                follow_redirects=True,
+                headers=headers,
+            ) as http:
+                resp = await http.get(target_url)
+                resp.raise_for_status()
+                payload = resp.json()
+            if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+                sha = str(payload[0].get("sha") or "").strip().lower()
+                if sha:
+                    return sha, ""
+            return "", f"GitHub API 未返回分支 {branch} 的提交信息"
+        except Exception as exc:
+            return "", str(exc) or exc.__class__.__name__
 
     parsed = urlsplit(base)
+    info_refs_url = f"{base}.git/info/refs?service=git-upload-pack"
+    ref_targets = [info_refs_url]
+    if parsed.hostname == "github.com":
+        ref_targets.append(f"{_GITHUB_MIRROR_PREFIX}{info_refs_url}")
+
+    sha, last_error = await _race_first_sha([_probe_info_refs(u) for u in ref_targets])
+    if sha:
+        return sha, ""
+
     if parsed.hostname == "github.com":
         parts = [part for part in parsed.path.split("/") if part]
         if len(parts) >= 2:
@@ -113,18 +178,13 @@ async def _remote_head_sha(repo_url: str, branch: str) -> tuple[str, str]:
                 f"https://api.github.com/repos/{parts[0]}/{parts[1]}/commits"
                 f"?sha={quote(branch, safe='')}&per_page=1"
             )
-            for target in (api_url, f"https://gh-proxy.com/{api_url}"):
-                try:
-                    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=headers) as http:
-                        resp = await http.get(target)
-                        resp.raise_for_status()
-                        payload = resp.json()
-                    if isinstance(payload, list) and payload and isinstance(payload[0], dict):
-                        sha = str(payload[0].get("sha") or "").strip().lower()
-                        if sha:
-                            return sha, ""
-                except Exception as exc:
-                    last_error = str(exc) or exc.__class__.__name__
+            sha, api_err = await _race_first_sha(
+                [_probe_github_api(api_url), _probe_github_api(f"{_GITHUB_MIRROR_PREFIX}{api_url}")]
+            )
+            if sha:
+                return sha, ""
+            if api_err:
+                last_error = api_err
 
     logger.warning(
         f"[CloudGameManager] 检查游戏更新失败({repo_url}@{branch}): {last_error or '无法获取远程版本'}"
@@ -659,13 +719,16 @@ class CGMAdminController:
             client = self.client_factory()
             if action == "install":
                 data = await client.install_game(gid, opts)
+                self._game_update_cache.clear()
                 return True, f"已创建 {gid} 安装任务", data
             if action == "update":
                 data = await client.update_game(gid, opts)
+                self._game_update_cache.clear()
                 return True, f"已创建 {gid} 更新任务", data
             if action == "uninstall":
                 keep_data = bool(opts.get("keep_data", True))
                 data = await client.uninstall_game(gid, keep_data=keep_data)
+                self._game_update_cache.clear()
                 return True, f"已创建 {gid} 卸载任务", data
             if action == "start":
                 data = await client.start_game(gid)

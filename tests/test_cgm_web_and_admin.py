@@ -4536,6 +4536,278 @@ vm.runInContext(SCRIPT_SRC, sandbox);
             self.assertEqual(proc.returncode, 0, f"Node okww FarmEchoTask sub_configs check failed:\n{stdout_text}\n{stderr_text}")
             self.assertIn("OKWW_FARM_ECHO_SUB_CONFIGS_OK", stdout_text)
 
+    async def test_admin_settings_queue_and_game_update_check_apis(self) -> None:
+        """Cover PR #3 admin settings, queue actions, game update check (with parallel mirror race & cache invalidation)."""
+        import asyncio
+        from unittest.mock import patch
+
+        cfg_values: dict[str, Any] = {
+            "CGTrigger": "cg",
+            "CGMLoginTTL": 300,
+            "CGMLoginQR": False,
+            "CGMGroupLoginRequireConfirm": False,
+            "CGMConfigTTL": 600,
+            "CGHelpTheme": "红黑",
+            "CGMPollInterval": 5.0,
+            "CGMRequestTimeout": 30.0,
+            "CGMServerUrl": "http://127.0.0.1:15080",
+            "CGMAccessToken": "tok",
+            "CGMPublicUrl": "https://bot.example.com",
+        }
+
+        class _FakeCfgStore:
+            def get_config(self, key: str):
+                return type("E", (), {"data": cfg_values.get(key)})()
+
+            def set_config(self, key: str, value: Any) -> None:
+                cfg_values[key] = value
+
+        fake_cg_config = stub_module(
+            "CloudGameUID.cloudgameuid_config.cg_config",
+            cgconfig=_FakeCfgStore(),
+            get_cg_trigger=lambda: str(cfg_values["CGTrigger"]),
+            get_cg_help_theme=lambda: str(cfg_values["CGHelpTheme"]),
+            get_cgm_access_token=lambda: str(cfg_values["CGMAccessToken"]),
+            get_cgm_config_ttl=lambda: float(cfg_values["CGMConfigTTL"]),
+            get_cgm_group_login_require_confirm=lambda: bool(cfg_values["CGMGroupLoginRequireConfirm"]),
+            get_cgm_login_qr=lambda: bool(cfg_values["CGMLoginQR"]),
+            get_cgm_login_ttl=lambda: float(cfg_values["CGMLoginTTL"]),
+            get_cgm_poll_interval=lambda: float(cfg_values["CGMPollInterval"]),
+            get_cgm_public_url=lambda: str(cfg_values["CGMPublicUrl"]),
+            get_cgm_request_timeout=lambda: float(cfg_values["CGMRequestTimeout"]),
+            get_cgm_server_url=lambda: str(cfg_values["CGMServerUrl"]),
+        )
+        fake_res_path = stub_module(
+            "CloudGameUID.utils.resource.RESOURCE_PATH",
+            OKWW_BINDINGS_PATH=Path("/tmp/nonexistent_okww_bindings.json"),
+        )
+
+        # Fake httpx.AsyncClient for _remote_head_sha racing test
+        remote_calls: list[str] = []
+        remote_mode = {"direct_fails": True, "sha": "a" * 40}
+
+        class _RaceAsyncClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def get(self, url: str):
+                remote_calls.append(url)
+                if remote_mode["direct_fails"] and url.startswith("https://github.com/"):
+                    raise RuntimeError("direct github blocked")
+                if "info/refs" in url:
+                    body = f"001e# service=git-upload-pack\n0000{remote_mode['sha']} refs/heads/main\n".encode("utf-8")
+                    resp = _FakeResponse(200, content=body)
+                    resp.raise_for_status = lambda: None
+                    return resp
+                resp = _FakeResponse(200, json_data=[{"sha": remote_mode["sha"]}])
+                resp.raise_for_status = lambda: None
+                return resp
+
+        loaded = load_modules(
+            [
+                "CloudGameUID/utils/sender.py",
+                "CloudGameUID/cloudgameuid_manager/schedules.py",
+                "CloudGameUID/cloudgameuid_manager/bindings.py",
+                "CloudGameUID/cloudgameuid_manager/client.py",
+                "CloudGameUID/cloudgameuid_manager/admin_api.py",
+            ],
+            {
+                "httpx": stub_module(
+                    "httpx",
+                    AsyncClient=_RaceAsyncClient,
+                    TimeoutException=_FakeTimeoutError,
+                    HTTPError=_FakeHTTPError,
+                ),
+                "CloudGameUID.cloudgameuid_config.cg_config": fake_cg_config,
+                "CloudGameUID.utils.resource.RESOURCE_PATH": fake_res_path,
+            },
+        )
+        admin_mod = loaded["CloudGameUID/cloudgameuid_manager/admin_api.py"]
+
+        # 1. _remote_head_sha parallel race: direct github.com fails -> gh-proxy.com wins immediately
+        sha, err = await admin_mod._remote_head_sha("https://github.com/Neroliu/ok-nte.git", "main")
+        self.assertEqual(sha, "a" * 40)
+        self.assertEqual(err, "")
+        self.assertTrue(any(u.startswith("https://gh-proxy.com/https://github.com/") for u in remote_calls))
+
+        # 2. Controller tests: settings, queue, game update check + cache invalidation
+        queue_ops: list[tuple[str, Any]] = []
+        game_info_state = {
+            "installed": True,
+            "spec": {"id": "oknte", "default_repo_url": "https://github.com/Neroliu/ok-nte", "default_branch": "main"},
+            "instance": {"repo_url": "https://github.com/Neroliu/ok-nte", "branch": "main", "commit_sha": "bbbbbbb"},
+        }
+
+        class _FakeAdminClient:
+            async def get_queue_snapshot(self, *, history_limit: int = 20):
+                return {"current": None, "waiting": [], "history_limit": history_limit}
+
+            async def stop_current_queue_task(self, *, pool: str | None = None):
+                queue_ops.append(("stop_current", pool))
+                return {"ok": True}
+
+            async def clear_waiting_queue(self, *, pool: str | None = None):
+                queue_ops.append(("clear_waiting", pool))
+                return {"ok": True}
+
+            async def cancel_task(self, task_id: str, *, reason: str = ""):
+                queue_ops.append(("cancel_task", task_id))
+                return {"ok": True}
+
+            async def get_game(self, gid: str):
+                return dict(game_info_state)
+
+            async def update_game(self, gid: str, opts: dict[str, Any]):
+                return {"job_id": "job-upd-1"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
+            schedules = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json")
+            ctrl = admin_mod.CGMAdminController(
+                bindings=bindings,
+                schedules=schedules,
+                client_factory=lambda: _FakeAdminClient(),
+            )
+
+            # 2a. Plugin settings GET & PUT validation
+            s0 = ctrl.get_plugin_settings()
+            self.assertEqual(s0["CGTrigger"], "cg")
+            self.assertEqual(s0["CGHelpTheme"], "红黑")
+
+            ok, msg, data = ctrl.update_plugin_settings({
+                "CGTrigger": "cloud",
+                "CGMLoginTTL": 600,
+                "CGMLoginQR": True,
+                "CGMGroupLoginRequireConfirm": "true",
+                "CGMConfigTTL": 900,
+                "CGHelpTheme": "蓝紫",
+                "CGMPollInterval": 3.5,
+                "CGMRequestTimeout": 45.0,
+            })
+            self.assertTrue(ok, msg)
+            self.assertEqual(data["CGTrigger"], "cloud")
+            self.assertEqual(data["CGMLoginTTL"], 600)
+            self.assertTrue(data["CGMLoginQR"])
+            self.assertTrue(data["CGMGroupLoginRequireConfirm"])
+            self.assertEqual(data["CGHelpTheme"], "蓝紫")
+            self.assertEqual(data["CGMPollInterval"], 3.5)
+
+            for bad_payload in (
+                {"CGTrigger": "bad trigger"},
+                {"CGMLoginTTL": 10},
+                {"CGMLoginTTL": "abc"},
+                {"CGMPollInterval": float("nan")},
+                {"CGMRequestTimeout": 999.0},
+                {"CGHelpTheme": "绿黄"},
+            ):
+                ok_bad, _, _ = ctrl.update_plugin_settings(bad_payload)
+                self.assertFalse(ok_bad, f"Expected validation error for {bad_payload}")
+
+            # 2b. Queue snapshot & actions
+            ok_q, _, q_snap = await ctrl.get_queue_snapshot()
+            self.assertTrue(ok_q)
+            self.assertEqual(q_snap["history_limit"], 20)
+
+            ok_s, _, _ = await ctrl.queue_action("stop_current", {"pool": "task"})
+            ok_c, _, _ = await ctrl.queue_action("clear_waiting", {"pool": "login"})
+            ok_x, _, _ = await ctrl.queue_action("cancel_task", {"task_id": "t-9"})
+            self.assertTrue(ok_s and ok_c and ok_x)
+            self.assertEqual(queue_ops, [("stop_current", "task"), ("clear_waiting", "login"), ("cancel_task", "t-9")])
+
+            ok_missing, _, _ = await ctrl.queue_action("cancel_task", {})
+            ok_unknown, _, _ = await ctrl.queue_action("drop_db", {})
+            self.assertFalse(ok_missing)
+            self.assertFalse(ok_unknown)
+
+            # 2c. Game update check, 5-min caching, and invalidation on game_action("update")
+            remote_calls.clear()
+            ok_u1, _, u1 = await ctrl.check_game_update("oknte")
+            self.assertTrue(ok_u1)
+            self.assertTrue(u1["checkable"])
+            self.assertTrue(u1["update_available"])
+            calls_after_first = len(remote_calls)
+            self.assertGreater(calls_after_first, 0)
+
+            # Second call hits cache (no extra HTTP calls)
+            ok_u2, _, u2 = await ctrl.check_game_update("oknte")
+            self.assertTrue(ok_u2 and u2["update_available"])
+            self.assertEqual(len(remote_calls), calls_after_first)
+
+            # Running update action clears cache; after commit_sha matches remote, reports up-to-date
+            ok_act, _, _ = await ctrl.game_action("oknte", "update", {})
+            self.assertTrue(ok_act)
+            game_info_state["instance"]["commit_sha"] = "aaaaaaa"
+            ok_u3, _, u3 = await ctrl.check_game_update("oknte")
+            self.assertTrue(ok_u3)
+            self.assertTrue(u3["checkable"])
+            self.assertFalse(u3["update_available"])
+            self.assertGreater(len(remote_calls), calls_after_first)
+
+            # Uninstalled game returns update_available=False without HTTP calls
+            game_info_state["installed"] = False
+            before_uninst = len(remote_calls)
+            ok_u4, _, u4 = await ctrl.check_game_update("oknte")
+            self.assertTrue(ok_u4)
+            self.assertFalse(u4["update_available"])
+            self.assertEqual(len(remote_calls), before_uninst)
+
+            # 2d. Verify all 5 new admin routes are registered with admin_dep
+            registered_admin_routes: list[tuple[str, str, Any]] = []
+
+            class _FakePluginAPI:
+                def __init__(self, *args, **kwargs):
+                    self.prefix = kwargs.get("prefix", "")
+
+                def _reg(self, method: str, path: str):
+                    def deco(fn):
+                        registered_admin_routes.append((method, path, fn))
+                        return fn
+                    return deco
+
+                def get(self, path: str):
+                    return self._reg("GET", path)
+
+                def post(self, path: str):
+                    return self._reg("POST", path)
+
+                def put(self, path: str):
+                    return self._reg("PUT", path)
+
+                def delete(self, path: str):
+                    return self._reg("DELETE", path)
+
+            fake_webconsole = {
+                "fastapi": stub_module("fastapi", Depends=lambda fn: ("DEPENDS", fn), Request=object),
+                "gsuid_core.webconsole.plugin_page": stub_module(
+                    "gsuid_core.webconsole.plugin_page",
+                    PluginAPI=_FakePluginAPI,
+                    api_ok=lambda data=None, msg="": {"ok": True, "data": data, "msg": msg},
+                    api_fail=lambda msg="": {"ok": False, "msg": msg},
+                    register_plugin_page=lambda **kw: None,
+                ),
+                "gsuid_core.webconsole.web_api": stub_module(
+                    "gsuid_core.webconsole.web_api",
+                    require_admin="REQUIRE_ADMIN_DEP",
+                ),
+            }
+            with patch.dict("sys.modules", fake_webconsole):
+                self.assertTrue(admin_mod.register_cgm_admin_page_and_api(ctrl))
+            route_pairs = {(m, p) for m, p, _ in registered_admin_routes}
+            for expected in (
+                ("GET", "/admin/settings"),
+                ("PUT", "/admin/settings"),
+                ("GET", "/admin/queue"),
+                ("POST", "/admin/queue/action"),
+                ("GET", "/admin/games/{game_id}/update/check"),
+            ):
+                self.assertIn(expected, route_pairs)
+
 
 if __name__ == "__main__":
     unittest.main()
