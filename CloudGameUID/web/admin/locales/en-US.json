@@ -4,6 +4,10 @@
   "btn": {
     "refresh": "Refresh"
   },
+  "common": {
+    "cancel": "Cancel",
+    "confirm": "Confirm"
+  },
   "conn": {
     "title": "CloudGameManager Connection",
     "serverUrl": "CloudGameManager URL",
@@ -65,6 +69,10 @@
     "branchLabel": "Git Branch (optional)",
     "install": "Install",
     "update": "Update",
+    "updateCheckLoading": "Checking for updates…",
+    "updateAvailable": "Update available ({current} → {remote})",
+    "updateLatest": "Already up to date",
+    "updateUnknown": "Unable to check for updates",
     "start": "Start",
     "stop": "Stop",
     "restart": "Restart",
@@ -83,10 +91,12 @@
     "transportSaved": "Saved transport mode for {game} ({mode})",
     "transportSaveFailed": "Failed to save transport mode",
     "transportHint": "In native mode, cloud streaming uses the cgm-webrtc sidecar; if the game is running and idle, saving automatically restarts the worker.",
+    "transportTitle": "Transport Mode",
     "sidecarRunning": "Native Sidecar: Running",
     "sidecarReady": "Native Sidecar: Ready",
     "sidecarUnavailable": "Native Sidecar: Unavailable",
-    "sidecarUnavailableWarn": "CloudGameManager did not detect the cgm-webrtc native sidecar; tasks may fail to use native mode or fall back to browser mode."
+    "sidecarUnavailableWarn": "CloudGameManager did not detect the cgm-webrtc native sidecar; tasks may fail to use native mode or fall back to browser mode.",
+    "detailTitle": "Selected Game"
   },
   "sched": {
     "title": "Per-Game Daily Schedule & Timeout",
@@ -109,13 +119,14 @@
     "invalidQueueTimeout": "Cloud queue timeout must be an integer between 0 and 180 minutes (0 follows task timeout)",
     "invalidTrigger": "Shortcut command trigger cannot be empty",
     "invalidTasks": "Default daily tasks cannot be empty",
-    "disabledShort": "off"
+    "disabledShort": "off",
+    "tableTitle": "All Games Schedule Overview"
   },
   "status": {
     "unknown": "Unknown",
     "notInstalled": "Not Installed",
     "running": "Running",
-    "stopped": "Installed · Stopped"
+    "stopped": "Stopped"
   },
   "job": {
     "succeeded": "succeeded",
@@ -167,6 +178,150 @@
     "confirmRemoveAccount": "Remove bound account \"{alias}\" for [{game}] user {user}? This will clean up unused subscriptions and revoke active web sessions.",
     "confirmRemoveSub": "Remove orphan auto-daily subscription for [{game}] user {user}?",
     "orphanTitle": "Orphan Auto-Daily Subscriptions",
-    "orphanDesc": "These subscription records still exist in the database, but no bound account for that game & user currently has auto-daily enabled."
+    "orphanDesc": "These subscription records still exist in the database, but no bound account for that game & user currently has auto-daily enabled.",
+    "orphanSectionTitle": "Orphan Subscriptions"
+  },
+  "tabs": {
+    "console": "Console",
+    "settings": "Settings"
+  },
+  "settings": {
+    "title": "Plugin Settings",
+    "desc": "Edit plugin settings; some take effect only after reloading the plugin",
+    "connHint": "CloudGameManager connection settings are edited on the Connection & Update page.",
+    "groupBasic": "Basic",
+    "groupWeb": "Web Login & Personal Config",
+    "groupHelp": "Help Card",
+    "groupAdvanced": "Advanced",
+    "cgTrigger": "Global control trigger word",
+    "cgTriggerHint": "Reload the plugin after changing",
+    "loginTtl": "One-time login link TTL (seconds)",
+    "loginQr": "Attach QR code to login link",
+    "configTtl": "Personal task config link TTL (seconds)",
+    "groupConfirm": "Require 4-digit confirmation code for group login",
+    "helpTheme": "Help card color theme",
+    "themeRed": "Red-black",
+    "themeBlue": "Blue-purple",
+    "pollInterval": "CloudGameManager poll interval (seconds)",
+    "requestTimeout": "CloudGameManager request timeout (seconds)",
+    "save": "Save Settings",
+    "saving": "Saving...",
+    "saved": "Plugin settings saved",
+    "saveFailed": "Failed to save plugin settings",
+    "loadFailed": "Failed to load plugin settings",
+    "loading": "Loading...",
+    "invalidNumber": "Please enter a valid number"
+  },
+  "sidebar": {
+    "title": "Cloud Game Assistant",
+    "subtitle": "Admin Console"
+  },
+  "nav": {
+    "home": "Home",
+    "overview": "Overview",
+    "connection": "Connection & Update",
+    "store": "Game Store",
+    "schedule": "Daily Schedules",
+    "accounts": "Accounts & Auto-Daily",
+    "queue": "Global Queue",
+    "settings": "Settings",
+    "console": "Game Console",
+    "system": "System & Settings"
+  },
+  "console": {
+    "switcherTitle": "Choose a Game",
+    "switcherHint": "Click a card to switch · use the switch to start or stop",
+    "tableHint": "Click any game to edit it in the console"
+  },
+  "overview": {
+    "title": "Overview",
+    "desc": "CloudGameManager connection, games and queue at a glance",
+    "connectionState": "Connection",
+    "managerVersion": "CloudGameManager Version",
+    "gamesInstalled": "Installed / All Games",
+    "runningTasks": "Running Games",
+    "boundAccounts": "Bound Accounts",
+    "autoDailyAccounts": "Auto-Daily Accounts",
+    "queueTitle": "Global Queue",
+    "viewQueue": "View Queue",
+    "gamesTitle": "Game Status",
+    "colGame": "Game",
+    "colState": "Status",
+    "colRun": "Running",
+    "colTransport": "Transport",
+    "colTime": "Daily Time",
+    "noGames": "No game data",
+    "connected": "Connected",
+    "connectionError": "Connection failed",
+    "unconfigured": "Not configured",
+    "queueEmpty": "Queue idle",
+    "queueWaiting": "{count} waiting task(s)",
+    "loginWaiting": "{count} waiting login(s)",
+    "live": "Snapshot"
+  },
+  "queue": {
+    "title": "Global Shared Queue",
+    "desc": "View the CloudGameManager shared queue current task, waiting queue and login queue",
+    "refresh": "Refresh Queue",
+    "taskQueue": "Task Queue",
+    "loginQueue": "Login Queue",
+    "stopCurrent": "Stop Current Task",
+    "clearWaiting": "Clear Waiting Queue",
+    "stopLogin": "Stop Current Login",
+    "clearLogin": "Clear Waiting Logins",
+    "current": "Running",
+    "loginCurrent": "Logging in",
+    "empty": "Idle",
+    "emptyWaiting": "Waiting queue is empty",
+    "cancel": "Cancel",
+    "actionDone": "Queue action completed",
+    "actionFailed": "Queue action failed",
+    "loadFailed": "Failed to load queue",
+    "kindLogin": "Web Login",
+    "kindSingle": "Single Task",
+    "kindRunTasks": "Daily Task",
+    "confirmClear": "Clear all waiting tasks in this queue?"
+  },
+  "page": {
+    "home": {
+      "title": "Home",
+      "desc": "Overview of the connection, games and schedules"
+    },
+    "overview": {
+      "title": "Overview",
+      "desc": "Connection, games and queue at a glance"
+    },
+    "connection": {
+      "title": "Connection & Update",
+      "desc": "Configure the CloudGameManager connection and manage its version and self-update"
+    },
+    "store": {
+      "title": "Game Store",
+      "desc": "Pick a game and manage install, update and runtime"
+    },
+    "schedule": {
+      "title": "Daily Schedules",
+      "desc": "Configure each game's daily time, timeout and trigger word"
+    },
+    "accounts": {
+      "title": "Accounts & Auto-Daily",
+      "desc": "Inspect bound accounts and auto-daily subscriptions, and clean them up"
+    },
+    "queue": {
+      "title": "Global Queue",
+      "desc": "View the shared queue's current task, waiting queue and login queue"
+    },
+    "settings": {
+      "title": "Settings",
+      "desc": "Edit plugin settings; some take effect after reloading the plugin"
+    },
+    "console": {
+      "title": "Game Console",
+      "desc": "Pick a game to manage installation, runtime, transport mode, and daily scheduling in one place"
+    },
+    "system": {
+      "title": "System & Settings",
+      "desc": "Configure the CloudGameManager connection and self-update, and edit plugin settings"
+    }
   }
 }

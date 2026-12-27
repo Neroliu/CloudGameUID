@@ -4,6 +4,10 @@
   "btn": {
     "refresh": "更新"
   },
+  "common": {
+    "cancel": "キャンセル",
+    "confirm": "確定"
+  },
   "conn": {
     "title": "CloudGameManager 接続設定",
     "serverUrl": "CloudGameManager URL",
@@ -65,6 +69,10 @@
     "branchLabel": "Git ブランチ（任意）",
     "install": "導入",
     "update": "更新",
+    "updateCheckLoading": "更新を確認中…",
+    "updateAvailable": "新しいバージョンがあります（{current} → {remote}）",
+    "updateLatest": "最新です",
+    "updateUnknown": "更新を確認できません",
     "start": "起動",
     "stop": "停止",
     "restart": "再起動",
@@ -83,10 +91,12 @@
     "transportSaved": "{game} の転送モードを保存しました ({mode})",
     "transportSaveFailed": "転送モードの保存に失敗しました",
     "transportHint": "ネイティブモードでは cgm-webrtc サイドカーを利用します。ゲームが稼働中でアイドル状態の場合、保存後に自動再起動して反映されます。",
+    "transportTitle": "転送モード",
     "sidecarRunning": "ネイティブ側車: 稼働中",
     "sidecarReady": "ネイティブ側車: 利用可能",
     "sidecarUnavailable": "ネイティブ側車: 未検出",
-    "sidecarUnavailableWarn": "CloudGameManager で cgm-webrtc ネイティブサイドカーが検出されていません。タスク実行時にブラウザモードへフォールバックする可能性があります。"
+    "sidecarUnavailableWarn": "CloudGameManager で cgm-webrtc ネイティブサイドカーが検出されていません。タスク実行時にブラウザモードへフォールバックする可能性があります。",
+    "detailTitle": "選択中のゲーム"
   },
   "sched": {
     "title": "ゲーム別日次実行時刻・タイムアウト設定",
@@ -109,13 +119,14 @@
     "invalidQueueTimeout": "クラウド待機タイムアウトは 0〜180 の整数（分、0でタスク設定に追従）で入力してください",
     "invalidTrigger": "ショートカットコマンドは空にできません",
     "invalidTasks": "デフォルト日次タスクは空にできません",
-    "disabledShort": "無効"
+    "disabledShort": "無効",
+    "tableTitle": "全ゲームのスケジュール一覧"
   },
   "status": {
     "unknown": "不明",
     "notInstalled": "未導入",
     "running": "稼働中",
-    "stopped": "導入済・停止"
+    "stopped": "停止"
   },
   "job": {
     "succeeded": "完了",
@@ -167,6 +178,150 @@
     "confirmRemoveAccount": "[{game}] ユーザー {user} の連携アカウント「{alias}」を削除しますか？不要な購読の削除と有効な Web リンクの失効が行われます。",
     "confirmRemoveSub": "[{game}] ユーザー {user} の孤立した自動日次購読を削除しますか？",
     "orphanTitle": "孤立した自動日次購読",
-    "orphanDesc": "データベースに残っている購読レコードですが、対応するゲーム・ユーザーに自動日次有効な連携アカウントがありません。"
+    "orphanDesc": "データベースに残っている購読レコードですが、対応するゲーム・ユーザーに自動日次有効な連携アカウントがありません。",
+    "orphanSectionTitle": "孤立した購読"
+  },
+  "tabs": {
+    "console": "コンソール",
+    "settings": "設定"
+  },
+  "settings": {
+    "title": "プラグイン設定",
+    "desc": "プラグイン設定を変更します。一部はプラグインの再読み込み後に反映されます",
+    "connHint": "CloudGameManager の接続設定は「接続と更新」ページで変更してください。",
+    "groupBasic": "基本",
+    "groupWeb": "Web ログインと個人設定",
+    "groupHelp": "ヘルプ画像",
+    "groupAdvanced": "詳細設定",
+    "cgTrigger": "グローバル制御コマンドのトリガーワード",
+    "cgTriggerHint": "変更後はプラグインを再読み込みしてください",
+    "loginTtl": "ワンタイム Web ログイン有効期限（秒）",
+    "loginQr": "ログインリンクに QR コード画像を添付",
+    "configTtl": "個人タスク設定リンクの有効期限（秒）",
+    "groupConfirm": "グループログインで 4 桁確認コードの二重確認を有効化",
+    "helpTheme": "ヘルプ画像のカラーテーマ",
+    "themeRed": "赤黒",
+    "themeBlue": "青紫",
+    "pollInterval": "CloudGameManager タスクポーリング間隔（秒）",
+    "requestTimeout": "CloudGameManager リクエストタイムアウト（秒）",
+    "save": "プラグイン設定を保存",
+    "saving": "保存中...",
+    "saved": "プラグイン設定を保存しました",
+    "saveFailed": "プラグイン設定の保存に失敗しました",
+    "loadFailed": "プラグイン設定の読み込みに失敗しました",
+    "loading": "読み込み中...",
+    "invalidNumber": "有効な数値を入力してください"
+  },
+  "sidebar": {
+    "title": "クラウドゲームアシスタント",
+    "subtitle": "管理コンソール"
+  },
+  "nav": {
+    "home": "ホーム",
+    "overview": "概要",
+    "connection": "接続と更新",
+    "store": "ゲームストア",
+    "schedule": "日次スケジュール",
+    "accounts": "アカウントと自動日次",
+    "queue": "グローバルキュー",
+    "settings": "設定",
+    "console": "ゲームコンソール",
+    "system": "システムと設定"
+  },
+  "console": {
+    "switcherTitle": "ゲームを選択",
+    "switcherHint": "カードをクリックして切替・スイッチで起動/停止",
+    "tableHint": "任意のゲームをクリックしてコンソールで編集"
+  },
+  "overview": {
+    "title": "実行概要",
+    "desc": "CloudGameManager の接続・ゲーム・キューの状態一覧",
+    "connectionState": "接続状態",
+    "managerVersion": "CloudGameManager バージョン",
+    "gamesInstalled": "インストール済み / 全ゲーム",
+    "runningTasks": "実行中のゲーム",
+    "boundAccounts": "連携アカウント",
+    "autoDailyAccounts": "自動日次アカウント",
+    "queueTitle": "グローバルキュー",
+    "viewQueue": "キューを表示",
+    "gamesTitle": "ゲーム状態",
+    "colGame": "ゲーム",
+    "colState": "状態",
+    "colRun": "実行中",
+    "colTransport": "転送モード",
+    "colTime": "日次時刻",
+    "noGames": "ゲームデータがありません",
+    "connected": "接続済み",
+    "connectionError": "接続失敗",
+    "unconfigured": "未設定",
+    "queueEmpty": "キューは空き",
+    "queueWaiting": "待機タスク {count} 件",
+    "loginWaiting": "待機ログイン {count} 件",
+    "live": "スナップショット"
+  },
+  "queue": {
+    "title": "グローバル共有キュー",
+    "desc": "CloudGameManager 共有キューの現在のタスク・待機キュー・ログインキューを表示します",
+    "refresh": "キューを更新",
+    "taskQueue": "タスクキュー",
+    "loginQueue": "ログインキュー",
+    "stopCurrent": "現在のタスクを停止",
+    "clearWaiting": "待機キューをクリア",
+    "stopLogin": "現在のログインを停止",
+    "clearLogin": "ログイン待機をクリア",
+    "current": "実行中",
+    "loginCurrent": "ログイン中",
+    "empty": "空き",
+    "emptyWaiting": "待機キューは空です",
+    "cancel": "キャンセル",
+    "actionDone": "キュー操作が完了しました",
+    "actionFailed": "キュー操作に失敗しました",
+    "loadFailed": "キューの読み込みに失敗しました",
+    "kindLogin": "Web ログイン",
+    "kindSingle": "単一タスク",
+    "kindRunTasks": "日次タスク",
+    "confirmClear": "このキューの待機タスクをすべてクリアしますか？"
+  },
+  "page": {
+    "home": {
+      "title": "ホーム",
+      "desc": "接続・ゲーム・スケジュールの概要"
+    },
+    "overview": {
+      "title": "概要",
+      "desc": "接続・ゲーム・キューの状態を一覧"
+    },
+    "connection": {
+      "title": "接続と更新",
+      "desc": "CloudGameManager の接続を設定し、バージョンと自己更新を管理"
+    },
+    "store": {
+      "title": "ゲームストア",
+      "desc": "ゲームを選んでインストール・更新・起動を管理"
+    },
+    "schedule": {
+      "title": "日次スケジュール",
+      "desc": "各ゲームの日次時刻・タイムアウト・トリガーワードを設定"
+    },
+    "accounts": {
+      "title": "アカウントと自動日次",
+      "desc": "連携アカウントと自動日次購読を確認・整理"
+    },
+    "queue": {
+      "title": "グローバルキュー",
+      "desc": "共有キューの現在タスク・待機キュー・ログインキューを表示"
+    },
+    "settings": {
+      "title": "設定",
+      "desc": "プラグイン設定を変更（一部は再読み込み後に反映）"
+    },
+    "console": {
+      "title": "ゲームコンソール",
+      "desc": "ゲームを選んで導入・実行・転送モード・日次スケジュールをまとめて管理"
+    },
+    "system": {
+      "title": "システムと設定",
+      "desc": "CloudGameManager の接続と自己更新を設定し、プラグイン設定を変更"
+    }
   }
 }

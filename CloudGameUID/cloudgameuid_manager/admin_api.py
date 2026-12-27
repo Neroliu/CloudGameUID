@@ -2,10 +2,14 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+import math
 from pathlib import Path
 import re
+import time
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, urlsplit
 
+import httpx
 from gsuid_core.logger import logger
 
 try:
@@ -29,7 +33,14 @@ from .client import CGMClientError, CloudGameManagerClient
 from .schedules import CGMGameScheduleStore
 from ..cloudgameuid_config.cg_config import (
     cgconfig,
+    get_cg_help_theme,
+    get_cg_trigger,
     get_cgm_access_token,
+    get_cgm_config_ttl,
+    get_cgm_group_login_require_confirm,
+    get_cgm_login_qr,
+    get_cgm_login_ttl,
+    get_cgm_poll_interval,
     get_cgm_public_url,
     get_cgm_request_timeout,
     get_cgm_server_url,
@@ -43,6 +54,82 @@ DeleteSubscriptionsCallback = Callable[..., Awaitable[int]]
 AUTO_DAILY_SUB_PREFIX = "[云游戏CGM自动每日]"
 _AUTO_DAILY_SUB_RE = re.compile(r"^\[云游戏CGM自动每日\]\[([^\]]+)\](.*)$")
 VALID_TRANSPORT_MODES = ("browser", "native")
+_GAME_UPDATE_CACHE_TTL = 300.0
+_GAME_UPDATE_FAILURE_TTL = 60.0
+
+
+def _normalize_repo_url(repo_url: str) -> str:
+    url = str(repo_url or "").strip()
+    if not url:
+        return ""
+    if url.startswith("git@") and ":" in url:
+        host, path = url[4:].split(":", 1)
+        url = f"https://{host}/{path}"
+    elif url.startswith("ssh://"):
+        url = "https://" + url[len("ssh://"):].split("@", 1)[-1]
+    if url.endswith(".git"):
+        url = url[:-4]
+    return url.rstrip("/")
+
+
+def _same_commit(current_sha: str, remote_sha: str) -> bool:
+    current = current_sha.strip().lower()
+    remote = remote_sha.strip().lower()
+    if not current or not remote:
+        return False
+    if current == remote:
+        return True
+    shorter, longer = (current, remote) if len(current) <= len(remote) else (remote, current)
+    return len(shorter) >= 7 and longer.startswith(shorter)
+
+
+async def _remote_head_sha(repo_url: str, branch: str) -> tuple[str, str]:
+    """读取远程仓库指定分支的最新 commit；返回 (sha, 错误信息)。"""
+    base = _normalize_repo_url(repo_url)
+    if not base.startswith(("http://", "https://")):
+        return "", "不支持的仓库地址"
+    headers = {"User-Agent": "gsuid-core-CloudGameUID"}
+    last_error = ""
+    try:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=headers) as http:
+            resp = await http.get(f"{base}.git/info/refs?service=git-upload-pack")
+            resp.raise_for_status()
+        text = resp.content.decode("utf-8", errors="ignore")
+        matched = re.search(
+            r"([0-9a-fA-F]{40}) refs/heads/" + re.escape(branch) + r"(?:\x00|\s)",
+            text,
+        )
+        if matched:
+            return matched.group(1).lower(), ""
+        last_error = f"远程仓库中未找到分支 {branch}"
+    except Exception as exc:
+        last_error = str(exc) or exc.__class__.__name__
+
+    parsed = urlsplit(base)
+    if parsed.hostname == "github.com":
+        parts = [part for part in parsed.path.split("/") if part]
+        if len(parts) >= 2:
+            api_url = (
+                f"https://api.github.com/repos/{parts[0]}/{parts[1]}/commits"
+                f"?sha={quote(branch, safe='')}&per_page=1"
+            )
+            for target in (api_url, f"https://gh-proxy.com/{api_url}"):
+                try:
+                    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=headers) as http:
+                        resp = await http.get(target)
+                        resp.raise_for_status()
+                        payload = resp.json()
+                    if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+                        sha = str(payload[0].get("sha") or "").strip().lower()
+                        if sha:
+                            return sha, ""
+                except Exception as exc:
+                    last_error = str(exc) or exc.__class__.__name__
+
+    logger.warning(
+        f"[CloudGameManager] 检查游戏更新失败({repo_url}@{branch}): {last_error or '无法获取远程版本'}"
+    )
+    return "", last_error or "无法获取远程版本"
 
 
 def _normalize_transport_mode(value: Any) -> str:
@@ -176,6 +263,7 @@ class CGMAdminController:
         self.config_store = config_store
         self._list_subscriptions = list_subscriptions or _default_list_auto_daily_subscriptions
         self._delete_subscriptions = delete_subscriptions or _default_delete_auto_daily_subscriptions
+        self._game_update_cache: dict[tuple[str, str], tuple[float, str, str]] = {}
 
     def get_connection_info(self) -> dict[str, Any]:
         return {
@@ -205,6 +293,75 @@ class CGMAdminController:
             cgconfig.set_config("CGMPublicUrl", pub)
 
         return True, "连接配置已保存", self.get_connection_info()
+
+    def get_plugin_settings(self) -> dict[str, Any]:
+        return {
+            "CGTrigger": get_cg_trigger(),
+            "CGMLoginTTL": int(get_cgm_login_ttl()),
+            "CGMLoginQR": get_cgm_login_qr(),
+            "CGMGroupLoginRequireConfirm": get_cgm_group_login_require_confirm(),
+            "CGMConfigTTL": int(get_cgm_config_ttl()),
+            "CGHelpTheme": get_cg_help_theme(),
+            "CGMPollInterval": get_cgm_poll_interval(),
+            "CGMRequestTimeout": get_cgm_request_timeout(),
+        }
+
+    def update_plugin_settings(self, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+        updates: dict[str, Any] = {}
+
+        if "CGTrigger" in payload:
+            trigger = str(payload.get("CGTrigger") or "").strip()
+            if not trigger or any(ch.isspace() for ch in trigger):
+                return False, "全局队列指令触发词不能为空且不能包含空白字符", self.get_plugin_settings()
+            updates["CGTrigger"] = trigger
+
+        int_specs = (
+            ("CGMLoginTTL", "一次性网页登录有效期", 60, 1800),
+            ("CGMConfigTTL", "个人每日任务配置链接有效期", 120, 3600),
+        )
+        for key, label, min_value, max_value in int_specs:
+            if key not in payload:
+                continue
+            try:
+                value = int(str(payload.get(key)).strip())
+            except (TypeError, ValueError):
+                return False, f"{label}必须为整数", self.get_plugin_settings()
+            if value < min_value or value > max_value:
+                return False, f"{label}需在 {min_value}~{max_value} 之间", self.get_plugin_settings()
+            updates[key] = value
+
+        float_specs = (
+            ("CGMPollInterval", "CloudGameManager 任务轮询间隔", 1.0, 120.0),
+            ("CGMRequestTimeout", "CloudGameManager 请求超时", 5.0, 180.0),
+        )
+        for key, label, min_value, max_value in float_specs:
+            if key not in payload:
+                continue
+            try:
+                value = float(str(payload.get(key)).strip())
+            except (TypeError, ValueError):
+                return False, f"{label}必须为数字", self.get_plugin_settings()
+            if not math.isfinite(value) or value < min_value or value > max_value:
+                return False, f"{label}需在 {min_value:g}~{max_value:g} 之间", self.get_plugin_settings()
+            updates[key] = value
+
+        for key in ("CGMLoginQR", "CGMGroupLoginRequireConfirm"):
+            if key in payload:
+                raw_bool = payload.get(key)
+                if isinstance(raw_bool, bool):
+                    updates[key] = raw_bool
+                else:
+                    updates[key] = str(raw_bool).strip().lower() in {"1", "true", "yes", "on"}
+
+        if "CGHelpTheme" in payload:
+            theme = str(payload.get("CGHelpTheme") or "").strip()
+            if theme not in ("红黑", "蓝紫"):
+                return False, "帮助图配色主题仅支持「红黑」或「蓝紫」", self.get_plugin_settings()
+            updates["CGHelpTheme"] = theme
+
+        for key, value in updates.items():
+            cgconfig.set_config(key, value)
+        return True, "插件设置已保存", self.get_plugin_settings()
 
     async def test_connection(self) -> tuple[bool, str, dict[str, Any]]:
         try:
@@ -269,6 +426,40 @@ class CGMAdminController:
             "has_legacy_okww_bindings": OKWW_BINDINGS_PATH.is_file(),
         }
 
+    async def get_queue_snapshot(self) -> tuple[bool, str, dict[str, Any]]:
+        try:
+            client = self.client_factory()
+            snap = await client.get_queue_snapshot(history_limit=20)
+            return True, "", snap
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def queue_action(self, action: str, payload: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+        try:
+            client = self.client_factory()
+            if action == "stop_current":
+                pool = str(payload.get("pool") or "").strip() or None
+                await client.stop_current_queue_task(pool=pool)
+                message = "已请求停止当前任务"
+            elif action == "clear_waiting":
+                pool = str(payload.get("pool") or "").strip() or None
+                await client.clear_waiting_queue(pool=pool)
+                message = "已清空等待队列"
+            elif action == "cancel_task":
+                task_id = str(payload.get("task_id") or "").strip()
+                if not task_id:
+                    return False, "缺少任务 ID", {}
+                await client.cancel_task(task_id, reason="cancelled from admin console")
+                message = "已取消排队任务"
+            else:
+                return False, f"未知队列操作: {action}", {}
+        except CGMClientError as exc:
+            return False, exc.message, {}
+        ok, error, snap = await self.get_queue_snapshot()
+        if not ok:
+            return False, error, snap
+        return True, message, snap
+
     async def get_manager_update_status(self) -> tuple[bool, str, dict[str, Any]]:
         try:
             client = self.client_factory()
@@ -313,6 +504,66 @@ class CGMAdminController:
             return True, "ok", items
         except CGMClientError as exc:
             return False, exc.message, []
+
+    async def _cached_remote_head_sha(self, repo_url: str, branch: str) -> tuple[str, str]:
+        key = (repo_url, branch)
+        now = time.monotonic()
+        cached = self._game_update_cache.get(key)
+        if cached is not None:
+            cached_at, cached_sha, cached_error = cached
+            ttl = _GAME_UPDATE_CACHE_TTL if cached_sha else _GAME_UPDATE_FAILURE_TTL
+            if now - cached_at < ttl:
+                return cached_sha, cached_error
+        sha, error = await _remote_head_sha(repo_url, branch)
+        self._game_update_cache[key] = (now, sha, error)
+        return sha, error
+
+    async def check_game_update(self, game_id: str) -> tuple[bool, str, dict[str, object]]:
+        gid = str(game_id or "").strip().lower()
+        if not gid:
+            return False, "缺少 game_id", {}
+        try:
+            client = self.client_factory()
+            item = await client.get_game(gid)
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+        data = item if isinstance(item, dict) else {}
+        spec_raw = data.get("spec")
+        inst_raw = data.get("instance")
+        spec = spec_raw if isinstance(spec_raw, dict) else {}
+        inst = inst_raw if isinstance(inst_raw, dict) else {}
+        installed = bool(data.get("installed"))
+        repo_url = str(inst.get("repo_url") or spec.get("default_repo_url") or "").strip()
+        branch = str(inst.get("branch") or spec.get("default_branch") or "main").strip() or "main"
+        current_sha = str(inst.get("commit_sha") or "").strip().lower()
+
+        result: dict[str, object] = {
+            "game_id": gid,
+            "installed": installed,
+            "branch": branch,
+            "repo_url": repo_url,
+            "current_sha": current_sha,
+            "remote_sha": "",
+            "update_available": None,
+            "checkable": False,
+        }
+        if not installed:
+            result["update_available"] = False
+            return True, "未安装", result
+        if not repo_url or not current_sha:
+            return True, "无法检查游戏更新（缺少仓库或当前版本信息）", result
+
+        remote_sha, error = await self._cached_remote_head_sha(repo_url, branch)
+        if not remote_sha:
+            result["error"] = error
+            return True, "暂时无法检查游戏更新", result
+
+        update_available = not _same_commit(current_sha, remote_sha)
+        result["remote_sha"] = remote_sha
+        result["update_available"] = update_available
+        result["checkable"] = True
+        return True, "发现游戏新版本" if update_available else "游戏已是最新版本", result
 
     async def get_native_status(self) -> tuple[bool, str, dict[str, Any]]:
         try:
@@ -788,6 +1039,34 @@ def register_cgm_admin_page_and_api(controller: CGMAdminController) -> bool:
         ok, msg, data = await controller.test_connection()
         return api_ok(data, msg) if ok else api_fail(msg)
 
+    @api.get("/admin/settings")
+    async def _admin_get_settings(_admin: Any = admin_dep) -> dict[str, Any]:
+        return api_ok(controller.get_plugin_settings())
+
+    @api.put("/admin/settings")
+    async def _admin_update_settings(
+        request: Request,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        body = await _read_dict(request)
+        ok, msg, data = controller.update_plugin_settings(body)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.get("/admin/queue")
+    async def _admin_get_queue(_admin: Any = admin_dep) -> dict[str, Any]:
+        ok, msg, data = await controller.get_queue_snapshot()
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.post("/admin/queue/action")
+    async def _admin_queue_action(
+        request: Request,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        body = await _read_dict(request)
+        action = str(body.get("action") or "")
+        ok, msg, data = await controller.queue_action(action, body)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
     @api.get("/admin/manager/update")
     async def _admin_manager_update_status(_admin: Any = admin_dep) -> dict[str, Any]:
         ok, msg, data = await controller.get_manager_update_status()
@@ -823,6 +1102,14 @@ def register_cgm_admin_page_and_api(controller: CGMAdminController) -> bool:
         _admin: Any = admin_dep,
     ) -> dict[str, Any]:
         ok, msg, data = await controller.get_game_config(game_id)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.get("/admin/games/{game_id}/update/check")
+    async def _admin_check_game_update(
+        game_id: str,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        ok, msg, data = await controller.check_game_update(game_id)
         return api_ok(data, msg) if ok else api_fail(msg)
 
     @api.put("/admin/games/{game_id}/config")
