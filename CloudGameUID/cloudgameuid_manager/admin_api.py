@@ -446,6 +446,8 @@ class CGMAdminController:
         manager_version = ""
         manager_update: dict[str, Any] | None = None
         native_status: dict[str, Any] | None = None
+        system_info: dict[str, Any] | None = None
+        browser_status: dict[str, Any] | None = None
 
         if conn["server_url"]:
             try:
@@ -463,6 +465,14 @@ class CGMAdminController:
                     native_status = await client.get_native_status()
                 except CGMClientError:
                     native_status = None
+                try:
+                    system_info = await client.get_system_info()
+                except (CGMClientError, AttributeError):
+                    system_info = None
+                try:
+                    browser_status = await client.get_browser_status()
+                except (CGMClientError, AttributeError):
+                    browser_status = None
             except CGMClientError as exc:
                 error_msg = exc.message
 
@@ -478,6 +488,8 @@ class CGMAdminController:
             "manager_version": manager_version,
             "manager_update": manager_update,
             "native_status": native_status,
+            "system_info": system_info,
+            "browser_status": browser_status,
             "error": error_msg,
             "catalog": catalog,
             "schedules": schedules,
@@ -511,6 +523,31 @@ class CGMAdminController:
                     return False, "缺少任务 ID", {}
                 await client.cancel_task(task_id, reason="cancelled from admin console")
                 message = "已取消排队任务"
+            elif action == "complete_session":
+                task_id = str(payload.get("task_id") or "").strip()
+                if not task_id:
+                    return False, "缺少任务 ID", {}
+                await client.complete_login_session(task_id, result={"completed_from": "admin_console"})
+                message = "已标记登录会话完成"
+            elif action == "submit_task":
+                game_id = str(payload.get("game_id") or "").strip().lower()
+                if not game_id:
+                    return False, "缺少游戏 ID", {}
+                kind = str(payload.get("kind") or "run_tasks").strip()
+                account_tag = str(payload.get("account_tag") or "default").strip() or "default"
+                task_payload = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+                priority = int(payload.get("priority") or 0)
+                timeout_sec = max(60, min(14400, int(payload.get("timeout_sec") or 1800)))
+                await client.submit_task(
+                    game_id=game_id,
+                    kind=kind,
+                    account_tag=account_tag,
+                    payload=task_payload,
+                    source="admin_console",
+                    priority=priority,
+                    timeout_sec=timeout_sec,
+                )
+                message = f"已提交 {game_id} ({kind}) 到队列"
             else:
                 return False, f"未知队列操作: {action}", {}
         except CGMClientError as exc:
@@ -554,6 +591,195 @@ class CGMAdminController:
                 update_webui=bool(opts.get("update_webui", True)),
             )
             return True, "已启动 CloudGameManager 自更新任务", data
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def rollback_manager_update(
+        self,
+        body: dict[str, Any] | None = None,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        opts = dict(body or {})
+        try:
+            client = self.client_factory()
+            data, msg = await client.rollback_manager_update(
+                restart=bool(opts.get("restart", True)),
+                force=bool(opts.get("force", False)),
+            )
+            return True, msg or "已触发 CloudGameManager 回滚", data
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def restart_manager(
+        self,
+        body: dict[str, Any] | None = None,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        opts = dict(body or {})
+        try:
+            client = self.client_factory()
+            data, msg = await client.restart_manager(force=bool(opts.get("force", False)))
+            return True, msg or "已触发 CloudGameManager 优雅重启", data
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def get_manager_settings(self) -> tuple[bool, str, dict[str, Any]]:
+        try:
+            client = self.client_factory()
+            data = await client.get_manager_settings()
+            return True, "ok", data
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def update_manager_settings(self, body: dict[str, Any] | None = None) -> tuple[bool, str, dict[str, Any]]:
+        try:
+            client = self.client_factory()
+            data, msg = await client.update_manager_settings(dict(body or {}))
+            return True, msg or "CloudGameManager 全局设置已保存", data
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def get_browser_status(self) -> tuple[bool, str, dict[str, Any]]:
+        try:
+            client = self.client_factory()
+            data = await client.get_browser_status()
+            return True, "ok", data
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def browser_action(self, body: dict[str, Any] | None = None) -> tuple[bool, str, dict[str, Any]]:
+        opts = dict(body or {})
+        action = str(opts.get("action") or "").strip().lower()
+        if action not in ("start", "stop", "restart"):
+            return False, f"不支持的浏览器操作: {action}", {}
+        pool = str(opts.get("pool") or "task").strip().lower()
+        try:
+            client = self.client_factory()
+            data, msg = await client.browser_action(
+                action,
+                pool=pool,
+                force=bool(opts.get("force", False)),
+                game_id=str(opts.get("game_id") or "").strip(),
+                account_tag=str(opts.get("account_tag") or "").strip(),
+            )
+            return True, msg or f"浏览器操作 {action} 完成", data
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def get_browser_screenshot_b64(self, pool: str = "task") -> tuple[bool, str, dict[str, Any]]:
+        import base64
+
+        try:
+            client = self.client_factory()
+            raw, content_type = await client.get_browser_screenshot(pool=pool or "task")
+            return True, "ok", {
+                "pool": pool or "task",
+                "content_type": content_type or "image/png",
+                "data_url": f"data:{content_type or 'image/png'};base64,{base64.b64encode(raw).decode('ascii')}",
+            }
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def list_browser_profiles(self) -> tuple[bool, str, list[dict[str, Any]]]:
+        try:
+            client = self.client_factory()
+            return True, "ok", await client.list_browser_profiles()
+        except CGMClientError as exc:
+            return False, exc.message, []
+
+    async def delete_browser_profile(self, game_id: str, account_tag: str) -> tuple[bool, str, dict[str, Any]]:
+        try:
+            client = self.client_factory()
+            msg = await client.delete_browser_profile(game_id, account_tag)
+            return True, msg, {"game_id": game_id, "account_tag": account_tag}
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def native_action(self, body: dict[str, Any] | None = None) -> tuple[bool, str, dict[str, Any]]:
+        opts = dict(body or {})
+        action = str(opts.get("action") or "").strip().lower()
+        if action not in ("start", "stop", "restart"):
+            return False, f"不支持的原生侧车操作: {action}", {}
+        try:
+            client = self.client_factory()
+            data, msg = await client.native_action(action, force=bool(opts.get("force", False)))
+            return True, msg or f"原生侧车 {action} 完成", data
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def list_jobs(self, limit: int = 20) -> tuple[bool, str, list[dict[str, Any]]]:
+        try:
+            client = self.client_factory()
+            return True, "ok", await client.list_jobs(limit=limit)
+        except CGMClientError as exc:
+            return False, exc.message, []
+
+    async def list_log_channels(self) -> tuple[bool, str, list[str]]:
+        try:
+            client = self.client_factory()
+            return True, "ok", await client.list_log_channels()
+        except CGMClientError as exc:
+            return False, exc.message, []
+
+    async def get_channel_logs(
+        self,
+        channel: str,
+        *,
+        limit: int = 200,
+        level: str = "",
+        keyword: str = "",
+    ) -> tuple[bool, str, list[dict[str, Any]]]:
+        try:
+            client = self.client_factory()
+            items = await client.get_channel_logs(channel or "manager", limit=limit, level=level, keyword=keyword)
+            return True, "ok", items
+        except CGMClientError as exc:
+            return False, exc.message, []
+
+    async def list_log_files(self) -> tuple[bool, str, list[dict[str, Any]]]:
+        try:
+            client = self.client_factory()
+            return True, "ok", await client.list_log_files()
+        except CGMClientError as exc:
+            return False, exc.message, []
+
+    async def download_log_file_text(self, rel_path: str) -> tuple[bool, str, dict[str, Any]]:
+        clean = str(rel_path or "").strip()
+        if not clean or ".." in clean:
+            return False, "日志路径非法", {}
+        try:
+            client = self.client_factory()
+            raw, content_type = await client.download_log_file(clean)
+            return True, "ok", {
+                "path": clean,
+                "filename": Path(clean).name or "log.txt",
+                "content_type": content_type or "text/plain; charset=utf-8",
+                "content": raw.decode("utf-8", errors="replace"),
+            }
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def cleanup_logs(self, body: dict[str, Any] | None = None) -> tuple[bool, str, dict[str, Any]]:
+        opts = dict(body or {})
+        raw_days = opts.get("retention_days")
+        days = int(raw_days) if raw_days is not None and str(raw_days).strip() != "" else None
+        try:
+            client = self.client_factory()
+            data, msg = await client.cleanup_logs(retention_days=days)
+            return True, msg, data
+        except CGMClientError as exc:
+            return False, exc.message, {}
+
+    async def probe_gateway(self, body: dict[str, Any] | None = None) -> tuple[bool, str, dict[str, Any]]:
+        opts = dict(body or {})
+        gid = str(opts.get("game_id") or "").strip().lower()
+        path = str(opts.get("path") or "/api/health").strip() or "/api/health"
+        if not gid:
+            return False, "缺少 game_id", {}
+        if not path.startswith("/"):
+            path = "/" + path
+        try:
+            client = self.client_factory()
+            resp = await client.game_json(gid, "GET", path, timeout=15.0)
+            return True, "ok", {"game_id": gid, "path": path, "response": resp}
         except CGMClientError as exc:
             return False, exc.message, {}
 
@@ -721,6 +947,10 @@ class CGMAdminController:
                 data = await client.install_game(gid, opts)
                 self._game_update_cache.clear()
                 return True, f"已创建 {gid} 安装任务", data
+            if action == "reinstall":
+                data = await client.reinstall_game(gid, opts)
+                self._game_update_cache.clear()
+                return True, f"已创建 {gid} 重装任务", data
             if action == "update":
                 data = await client.update_game(gid, opts)
                 self._game_update_cache.clear()
@@ -1149,6 +1379,138 @@ def register_cgm_admin_page_and_api(controller: CGMAdminController) -> bool:
         ok, msg, data = await controller.apply_manager_update(body)
         return api_ok(data, msg) if ok else api_fail(msg)
 
+    @api.post("/admin/manager/update/rollback")
+    async def _admin_manager_update_rollback(
+        request: Request,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        body = await _read_dict(request)
+        ok, msg, data = await controller.rollback_manager_update(body)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.post("/admin/manager/restart")
+    async def _admin_manager_restart(
+        request: Request,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        body = await _read_dict(request)
+        ok, msg, data = await controller.restart_manager(body)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.get("/admin/manager/settings")
+    async def _admin_get_manager_settings(_admin: Any = admin_dep) -> dict[str, Any]:
+        ok, msg, data = await controller.get_manager_settings()
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.put("/admin/manager/settings")
+    async def _admin_update_manager_settings(
+        request: Request,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        body = await _read_dict(request)
+        ok, msg, data = await controller.update_manager_settings(body)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.get("/admin/browser/status")
+    async def _admin_browser_status(_admin: Any = admin_dep) -> dict[str, Any]:
+        ok, msg, data = await controller.get_browser_status()
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.post("/admin/browser/action")
+    async def _admin_browser_action(
+        request: Request,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        body = await _read_dict(request)
+        ok, msg, data = await controller.browser_action(body)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.get("/admin/browser/screenshot")
+    async def _admin_browser_screenshot(
+        pool: str = "task",
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        ok, msg, data = await controller.get_browser_screenshot_b64(pool=pool)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.get("/admin/browser/profiles")
+    async def _admin_browser_profiles(_admin: Any = admin_dep) -> dict[str, Any]:
+        ok, msg, data = await controller.list_browser_profiles()
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.delete("/admin/browser/profiles/{game_id}/{account_tag}")
+    async def _admin_delete_browser_profile(
+        game_id: str,
+        account_tag: str,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        ok, msg, data = await controller.delete_browser_profile(game_id, account_tag)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.post("/admin/native/action")
+    async def _admin_native_action(
+        request: Request,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        body = await _read_dict(request)
+        ok, msg, data = await controller.native_action(body)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.get("/admin/jobs")
+    async def _admin_list_jobs(
+        limit: int = 20,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        ok, msg, data = await controller.list_jobs(limit=limit)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.get("/admin/logs/channels")
+    async def _admin_log_channels(_admin: Any = admin_dep) -> dict[str, Any]:
+        ok, msg, data = await controller.list_log_channels()
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.get("/admin/logs/recent")
+    async def _admin_log_recent(
+        channel: str = "manager",
+        limit: int = 200,
+        level: str = "",
+        keyword: str = "",
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        ok, msg, data = await controller.get_channel_logs(channel, limit=limit, level=level, keyword=keyword)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.get("/admin/logs/files")
+    async def _admin_log_files(_admin: Any = admin_dep) -> dict[str, Any]:
+        ok, msg, data = await controller.list_log_files()
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.get("/admin/logs/files/download")
+    async def _admin_log_file_download(
+        path: str = "",
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        ok, msg, data = await controller.download_log_file_text(path)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.post("/admin/logs/cleanup")
+    async def _admin_log_cleanup(
+        request: Request,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        body = await _read_dict(request)
+        ok, msg, data = await controller.cleanup_logs(body)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.post("/admin/gateway/probe")
+    async def _admin_gateway_probe(
+        request: Request,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        body = await _read_dict(request)
+        ok, msg, data = await controller.probe_gateway(body)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
     @api.get("/admin/catalog")
     async def _admin_catalog(_admin: Any = admin_dep) -> dict[str, Any]:
         ok, msg, data = await controller.list_catalog()
@@ -1193,6 +1555,16 @@ def register_cgm_admin_page_and_api(controller: CGMAdminController) -> bool:
     ) -> dict[str, Any]:
         body = await _read_dict(request)
         ok, msg, data = await controller.game_action(game_id, "install", body)
+        return api_ok(data, msg) if ok else api_fail(msg)
+
+    @api.post("/admin/games/{game_id}/reinstall")
+    async def _admin_reinstall_game(
+        game_id: str,
+        request: Request,
+        _admin: Any = admin_dep,
+    ) -> dict[str, Any]:
+        body = await _read_dict(request)
+        ok, msg, data = await controller.game_action(game_id, "reinstall", body)
         return api_ok(data, msg) if ok else api_fail(msg)
 
     @api.post("/admin/games/{game_id}/update")

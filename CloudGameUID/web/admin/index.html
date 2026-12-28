@@ -38,6 +38,14 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>
           <span data-i18n="nav.queue">全局队列</span>
         </button>
+        <button id="navBrowserBtn" class="nav-item" type="button" role="tab" aria-selected="false" data-page="browser">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+          <span data-i18n="nav.browser">浏览器与原生流</span>
+        </button>
+        <button id="navLogsBtn" class="nav-item" type="button" role="tab" aria-selected="false" data-page="logs">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h6"/></svg>
+          <span data-i18n="nav.logs">日志中心</span>
+        </button>
         <div class="nav-divider" role="presentation"></div>
         <button id="navSystemBtn" class="nav-item" type="button" role="tab" aria-selected="false" data-page="system">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg>
@@ -126,6 +134,14 @@
             <span id="ovQueueSummary" class="queue-summary">-</span>
             <button id="ovGoQueueBtn" class="btn secondary btn-sm" type="button" data-i18n="overview.viewQueue">查看队列</button>
           </div>
+          <div id="ovToolsStrip" class="tools-strip hidden">
+            <div class="tools-strip-left">
+              <span class="tools-strip-label" data-i18n="overview.runtimeEnv">运行环境与工具链</span>
+              <span id="ovEnvSummary" class="pill muted-pill">-</span>
+              <div id="ovToolsBadges" class="tools-badges"></div>
+            </div>
+            <span id="ovDataDir" class="mono-sub"></span>
+          </div>
         </section>
 
         <section class="card fleet-card">
@@ -177,8 +193,13 @@
               <div class="actions-row hero-actions">
                 <button id="installGameBtn" class="btn primary" type="button" data-i18n="store.install">安装游戏</button>
                 <button id="updateGameBtn" class="btn secondary" type="button" data-i18n="store.update">更新游戏</button>
+                <button id="reinstallGameBtn" class="btn secondary hidden" type="button" data-i18n="store.reinstall">重装</button>
                 <button id="restartGameBtn" class="btn secondary" type="button" data-i18n="store.restart">重启</button>
                 <button id="uninstallGameBtn" class="btn danger" type="button" data-i18n="store.uninstall">卸载</button>
+                <label class="inline-check" id="uninstallKeepDataWrap">
+                  <input id="uninstallKeepDataCheck" type="checkbox" checked />
+                  <span data-i18n="store.keepData">卸载保留数据</span>
+                </label>
                 <span id="gameUpdateStatus" class="muted inline-msg game-update-status"></span>
               </div>
             </div>
@@ -206,6 +227,57 @@
               <div id="storeTransportWarn" class="transport-warn hidden"></div>
               <div id="storeTransportMsg" class="muted inline-msg hidden"></div>
             </div>
+            <details id="storeAdvConfigBox" class="adv-config-box hidden">
+              <summary class="adv-config-summary">
+                <span data-i18n="store.advConfigTitle">实例高级配置（端口 / 分支 / 浏览器模式 / 自启 / 环境变量）</span>
+                <span id="storeAdvConfigMeta" class="mono-sub"></span>
+              </summary>
+              <div class="adv-config-body">
+                <div class="settings-grid">
+                  <div class="field">
+                    <label for="gameCfgPortInput" data-i18n="store.cfgPort">内网服务端口</label>
+                    <input id="gameCfgPortInput" type="number" min="1024" max="65535" />
+                  </div>
+                  <div class="field">
+                    <label for="gameCfgBrowserModeSelect" data-i18n="store.cfgBrowserMode">浏览器接入模式</label>
+                    <select id="gameCfgBrowserModeSelect">
+                      <option value="cdp">共享 Chromium CDP (cdp)</option>
+                      <option value="exclusive">独立浏览器进程 (exclusive)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="gameCfgRepoInput" data-i18n="store.cfgRepo">Git 仓库地址</label>
+                    <input id="gameCfgRepoInput" type="text" placeholder="https://github.com/..." />
+                  </div>
+                  <div class="field">
+                    <label for="gameCfgBranchInput" data-i18n="store.cfgBranch">Git 分支</label>
+                    <input id="gameCfgBranchInput" type="text" placeholder="main" />
+                  </div>
+                </div>
+                <div class="adv-toggles">
+                  <label class="toggle-box">
+                    <input id="gameCfgAutoStartCheck" type="checkbox" />
+                    <span data-i18n="store.cfgAutoStart">随 CloudGameManager 自动启动</span>
+                  </label>
+                  <label class="toggle-box">
+                    <input id="gameCfgAutoRestartCheck" type="checkbox" />
+                    <span data-i18n="store.cfgAutoRestart">进程异常退出自动重启</span>
+                  </label>
+                  <label class="toggle-box">
+                    <input id="gameCfgAutoWakeCheck" type="checkbox" />
+                    <span data-i18n="store.cfgAutoWake">队列执行时自动按需唤醒</span>
+                  </label>
+                </div>
+                <div class="field" style="margin-top:12px;">
+                  <label for="gameCfgExtraEnvInput" data-i18n="store.cfgExtraEnv">额外环境变量（每行 KEY=VALUE）</label>
+                  <textarea id="gameCfgExtraEnvInput" rows="3" placeholder="KEY=VALUE"></textarea>
+                </div>
+                <div class="actions-row">
+                  <button id="saveGameAdvConfigBtn" class="btn primary btn-sm" type="button" data-i18n="store.saveAdvConfig">保存实例配置</button>
+                  <span id="gameAdvConfigMsg" class="muted inline-msg"></span>
+                </div>
+              </div>
+            </details>
           </div>
           <p id="storeEmptyHint" class="muted store-empty-hint" data-i18n="store.needConnect">请先配置并连接 CloudGameManager</p>
           <div id="jobList" class="job-list hidden"></div>
@@ -365,6 +437,7 @@
             <div class="queue-block-head">
               <h3 data-i18n="queue.loginQueue">登录队列</h3>
               <div class="head-actions">
+                <button id="queueCompleteLoginBtn" class="btn secondary btn-sm hidden" type="button" data-i18n="queue.completeLogin">完成当前登录</button>
                 <button id="queueStopLoginBtn" class="btn secondary btn-sm" type="button" data-i18n="queue.stopLogin">停止当前登录</button>
                 <button id="queueClearLoginBtn" class="btn secondary btn-sm" type="button" data-i18n="queue.clearLogin">清空登录等待</button>
               </div>
@@ -372,7 +445,207 @@
             <div id="queueLoginCurrent" class="queue-current"></div>
             <div id="queueLoginWaiting"></div>
           </div>
+
+          <details class="adv-config-box" id="queueEnqueueBox" style="margin-top:16px;">
+            <summary class="adv-config-summary">
+              <span data-i18n="queue.enqueueTitle">手动提交队列任务（测试/临时调度）</span>
+            </summary>
+            <div class="adv-config-body">
+              <div class="grid-3">
+                <div class="field">
+                  <label for="qSubmitGameSelect" data-i18n="queue.submitGame">目标游戏</label>
+                  <select id="qSubmitGameSelect"></select>
+                </div>
+                <div class="field">
+                  <label for="qSubmitKindSelect" data-i18n="queue.submitKind">任务类型</label>
+                  <select id="qSubmitKindSelect">
+                    <option value="run_tasks">多任务 / 日常 (run_tasks)</option>
+                    <option value="single_task">单任务 (single_task)</option>
+                    <option value="login_session">独占登录会话 (login_session)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="qSubmitAccountInput" data-i18n="queue.submitAccount">账号标识 (account_tag)</label>
+                  <input id="qSubmitAccountInput" type="text" value="default" placeholder="default" />
+                </div>
+                <div class="field">
+                  <label for="qSubmitTasksInput" data-i18n="queue.submitTasks">任务名（逗号分隔）</label>
+                  <input id="qSubmitTasksInput" type="text" value="DailyTask" placeholder="DailyTask" />
+                </div>
+                <div class="field">
+                  <label for="qSubmitPriorityInput" data-i18n="queue.submitPriority">优先级</label>
+                  <input id="qSubmitPriorityInput" type="number" value="0" />
+                </div>
+                <div class="field">
+                  <label for="qSubmitTimeoutInput" data-i18n="queue.submitTimeout">超时时间（秒）</label>
+                  <input id="qSubmitTimeoutInput" type="number" min="60" max="14400" value="1800" />
+                </div>
+              </div>
+              <div class="actions-row">
+                <button id="qSubmitBtn" class="btn primary btn-sm" type="button" data-i18n="queue.submitBtn">提交入队</button>
+              </div>
+            </div>
+          </details>
+
+          <div class="queue-block">
+            <div class="queue-block-head">
+              <h3 data-i18n="queue.historyTitle">最近队列历史</h3>
+            </div>
+            <div class="table-wrap" style="margin-top:10px;">
+              <table>
+                <thead>
+                  <tr>
+                    <th data-i18n="queue.colTask">任务 ID / 游戏</th>
+                    <th data-i18n="queue.colAccount">账号 / 类型</th>
+                    <th data-i18n="queue.colStatus">状态</th>
+                    <th data-i18n="queue.colTime">完成时间 / 错误</th>
+                  </tr>
+                </thead>
+                <tbody id="queueHistoryBody"></tbody>
+              </table>
+            </div>
+          </div>
         </div>
+      </section>
+
+      <section class="page-section hidden" id="pageBrowser" data-page="browser">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="browser.hubTitle">双共享无头浏览器中心（BrowserHub）</h2>
+              <span class="muted small" data-i18n="browser.hubDesc">任务池（默认 :9222）与登录池（默认 :9223）独立并行，空闲自动回收内存</span>
+            </div>
+            <div class="head-actions">
+              <button id="refreshBrowserBtn" class="btn secondary btn-sm" type="button" data-i18n="browser.refresh">刷新状态</button>
+              <button id="stopAllBrowserBtn" class="btn danger btn-sm" type="button" data-i18n="browser.stopAll">停止全部浏览器</button>
+            </div>
+          </div>
+          <div id="browserPoolsGrid" class="browser-pools-grid"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="browser.nativeTitle">原生协议流媒体中心（NativeStreamHub / cgm-webrtc）</h2>
+              <span class="muted small" data-i18n="browser.nativeDesc">低内存原生 WebRTC/H.264/Opus 侧车，支持按需拉起与空闲回收</span>
+            </div>
+            <div class="head-actions" id="nativeControlBtns"></div>
+          </div>
+          <div id="nativeStatusGrid" class="mgr-update-grid"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="browser.shotTitle">共享浏览器实时截屏</h2>
+              <span class="muted small" data-i18n="browser.shotDesc">通过 CloudGameManager CDP 抓取当前共享浏览器画面（仅管理员可见）</span>
+            </div>
+            <div class="head-actions">
+              <div class="seg-group seg-compact" role="group">
+                <button id="shotPoolTaskBtn" class="btn seg-btn is-active" type="button" data-i18n="browser.poolTask">任务池</button>
+                <button id="shotPoolLoginBtn" class="btn seg-btn" type="button" data-i18n="browser.poolLogin">登录池</button>
+              </div>
+              <button id="captureShotBtn" class="btn primary btn-sm" type="button" data-i18n="browser.captureShot">抓取画面</button>
+              <label class="inline-check">
+                <input id="autoShotCheck" type="checkbox" />
+                <span data-i18n="browser.autoShot">自动刷新 (3s)</span>
+              </label>
+            </div>
+          </div>
+          <div id="browserShotBox" class="shot-preview-box">
+            <span id="browserShotPlaceholder" class="muted" data-i18n="browser.shotPlaceholder">点击「抓取画面」查看当前共享浏览器截图</span>
+            <img id="browserShotImg" class="shot-preview-img hidden" alt="Browser screenshot" />
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="browser.profilesTitle">持久化浏览器 Profile 管理</h2>
+              <span class="muted small" data-i18n="browser.profilesDesc">按 (游戏, 账号) 隔离保存的 Chromium 登录态目录，可安全清理不再使用的账号缓存</span>
+            </div>
+            <button id="refreshProfilesBtn" class="btn secondary btn-sm" type="button" data-i18n="browser.refreshProfiles">刷新列表</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="browser.colGame">游戏</th>
+                  <th data-i18n="browser.colAccount">账号标识</th>
+                  <th data-i18n="browser.colSize">占用空间</th>
+                  <th data-i18n="browser.colMtime">最后修改</th>
+                  <th data-i18n="browser.colActions">操作</th>
+                </tr>
+              </thead>
+              <tbody id="browserProfilesBody"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <section class="page-section hidden" id="pageLogs" data-page="logs">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="logs.streamTitle">多通道实时日志查看</h2>
+              <span class="muted small" data-i18n="logs.streamDesc">查看 Manager、BrowserHub、原生侧车、任务队列及各游戏子进程实时日志（已脱敏）</span>
+            </div>
+            <div class="head-actions">
+              <label class="inline-check">
+                <input id="logsAutoRefreshCheck" type="checkbox" />
+                <span data-i18n="logs.autoRefresh">自动刷新 (3s)</span>
+              </label>
+              <button id="logsRefreshBtn" class="btn secondary btn-sm" type="button" data-i18n="logs.refresh">刷新日志</button>
+            </div>
+          </div>
+          <div id="logChannelTabs" class="channel-tabs"></div>
+          <div class="logs-filter-row">
+            <div class="field">
+              <label for="logsLevelSelect" data-i18n="logs.levelFilter">级别筛选</label>
+              <select id="logsLevelSelect">
+                <option value="">全部级别</option>
+                <option value="INFO">INFO</option>
+                <option value="WARNING">WARNING</option>
+                <option value="ERROR">ERROR</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="logsKeywordInput" data-i18n="logs.keywordFilter">关键字筛选</label>
+              <input id="logsKeywordInput" type="text" placeholder="输入关键字过滤日志..." />
+            </div>
+            <div class="field">
+              <label for="logsLimitInput" data-i18n="logs.limitFilter">显示条数</label>
+              <input id="logsLimitInput" type="number" min="50" max="1000" value="200" />
+            </div>
+          </div>
+          <pre id="logsTerminalBox" class="log-box log-box-tall">暂无日志</pre>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="logs.filesTitle">磁盘落盘日志文件</h2>
+              <span class="muted small" data-i18n="logs.filesDesc">自动轮转落盘，支持下载排查与一键清理超过保留天数的旧日志</span>
+            </div>
+            <div class="head-actions">
+              <button id="logsCleanupBtn" class="btn secondary btn-sm" type="button" data-i18n="logs.cleanup">清理过期日志</button>
+              <button id="logsFilesRefreshBtn" class="btn secondary btn-sm" type="button" data-i18n="logs.refreshFiles">刷新列表</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="logs.colPath">相对路径</th>
+                  <th data-i18n="logs.colSize">大小</th>
+                  <th data-i18n="logs.colMtime">最后修改</th>
+                  <th data-i18n="logs.colActions">操作</th>
+                </tr>
+              </thead>
+              <tbody id="logFilesTableBody"></tbody>
+            </table>
+          </div>
+        </section>
       </section>
 
       <section class="page-section hidden" id="pageSystem" data-page="system">
@@ -440,6 +713,8 @@
             <div class="actions-row">
               <button id="checkMgrUpdateBtn" class="btn secondary" type="button" data-i18n="mgrUpdate.check">检查更新</button>
               <button id="applyMgrUpdateBtn" class="btn primary" type="button" data-i18n="mgrUpdate.apply">更新 CloudGameManager</button>
+              <button id="rollbackMgrUpdateBtn" class="btn secondary hidden" type="button" data-i18n="mgrUpdate.rollback">回滚版本</button>
+              <button id="restartMgrBtn" class="btn danger" type="button" data-i18n="mgrUpdate.restart">重启 Manager</button>
               <span id="mgrUpdateMsg" class="muted inline-msg"></span>
             </div>
 
@@ -453,6 +728,153 @@
             </div>
           </div>
         </div>
+
+        <section class="card" id="mgrSettingsCard">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="mgrSettings.title">CloudGameManager 全局系统设置</h2>
+              <span class="muted small" data-i18n="mgrSettings.desc">配置安装镜像加速、代理、共享无头浏览器、原生侧车、日志保留天数与自更新策略</span>
+            </div>
+            <div class="head-actions">
+              <button id="reloadMgrSettingsBtn" class="btn secondary btn-sm" type="button" data-i18n="mgrSettings.reload">重新读取</button>
+              <button id="saveMgrSettingsBtn" class="btn primary btn-sm" type="button" data-i18n="mgrSettings.save">保存全局设置</button>
+            </div>
+          </div>
+
+          <h3 class="settings-group-title" data-i18n="mgrSettings.groupMirror">镜像与代理</h3>
+          <div class="settings-grid">
+            <div class="field">
+              <label for="msPypiInput" data-i18n="mgrSettings.pypi">PyPI 镜像源</label>
+              <input id="msPypiInput" type="text" placeholder="https://pypi.tuna.tsinghua.edu.cn/simple" />
+            </div>
+            <div class="field">
+              <label for="msGitMirrorInput" data-i18n="mgrSettings.gitMirror">GitHub 镜像加速前缀</label>
+              <input id="msGitMirrorInput" type="text" placeholder="https://gh-proxy.com/" />
+            </div>
+            <div class="field">
+              <label for="msHttpProxyInput" data-i18n="mgrSettings.httpProxy">HTTP 代理</label>
+              <input id="msHttpProxyInput" type="text" placeholder="http://127.0.0.1:7890" />
+            </div>
+            <div class="field">
+              <label for="msHttpsProxyInput" data-i18n="mgrSettings.httpsProxy">HTTPS 代理</label>
+              <input id="msHttpsProxyInput" type="text" placeholder="http://127.0.0.1:7890" />
+            </div>
+          </div>
+
+          <h3 class="settings-group-title" data-i18n="mgrSettings.groupBrowser">共享浏览器与队列 / 日志策略</h3>
+          <div class="settings-grid">
+            <div class="field">
+              <label for="msBrowserPathInput" data-i18n="mgrSettings.browserPath">Chromium 可执行文件路径</label>
+              <input id="msBrowserPathInput" type="text" placeholder="/usr/local/bin/chromium-container" />
+            </div>
+            <div class="field">
+              <label for="msTaskCdpPortInput" data-i18n="mgrSettings.taskCdpPort">任务浏览器 CDP 端口</label>
+              <input id="msTaskCdpPortInput" type="number" min="1024" max="65535" />
+            </div>
+            <div class="field">
+              <label for="msLoginCdpPortInput" data-i18n="mgrSettings.loginCdpPort">登录浏览器 CDP 端口</label>
+              <input id="msLoginCdpPortInput" type="number" min="1024" max="65535" />
+            </div>
+            <div class="field">
+              <label for="msBrowserIdleInput" data-i18n="mgrSettings.browserIdle">浏览器空闲自动关闭(秒，0=常驻)</label>
+              <input id="msBrowserIdleInput" type="number" min="0" />
+            </div>
+            <div class="field">
+              <label for="msTaskTimeoutInput" data-i18n="mgrSettings.taskTimeout">默认任务超时(秒)</label>
+              <input id="msTaskTimeoutInput" type="number" min="60" />
+            </div>
+            <div class="field">
+              <label for="msLoginTtlInput" data-i18n="mgrSettings.loginTtl">登录会话默认 TTL(秒)</label>
+              <input id="msLoginTtlInput" type="number" min="60" />
+            </div>
+            <div class="field">
+              <label for="msLogRetentionInput" data-i18n="mgrSettings.logRetention">日志保留天数(天，0=不自动清理)</label>
+              <input id="msLogRetentionInput" type="number" min="0" />
+            </div>
+            <div class="field">
+              <label for="msNativePortInput" data-i18n="mgrSettings.nativePort">原生侧车端口 (cgm-webrtc)</label>
+              <input id="msNativePortInput" type="number" min="1024" max="65535" />
+            </div>
+            <div class="field">
+              <label for="msNativeIdleInput" data-i18n="mgrSettings.nativeIdle">原生侧车空闲关闭(分钟，0=常驻)</label>
+              <input id="msNativeIdleInput" type="number" min="0" />
+            </div>
+            <div class="field">
+              <label class="toggle-box">
+                <input id="msBrowserHeadlessCheck" type="checkbox" />
+                <span data-i18n="mgrSettings.headless">无头模式 (Headless)</span>
+              </label>
+            </div>
+            <div class="field">
+              <label class="toggle-box">
+                <input id="msBrowserMuteCheck" type="checkbox" />
+                <span data-i18n="mgrSettings.mute">静音模式</span>
+              </label>
+            </div>
+            <div class="field">
+              <label class="toggle-box">
+                <input id="msAutoWakeProxyCheck" type="checkbox" />
+                <span data-i18n="mgrSettings.autoWakeProxy">代理转发时自动唤醒子进程</span>
+              </label>
+            </div>
+          </div>
+
+          <h3 class="settings-group-title" data-i18n="mgrSettings.groupSelfUpdate">CloudGameManager 自更新策略</h3>
+          <div class="settings-grid">
+            <div class="field">
+              <label class="toggle-box">
+                <input id="msAutoCheckUpdateCheck" type="checkbox" />
+                <span data-i18n="mgrSettings.autoCheck">每日自动检查更新</span>
+              </label>
+            </div>
+            <div class="field">
+              <label class="toggle-box">
+                <input id="msAutoApplyUpdateCheck" type="checkbox" />
+                <span data-i18n="mgrSettings.autoApply">空闲时自动应用更新并重启</span>
+              </label>
+            </div>
+            <div class="field">
+              <label for="msCheckTimeInput" data-i18n="mgrSettings.checkTime">每日检查时间 (HH:MM)</label>
+              <input id="msCheckTimeInput" type="time" value="04:00" />
+            </div>
+            <div class="field">
+              <label for="msUpdateBranchInput" data-i18n="mgrSettings.updateBranch">自更新分支</label>
+              <input id="msUpdateBranchInput" type="text" placeholder="main" />
+            </div>
+            <div class="field">
+              <label for="msUpdateRepoInput" data-i18n="mgrSettings.updateRepo">自更新 Git 仓库地址</label>
+              <input id="msUpdateRepoInput" type="text" />
+            </div>
+            <div class="field">
+              <label for="msUpdateWebuiInput" data-i18n="mgrSettings.updateWebui">预构建 WebUI 包地址（留空默认）</label>
+              <input id="msUpdateWebuiInput" type="text" />
+            </div>
+          </div>
+          <div class="actions-row">
+            <span id="mgrSettingsMsg" class="muted inline-msg"></span>
+          </div>
+        </section>
+
+        <section class="card" id="gatewayProbeCard">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="probe.title">网关转发连通性测试</h2>
+              <span class="muted small" data-i18n="probe.desc">通过 CloudGameManager 统一网关探测指定子游戏后端接口（GET）</span>
+            </div>
+          </div>
+          <div class="probe-row">
+            <div class="field probe-game">
+              <label for="probeGameSelect" data-i18n="probe.game">目标游戏</label>
+              <select id="probeGameSelect"></select>
+            </div>
+            <div class="field probe-path">
+              <label for="probePathInput" data-i18n="probe.path">子服务路径</label>
+              <input id="probePathInput" type="text" value="/api/health" placeholder="/api/health" />
+            </div>
+            <button id="runProbeBtn" class="btn primary" type="button" data-i18n="probe.run">测试转发</button>
+          </div>
+          <pre id="probeResultBox" class="log-box hidden" style="margin-top:12px;"></pre>
+        </section>
 
         <section class="card">
           <div class="card-head">

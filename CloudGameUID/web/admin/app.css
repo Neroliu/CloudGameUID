@@ -1382,3 +1382,128 @@ tbody tr.active-row { background-color: var(--cg-subtle-bg); box-shadow: inset 3
   gap: 8px;
   flex-shrink: 0;
 }
+
+/* ---------- Toolchain strip & instance advanced config ---------- */
+.tools-strip {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--cg-border);
+  background: var(--cg-subtle-bg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.tools-strip-left { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.tools-strip-label { font-size: 12px; font-weight: 650; color: var(--cg-muted-fg); }
+.tools-badges { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+
+.inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--cg-muted-fg);
+  cursor: pointer;
+  user-select: none;
+}
+.inline-check input[type="checkbox"] { accent-color: var(--cg-accent); width: 15px; height: 15px; margin: 0; }
+
+.adv-config-box {
+  margin-top: 14px;
+  border: 1px solid var(--cg-border);
+  border-radius: 13px;
+  background: var(--cg-subtle-bg);
+  overflow: hidden;
+}
+.adv-config-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--cg-fg);
+  cursor: pointer;
+  user-select: none;
+}
+.adv-config-summary:hover { background: rgba(255, 255, 255, 0.03); }
+.adv-config-body { padding: 14px; border-top: 1px solid var(--cg-border); }
+.adv-toggles { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 12px; }
+
+/* ---------- BrowserHub & NativeStreamHub page ---------- */
+.browser-pools-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 14px;
+}
+.pool-card {
+  padding: 15px;
+  border-radius: 14px;
+  border: 1px solid var(--cg-border);
+  background: var(--cg-subtle-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pool-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.pool-card-head h3 { margin: 0; font-size: 14px; color: var(--cg-fg); }
+.pool-kv-list { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
+.pool-kv-row { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.pool-kv-row .k { color: var(--cg-muted-fg); flex: none; }
+.pool-kv-row .v { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; text-align: right; word-break: break-all; }
+
+.seg-group.seg-compact { width: auto; }
+.seg-group.seg-compact .seg-btn { flex: none; padding: 5px 12px; font-size: 12px; }
+
+.shot-preview-box {
+  min-height: 220px;
+  border-radius: 13px;
+  border: 1px solid var(--cg-border);
+  background: #080d1c;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 12px;
+}
+.shot-preview-img { max-width: 100%; max-height: 520px; border-radius: 8px; display: block; }
+
+/* ---------- Logs Center page ---------- */
+.channel-tabs { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.channel-tab {
+  padding: 6px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--cg-sec-border);
+  background: var(--cg-sec-bg);
+  color: var(--cg-sec-fg);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.channel-tab.is-active {
+  background-image: var(--cg-primary-grad);
+  border-color: transparent;
+  color: var(--cg-primary-fg);
+}
+.logs-filter-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 180px) 1fr minmax(110px, 150px);
+  gap: 10px;
+  margin-bottom: 12px;
+}
+@media (max-width: 720px) { .logs-filter-row { grid-template-columns: 1fr; } }
+.log-box-tall { max-height: 440px; min-height: 240px; }
+
+/* ---------- Gateway probe ---------- */
+.probe-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 180px) 1fr auto;
+  gap: 10px;
+  align-items: end;
+}
+@media (max-width: 720px) { .probe-row { grid-template-columns: 1fr; } }
+

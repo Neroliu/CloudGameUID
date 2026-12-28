@@ -74,7 +74,17 @@
   let activePage = 'console';
   let settingsLoaded = false;
   let settingsSaving = false;
+  let mgrSettingsLoaded = false;
+  let mgrSettingsSaving = false;
   let queueData = null;
+  let browserStatusData = null;
+  let browserProfilesData = [];
+  let shotPool = 'task';
+  let autoShotTimer = null;
+  let selectedLogChannel = 'manager';
+  let logChannelsList = ['manager', 'browser', 'native', 'queue'];
+  let logsAutoTimer = null;
+  let gameAdvConfigSaving = false;
 
   function applyI18n() {
     document.title = t('title');
@@ -389,6 +399,8 @@
 
     const checkBtn = $('checkMgrUpdateBtn');
     const applyBtn = $('applyMgrUpdateBtn');
+    const rollbackBtn = $('rollbackMgrUpdateBtn');
+    const restartBtn = $('restartMgrBtn');
     if (checkBtn) {
       checkBtn.disabled = !connected || mgrUpdateChecking || isUpdating || mgrReconnecting;
       checkBtn.textContent = mgrUpdateChecking ? t('mgrUpdate.checking') : t('mgrUpdate.check');
@@ -397,6 +409,14 @@
       applyBtn.disabled = !connected || mgrUpdateChecking || isUpdating || mgrReconnecting;
       applyBtn.textContent = (isUpdating || mgrReconnecting) ? t('mgrUpdate.applying') : t('mgrUpdate.apply');
       applyBtn.classList.toggle('is-dirty', Boolean(info.update_available && !isUpdating && !mgrReconnecting));
+    }
+    if (rollbackBtn) {
+      const canRollback = Boolean(info.rollback_available || info.running_from_overlay);
+      rollbackBtn.classList.toggle('hidden', !canRollback);
+      rollbackBtn.disabled = !connected || mgrUpdateChecking || isUpdating || mgrReconnecting;
+    }
+    if (restartBtn) {
+      restartBtn.disabled = !connected || isUpdating || mgrReconnecting;
     }
 
     if (activeJob && activeJob.job_id && !mgrActiveJobId && !mgrReconnecting) {
@@ -731,8 +751,44 @@
       updateBtn.classList.toggle('hidden', !installed);
       updateBtn.disabled = busy;
     }
+    const reinstallBtn = $('reinstallGameBtn');
+    if (reinstallBtn) {
+      reinstallBtn.classList.toggle('hidden', !installed);
+      reinstallBtn.disabled = !installed || busy;
+    }
+    const keepWrap = $('uninstallKeepDataWrap');
+    if (keepWrap) {
+      keepWrap.classList.toggle('hidden', !installed);
+    }
     $('restartGameBtn').disabled = !installed || busy;
     $('uninstallGameBtn').disabled = !installed || busy;
+  }
+
+  function populateGameAdvConfig(cat) {
+    const box = $('storeAdvConfigBox');
+    if (!box) return;
+    const inst = cat && cat.installed && cat.instance ? cat.instance : null;
+    if (!inst) {
+      box.classList.add('hidden');
+      return;
+    }
+    box.classList.remove('hidden');
+    if ($('storeAdvConfigMeta')) {
+      const sha = shortSha(inst.commit_sha || '');
+      $('storeAdvConfigMeta').textContent = `:${inst.port || '-'} · ${inst.branch || 'main'}${sha ? ' · ' + sha : ''}`;
+    }
+    if ($('gameCfgPortInput')) $('gameCfgPortInput').value = String(inst.port || '');
+    if ($('gameCfgBrowserModeSelect')) $('gameCfgBrowserModeSelect').value = inst.browser_mode || 'cdp';
+    if ($('gameCfgRepoInput')) $('gameCfgRepoInput').value = inst.repo_url || (cat.spec && cat.spec.default_repo_url) || '';
+    if ($('gameCfgBranchInput')) $('gameCfgBranchInput').value = inst.branch || (cat.spec && cat.spec.default_branch) || 'main';
+    if ($('gameCfgAutoStartCheck')) $('gameCfgAutoStartCheck').checked = Boolean(inst.auto_start);
+    if ($('gameCfgAutoRestartCheck')) $('gameCfgAutoRestartCheck').checked = Boolean(inst.auto_restart);
+    if ($('gameCfgAutoWakeCheck')) $('gameCfgAutoWakeCheck').checked = inst.auto_wake !== false;
+    if ($('gameCfgExtraEnvInput')) {
+      const envObj = inst.extra_env && typeof inst.extra_env === 'object' ? inst.extra_env : {};
+      $('gameCfgExtraEnvInput').value = Object.entries(envObj).map(([k, v]) => `${k}=${v}`).join('\n');
+    }
+    if ($('gameAdvConfigMsg')) $('gameAdvConfigMsg').textContent = '';
   }
 
   function gameUpdateCacheKey(gid, cat, spec) {
@@ -882,6 +938,7 @@
     }
     setStoreTransportMsg('', '');
     updateTransportControls(cat);
+    populateGameAdvConfig(cat);
     ensureGameUpdateCheck(gid, cat, spec);
 
     const tagsEl = $('storeGameTags');
@@ -1381,12 +1438,27 @@
   async function refreshOverview() {
     await Promise.all([refreshOverviewOnly(), refreshAccounts()]);
     if (activePage === 'queue') await loadQueue();
+    if (activePage === 'browser') await loadBrowserPage();
+    if (activePage === 'logs') await loadLogsPage();
+    if (activePage === 'system') await loadManagerSettings();
   }
 
-  const PAGE_NAMES = ['home', 'console', 'accounts', 'queue', 'system'];
+  const PAGE_NAMES = ['home', 'console', 'accounts', 'queue', 'browser', 'logs', 'system'];
+
+  function stopAuxTimers() {
+    if (autoShotTimer) {
+      clearInterval(autoShotTimer);
+      autoShotTimer = null;
+    }
+    if (logsAutoTimer) {
+      clearInterval(logsAutoTimer);
+      logsAutoTimer = null;
+    }
+  }
 
   function setActivePage(page) {
     const next = PAGE_NAMES.includes(page) ? page : 'home';
+    if (activePage !== next) stopAuxTimers();
     activePage = next;
     const titleEl = $('pageTitle');
     const descEl = $('pageDesc');
@@ -1406,8 +1478,23 @@
       btn.classList.toggle('is-active', on);
       if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-selected', on ? 'true' : 'false');
     });
-    if (next === 'system' && !settingsLoaded) loadSettings();
-    if (next === 'queue') loadQueue();
+    if (next === 'system') {
+      if (!settingsLoaded) loadSettings();
+      if (!mgrSettingsLoaded) loadManagerSettings();
+      syncGameSelectOptions('probeGameSelect');
+    }
+    if (next === 'queue') {
+      syncGameSelectOptions('qSubmitGameSelect');
+      loadQueue();
+    }
+    if (next === 'browser') {
+      loadBrowserPage();
+      if ($('autoShotCheck') && $('autoShotCheck').checked) startAutoShotTimer();
+    }
+    if (next === 'logs') {
+      loadLogsPage();
+      if ($('logsAutoRefreshCheck') && $('logsAutoRefreshCheck').checked) startLogsAutoTimer();
+    }
     if (typeof window.scrollTo === 'function') window.scrollTo(0, 0);
   }
 
@@ -1688,14 +1775,16 @@
   async function runGameAction(action, gidOverride) {
     const gid = gidOverride || $('storeGameSelect').value;
     if (!gid) return;
+    const keepData = $('uninstallKeepDataCheck') ? Boolean($('uninstallKeepDataCheck').checked) : true;
     if (action === 'uninstall' && !(await confirmDialog(t('store.confirmUninstall', { game: gid })))) return;
+    if (action === 'reinstall' && !(await confirmDialog(t('store.confirmReinstall', { game: gid })))) return;
     try {
       let data;
       if (action === 'uninstall') {
-        data = await api(`/games/${encodeURIComponent(gid)}?keep_data=true`, { method: 'DELETE' });
+        data = await api(`/games/${encodeURIComponent(gid)}?keep_data=${keepData ? 'true' : 'false'}`, { method: 'DELETE' });
       } else {
         const body = {};
-        if (action === 'install') {
+        if (action === 'install' || action === 'reinstall') {
           const branch = $('storeBranchInput').value.trim();
           if (branch) body.branch = branch;
           const transportSel = $('storeTransportSelect');
@@ -1816,6 +1905,35 @@
     if (parts.loginWaiting.length) summaryBits.push(t('overview.loginWaiting', { count: parts.loginWaiting.length }));
     const summaryEl = $('ovQueueSummary');
     if (summaryEl) summaryEl.textContent = summaryBits.join(' · ');
+
+    const toolsStrip = $('ovToolsStrip');
+    const sys = data.system_info && typeof data.system_info === 'object' ? data.system_info : null;
+    if (toolsStrip) {
+      if (!connected || !sys) {
+        toolsStrip.classList.add('hidden');
+      } else {
+        toolsStrip.classList.remove('hidden');
+        const res = sys.resources || {};
+        const envText = `${sys.running_in_docker ? 'Docker' : 'Host'} · CPU ${res.cpu_percent ?? 0}% · RAM ${res.memory_percent ?? 0}%`;
+        if ($('ovEnvSummary')) $('ovEnvSummary').textContent = envText;
+        if ($('ovDataDir')) $('ovDataDir').textContent = sys.data_dir ? `data: ${sys.data_dir}` : '';
+        const badges = $('ovToolsBadges');
+        if (badges) {
+          badges.replaceChildren();
+          const tools = sys.tools || {};
+          [
+            ['Git', Boolean(tools.git)],
+            ['git-lfs', Boolean(tools.git_lfs)],
+            ['uv', Boolean(tools.uv)],
+            ['Chromium', Boolean(tools.browser)],
+            ['chromedriver', Boolean(tools.chromedriver)],
+            ['dotnet', Boolean(tools.dotnet)],
+          ].forEach(([label, ok]) => {
+            badges.appendChild(createEl('span', `pill ${ok ? 'ok' : 'muted-pill'}`, `${label} ${ok ? '✓' : '×'}`));
+          });
+        }
+      }
+    }
   }
 
   function renderQueueCurrent(elId, item, emptyKey) {
@@ -1859,6 +1977,482 @@
     renderQueueWaiting('queueTaskWaiting', parts.waiting);
     renderQueueCurrent('queueLoginCurrent', parts.loginCurrent, 'queue.empty');
     renderQueueWaiting('queueLoginWaiting', parts.loginWaiting);
+
+    const completeBtn = $('queueCompleteLoginBtn');
+    if (completeBtn) {
+      completeBtn.classList.toggle('hidden', !parts.loginCurrent);
+    }
+
+    const histBody = $('queueHistoryBody');
+    if (histBody) {
+      histBody.replaceChildren();
+      const history = Array.isArray(snap.history) ? snap.history : [];
+      if (!history.length) {
+        const tr = document.createElement('tr');
+        const td = createEl('td', 'empty-cell', t('queue.historyEmpty'));
+        td.colSpan = 4;
+        tr.appendChild(td);
+        histBody.appendChild(tr);
+      } else {
+        history.forEach((h) => {
+          const tr = document.createElement('tr');
+          const td1 = document.createElement('td');
+          td1.append(
+            createEl('div', '', `${h.game_id || '-'}`),
+            createEl('div', 'mono-sub', h.task_id || '-')
+          );
+          const td2 = document.createElement('td');
+          td2.append(
+            createEl('div', '', queueKindLabel(h.kind)),
+            createEl('div', 'mono-sub', h.account_tag || 'default')
+          );
+          const td3 = document.createElement('td');
+          const st = String(h.status || '-');
+          const cls = st === 'completed' ? 'ok' : (st === 'failed' || st === 'timeout' ? 'err' : 'muted-pill');
+          td3.appendChild(createEl('span', `pill ${cls}`, st));
+          const td4 = document.createElement('td');
+          td4.append(
+            createEl('div', 'mono-sub', formatIsoTime(h.finished_at || h.created_at) || '-'),
+            h.error ? createEl('div', 'mono-sub', String(h.error)) : createEl('span', '', '')
+          );
+          tr.append(td1, td2, td3, td4);
+          histBody.appendChild(tr);
+        });
+      }
+    }
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function syncGameSelectOptions(selectId) {
+    const sel = $(selectId);
+    if (!sel) return;
+    const prev = sel.value;
+    const entries = getSwitcherEntries().filter((e) => e && e.spec && e.spec.id);
+    sel.replaceChildren();
+    entries.forEach((e) => {
+      const opt = document.createElement('option');
+      opt.value = e.spec.id;
+      opt.textContent = `${gameNames(e.spec).zh} (${e.spec.id})`;
+      sel.appendChild(opt);
+    });
+    if (prev && entries.some((e) => e.spec.id === prev)) sel.value = prev;
+  }
+
+  // ── BrowserHub & NativeStreamHub Page ──
+
+  function renderBrowserPage() {
+    const poolsGrid = $('browserPoolsGrid');
+    if (poolsGrid) {
+      poolsGrid.replaceChildren();
+      const st = browserStatusData || (overview && overview.browser_status) || {};
+      const pools = [
+        { key: 'task', title: '任务浏览器池 (Task Pool)', data: (st.pools && st.pools.task) || st || {} },
+        { key: 'login', title: '登录浏览器池 (Login Pool)', data: (st.pools && st.pools.login) || {} },
+      ];
+      pools.forEach((p) => {
+        const d = p.data || {};
+        const running = Boolean(d.running);
+        const card = createEl('div', 'pool-card');
+        const head = createEl('div', 'pool-card-head');
+        const titleWrap = createEl('div', 'cell-inline');
+        titleWrap.append(
+          createEl('h3', '', p.title),
+          createEl('span', `pill ${running ? 'ok' : 'muted-pill'}`, running ? t('status.running') : t('status.stopped'))
+        );
+        const btns = createEl('div', 'cell-actions');
+        if (!running) {
+          const bStart = createEl('button', 'btn btn-sm primary', t('store.start'));
+          bStart.type = 'button';
+          bStart.onclick = () => runBrowserAction('start', p.key, false);
+          btns.appendChild(bStart);
+        } else {
+          const bRestart = createEl('button', 'btn btn-sm secondary', t('store.restart'));
+          bRestart.type = 'button';
+          bRestart.onclick = () => runBrowserAction('restart', p.key, false);
+          const bStop = createEl('button', 'btn btn-sm danger', t('store.stop'));
+          bStop.type = 'button';
+          bStop.onclick = () => runBrowserAction('stop', p.key, false);
+          btns.append(bRestart, bStop);
+          if (d.lease) {
+            const bForce = createEl('button', 'btn btn-sm danger', t('browser.forceStop'));
+            bForce.type = 'button';
+            bForce.onclick = () => runBrowserAction('stop', p.key, true);
+            btns.appendChild(bForce);
+          }
+        }
+        head.append(titleWrap, btns);
+
+        const kv = createEl('div', 'pool-kv-list');
+        const addKv = (k, v) => {
+          const row = createEl('div', 'pool-kv-row');
+          row.append(createEl('span', 'k', k), createEl('span', 'v', v));
+          kv.appendChild(row);
+        };
+        addKv('CDP 端点', d.cdp_url || '-');
+        addKv('内核版本', d.browser_version || '-');
+        addKv('PID / 进程 / 内存', `${d.pid ?? '-'} / ${d.process_count ?? 0} / ${d.memory_mb ?? 0} MB`);
+        addKv('当前 Profile', d.active_game_id ? `${d.active_game_id}/${d.active_account_tag || 'default'}` : '-');
+        addKv('独占租约', d.lease ? `${d.lease.game_id}/${d.lease.account_tag} (${d.lease.purpose})` : '空闲');
+        card.append(head, kv);
+        poolsGrid.appendChild(card);
+      });
+    }
+
+    // NativeStreamHub card
+    const nativeGrid = $('nativeStatusGrid');
+    const nativeBtns = $('nativeControlBtns');
+    const ns = (overview && overview.native_status) || {};
+    if (nativeBtns) {
+      nativeBtns.replaceChildren();
+      if (!ns.running) {
+        const bStart = createEl('button', 'btn btn-sm primary', t('store.start'));
+        bStart.type = 'button';
+        bStart.disabled = !ns.available;
+        bStart.onclick = () => runNativeAction('start', false);
+        nativeBtns.appendChild(bStart);
+      } else {
+        const bRestart = createEl('button', 'btn btn-sm secondary', t('store.restart'));
+        bRestart.type = 'button';
+        bRestart.onclick = () => runNativeAction('restart', false);
+        const bStop = createEl('button', 'btn btn-sm danger', t('store.stop'));
+        bStop.type = 'button';
+        bStop.onclick = () => runNativeAction('stop', false);
+        nativeBtns.append(bRestart, bStop);
+        if (Number(ns.active_lease_count || 0) > 0) {
+          const bForce = createEl('button', 'btn btn-sm danger', t('browser.forceStop'));
+          bForce.type = 'button';
+          bForce.onclick = () => runNativeAction('stop', true);
+          nativeBtns.appendChild(bForce);
+        }
+      }
+    }
+    if (nativeGrid) {
+      nativeGrid.replaceChildren();
+      const addNkv = (label, val) => {
+        const box = createEl('div', 'mgr-kv');
+        box.append(createEl('span', 'mgr-kv-label', label), createEl('span', 'mono-val', val));
+        nativeGrid.appendChild(box);
+      };
+      addNkv('二进制 / 运行状态', `${ns.available ? '可用' : '未就绪'} · ${ns.running ? '运行中' : '已休眠'}`);
+      addNkv('侧车端点', ns.url || '-');
+      addNkv('PID / 内存', `${ns.pid ?? '-'} / ${ns.memory_mb ?? 0} MB`);
+      addNkv('活跃租约数', String(ns.active_lease_count ?? 0));
+    }
+
+    // Profiles table
+    const pBody = $('browserProfilesBody');
+    if (pBody) {
+      pBody.replaceChildren();
+      if (!browserProfilesData.length) {
+        const tr = document.createElement('tr');
+        const td = createEl('td', 'empty-cell', t('browser.profilesEmpty'));
+        td.colSpan = 5;
+        tr.appendChild(td);
+        pBody.appendChild(tr);
+      } else {
+        browserProfilesData.forEach((pf) => {
+          const tr = document.createElement('tr');
+          const td1 = createEl('td', '', pf.game_id || '-');
+          const td2 = createEl('td', 'mono-sub', pf.account_tag || '-');
+          const td3 = createEl('td', 'mono-sub', formatBytes(pf.size_bytes || 0));
+          const td4 = createEl('td', 'mono-sub', formatIsoTime(pf.modified_at || '') || '-');
+          const td5 = document.createElement('td');
+          const delBtn = createEl('button', 'btn btn-sm danger', t('browser.deleteProfile'));
+          delBtn.type = 'button';
+          delBtn.onclick = () => onDeleteBrowserProfile(pf.game_id, pf.account_tag);
+          td5.appendChild(delBtn);
+          tr.append(td1, td2, td3, td4, td5);
+          pBody.appendChild(tr);
+        });
+      }
+    }
+  }
+
+  async function loadBrowserPage() {
+    try {
+      const [bst, nst, profs] = await Promise.all([
+        api('/browser/status').catch(() => null),
+        api('/native/status').catch(() => null),
+        api('/browser/profiles').catch(() => []),
+      ]);
+      if (bst) browserStatusData = bst;
+      if (nst && overview) overview.native_status = nst;
+      if (Array.isArray(profs)) browserProfilesData = profs;
+      renderBrowserPage();
+    } catch (err) {
+      showToast((err && err.message) || 'Load browser status failed', true);
+    }
+  }
+
+  async function runBrowserAction(action, pool, force) {
+    try {
+      await api('/browser/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, pool, force: Boolean(force) }),
+      });
+      showToast(`BrowserHub ${action} (${pool}) OK`, false);
+      await loadBrowserPage();
+    } catch (err) {
+      showToast((err && err.message) || 'Browser action failed', true);
+    }
+  }
+
+  async function runNativeAction(action, force) {
+    try {
+      await api('/native/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, force: Boolean(force) }),
+      });
+      showToast(`NativeStreamHub ${action} OK`, false);
+      await loadBrowserPage();
+    } catch (err) {
+      showToast((err && err.message) || 'Native action failed', true);
+    }
+  }
+
+  async function captureBrowserShot() {
+    const img = $('browserShotImg');
+    const ph = $('browserShotPlaceholder');
+    try {
+      const res = await api(`/browser/screenshot?pool=${encodeURIComponent(shotPool)}`);
+      if (res && res.data_url && img) {
+        img.src = res.data_url;
+        img.classList.remove('hidden');
+        if (ph) ph.classList.add('hidden');
+      }
+    } catch (err) {
+      if (img) img.classList.add('hidden');
+      if (ph) {
+        ph.textContent = (err && err.message) || '截屏失败（浏览器可能未运行）';
+        ph.classList.remove('hidden');
+      }
+    }
+  }
+
+  function startAutoShotTimer() {
+    if (autoShotTimer) clearInterval(autoShotTimer);
+    captureBrowserShot();
+    autoShotTimer = setInterval(captureBrowserShot, 3000);
+  }
+
+  async function onDeleteBrowserProfile(gameId, accountTag) {
+    if (!(await confirmDialog(t('browser.confirmDeleteProfile', { game: gameId, account: accountTag })))) return;
+    try {
+      await api(`/browser/profiles/${encodeURIComponent(gameId)}/${encodeURIComponent(accountTag)}`, { method: 'DELETE' });
+      showToast(`已删除 Profile: ${gameId}/${accountTag}`, false);
+      await loadBrowserPage();
+    } catch (err) {
+      showToast((err && err.message) || 'Delete profile failed', true);
+    }
+  }
+
+  // ── Logs Center Page ──
+
+  function renderLogChannelTabs() {
+    const host = $('logChannelTabs');
+    if (!host) return;
+    host.replaceChildren();
+    const labelMap = { manager: 'Manager 主日志', browser: '共享浏览器', native: '原生侧车', queue: '任务队列' };
+    logChannelsList.forEach((ch) => {
+      const btn = createEl('button', 'channel-tab' + (ch === selectedLogChannel ? ' is-active' : ''), labelMap[ch] || ch);
+      btn.type = 'button';
+      btn.onclick = () => {
+        selectedLogChannel = ch;
+        renderLogChannelTabs();
+        loadRecentLogs();
+      };
+      host.appendChild(btn);
+    });
+  }
+
+  async function loadRecentLogs() {
+    const box = $('logsTerminalBox');
+    if (!box) return;
+    const level = ($('logsLevelSelect') && $('logsLevelSelect').value) || '';
+    const keyword = ($('logsKeywordInput') && $('logsKeywordInput').value.trim()) || '';
+    const limit = ($('logsLimitInput') && Number($('logsLimitInput').value)) || 200;
+    const qs = new URLSearchParams({ channel: selectedLogChannel, limit: String(limit) });
+    if (level) qs.set('level', level);
+    if (keyword) qs.set('keyword', keyword);
+    try {
+      const entries = await api(`/logs/recent?${qs.toString()}`);
+      const list = Array.isArray(entries) ? entries : [];
+      box.textContent = list.length
+        ? list.map((e) => `${e.ts ? e.ts + ' ' : ''}[${e.level || 'INFO'}] ${e.message || ''}`).join('\n')
+        : '当前通道暂无匹配日志';
+      box.scrollTop = box.scrollHeight;
+    } catch (err) {
+      box.textContent = `加载日志失败: ${(err && err.message) || err}`;
+    }
+  }
+
+  async function loadLogFiles() {
+    const tbody = $('logFilesTableBody');
+    if (!tbody) return;
+    try {
+      const files = await api('/logs/files');
+      const list = Array.isArray(files) ? files : [];
+      tbody.replaceChildren();
+      if (!list.length) {
+        const tr = document.createElement('tr');
+        const td = createEl('td', 'empty-cell', t('logs.filesEmpty'));
+        td.colSpan = 4;
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }
+      list.forEach((f) => {
+        const tr = document.createElement('tr');
+        const td1 = createEl('td', 'mono-sub', f.path || '-');
+        const td2 = createEl('td', 'mono-sub', formatBytes(f.size || 0));
+        const td3 = createEl('td', 'mono-sub', formatIsoTime(f.modified_at || '') || '-');
+        const td4 = document.createElement('td');
+        const dlBtn = createEl('button', 'btn btn-sm secondary', t('logs.download'));
+        dlBtn.type = 'button';
+        dlBtn.onclick = () => downloadLogFile(f.path);
+        td4.appendChild(dlBtn);
+        tr.append(td1, td2, td3, td4);
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      showToast((err && err.message) || 'Load log files failed', true);
+    }
+  }
+
+  async function downloadLogFile(relPath) {
+    try {
+      const res = await api(`/logs/files/download?path=${encodeURIComponent(relPath)}`);
+      const content = String((res && res.content) || '');
+      const filename = String((res && res.filename) || 'log.txt');
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      showToast((err && err.message) || 'Download log failed', true);
+    }
+  }
+
+  async function loadLogsPage() {
+    try {
+      const chs = await api('/logs/channels').catch(() => null);
+      if (Array.isArray(chs) && chs.length) {
+        logChannelsList = chs;
+        if (!logChannelsList.includes(selectedLogChannel)) selectedLogChannel = logChannelsList[0];
+      }
+    } catch (_) {}
+    renderLogChannelTabs();
+    await Promise.all([loadRecentLogs(), loadLogFiles()]);
+  }
+
+  function startLogsAutoTimer() {
+    if (logsAutoTimer) clearInterval(logsAutoTimer);
+    logsAutoTimer = setInterval(loadRecentLogs, 3000);
+  }
+
+  // ── CloudGameManager Global Settings ──
+
+  function applyMgrSettingsData(s) {
+    if (!s || typeof s !== 'object') return;
+    const setV = (id, v) => { const el = $(id); if (el) el.value = v === undefined || v === null ? '' : String(v); };
+    const setC = (id, v) => { const el = $(id); if (el) el.checked = Boolean(v); };
+    setV('msPypiInput', s.pypi_index_url);
+    setV('msGitMirrorInput', s.git_mirror_prefix);
+    setV('msHttpProxyInput', s.http_proxy);
+    setV('msHttpsProxyInput', s.https_proxy);
+    setV('msBrowserPathInput', s.browser_path);
+    setV('msTaskCdpPortInput', s.browser_cdp_port);
+    setV('msLoginCdpPortInput', s.login_browser_cdp_port);
+    setV('msBrowserIdleInput', s.browser_idle_timeout_sec);
+    setV('msTaskTimeoutInput', s.default_task_timeout_sec);
+    setV('msLoginTtlInput', s.default_login_ttl_sec);
+    setV('msLogRetentionInput', s.log_retention_days);
+    setV('msNativePortInput', s.native_sidecar_port);
+    setV('msNativeIdleInput', s.native_sidecar_idle_timeout_minutes);
+    setC('msBrowserHeadlessCheck', s.browser_headless);
+    setC('msBrowserMuteCheck', s.browser_mute_audio);
+    setC('msAutoWakeProxyCheck', s.auto_wake_on_proxy);
+    setC('msAutoCheckUpdateCheck', s.self_update_auto_check);
+    setC('msAutoApplyUpdateCheck', s.self_update_auto_apply);
+    setV('msCheckTimeInput', s.self_update_check_time || '04:00');
+    setV('msUpdateBranchInput', s.self_update_branch || 'main');
+    setV('msUpdateRepoInput', s.self_update_repo_url);
+    setV('msUpdateWebuiInput', s.self_update_webui_url);
+  }
+
+  async function loadManagerSettings() {
+    if (!overview || !overview.connected) return;
+    try {
+      const data = await api('/manager/settings');
+      applyMgrSettingsData(data || {});
+      mgrSettingsLoaded = true;
+    } catch (_) {}
+  }
+
+  async function saveManagerSettings() {
+    if (mgrSettingsSaving) return;
+    const strV = (id) => ($('' + id) ? String($(id).value || '').trim() : '');
+    const intV = (id, def) => {
+      const el = $(id);
+      const n = el ? parseInt(String(el.value || ''), 10) : NaN;
+      return Number.isFinite(n) ? n : def;
+    };
+    const boolV = (id) => Boolean($(id) && $(id).checked);
+    const body = {
+      pypi_index_url: strV('msPypiInput'),
+      git_mirror_prefix: strV('msGitMirrorInput'),
+      http_proxy: strV('msHttpProxyInput'),
+      https_proxy: strV('msHttpsProxyInput'),
+      browser_path: strV('msBrowserPathInput'),
+      browser_cdp_port: intV('msTaskCdpPortInput', 9222),
+      login_browser_cdp_port: intV('msLoginCdpPortInput', 9223),
+      browser_idle_timeout_sec: intV('msBrowserIdleInput', 300),
+      default_task_timeout_sec: intV('msTaskTimeoutInput', 1800),
+      default_login_ttl_sec: intV('msLoginTtlInput', 300),
+      log_retention_days: intV('msLogRetentionInput', 7),
+      native_sidecar_port: intV('msNativePortInput', 9225),
+      native_sidecar_idle_timeout_minutes: intV('msNativeIdleInput', 10),
+      browser_headless: boolV('msBrowserHeadlessCheck'),
+      browser_mute_audio: boolV('msBrowserMuteCheck'),
+      auto_wake_on_proxy: boolV('msAutoWakeProxyCheck'),
+      self_update_auto_check: boolV('msAutoCheckUpdateCheck'),
+      self_update_auto_apply: boolV('msAutoApplyUpdateCheck'),
+      self_update_check_time: strV('msCheckTimeInput') || '04:00',
+      self_update_branch: strV('msUpdateBranchInput') || 'main',
+      self_update_repo_url: strV('msUpdateRepoInput'),
+      self_update_webui_url: strV('msUpdateWebuiInput'),
+    };
+    mgrSettingsSaving = true;
+    try {
+      const saved = await api('/manager/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (saved && typeof saved === 'object') applyMgrSettingsData(saved);
+      const okMsg = t('mgrSettings.saved');
+      if ($('mgrSettingsMsg')) $('mgrSettingsMsg').textContent = okMsg;
+      showToast(okMsg, false);
+    } catch (err) {
+      const errMsg = (err && err.message) || 'Save manager settings failed';
+      if ($('mgrSettingsMsg')) $('mgrSettingsMsg').textContent = errMsg;
+      showToast(errMsg, true);
+    } finally {
+      mgrSettingsSaving = false;
+    }
   }
 
   async function loadQueue() {
@@ -2039,8 +2633,185 @@
 
     $('installGameBtn').onclick = () => runGameAction('install');
     $('updateGameBtn').onclick = () => runGameAction('update');
+    if ($('reinstallGameBtn')) $('reinstallGameBtn').onclick = () => runGameAction('reinstall');
     $('restartGameBtn').onclick = () => runGameAction('restart');
     $('uninstallGameBtn').onclick = () => runGameAction('uninstall');
+
+    if ($('saveGameAdvConfigBtn')) {
+      $('saveGameAdvConfigBtn').onclick = async () => {
+        if (gameAdvConfigSaving) return;
+        const gid = $('storeGameSelect').value;
+        if (!gid) return;
+        const extra_env = {};
+        const rawEnv = ($('gameCfgExtraEnvInput') && $('gameCfgExtraEnvInput').value) || '';
+        rawEnv.split('\n').forEach((line) => {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith('#')) return;
+          const eq = trimmed.indexOf('=');
+          if (eq > 0) extra_env[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
+        });
+        const body = {
+          port: parseInt(($('gameCfgPortInput') && $('gameCfgPortInput').value) || '0', 10) || undefined,
+          browser_mode: ($('gameCfgBrowserModeSelect') && $('gameCfgBrowserModeSelect').value) || 'cdp',
+          repo_url: ($('gameCfgRepoInput') && $('gameCfgRepoInput').value.trim()) || '',
+          branch: ($('gameCfgBranchInput') && $('gameCfgBranchInput').value.trim()) || '',
+          auto_start: Boolean($('gameCfgAutoStartCheck') && $('gameCfgAutoStartCheck').checked),
+          auto_restart: Boolean($('gameCfgAutoRestartCheck') && $('gameCfgAutoRestartCheck').checked),
+          auto_wake: Boolean($('gameCfgAutoWakeCheck') && $('gameCfgAutoWakeCheck').checked),
+          extra_env,
+        };
+        gameAdvConfigSaving = true;
+        try {
+          await api(`/games/${encodeURIComponent(gid)}/config`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          const msg = t('store.advConfigSaved', { game: gid });
+          if ($('gameAdvConfigMsg')) $('gameAdvConfigMsg').textContent = msg;
+          showToast(msg, false);
+          await refreshOverviewOnly();
+        } catch (err) {
+          const msg = (err && err.message) || 'Save instance config failed';
+          if ($('gameAdvConfigMsg')) $('gameAdvConfigMsg').textContent = msg;
+          showToast(msg, true);
+        } finally {
+          gameAdvConfigSaving = false;
+        }
+      };
+    }
+
+    if ($('queueCompleteLoginBtn')) {
+      $('queueCompleteLoginBtn').onclick = () => {
+        const snap = queueData || (overview && overview.queue) || {};
+        const loginCur = queueParts(snap).loginCurrent;
+        if (loginCur && loginCur.task_id) queueAction('complete_session', { task_id: loginCur.task_id });
+      };
+    }
+    if ($('qSubmitBtn')) {
+      $('qSubmitBtn').onclick = () => {
+        const gid = ($('qSubmitGameSelect') && $('qSubmitGameSelect').value) || '';
+        const kind = ($('qSubmitKindSelect') && $('qSubmitKindSelect').value) || 'run_tasks';
+        const account_tag = (($('qSubmitAccountInput') && $('qSubmitAccountInput').value) || 'default').trim() || 'default';
+        const tasksText = (($('qSubmitTasksInput') && $('qSubmitTasksInput').value) || '').trim();
+        const priority = parseInt(($('qSubmitPriorityInput') && $('qSubmitPriorityInput').value) || '0', 10) || 0;
+        const timeout_sec = parseInt(($('qSubmitTimeoutInput') && $('qSubmitTimeoutInput').value) || '1800', 10) || 1800;
+        const payload = {};
+        if (kind === 'run_tasks') payload.tasks = tasksText.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+        else if (kind === 'single_task') payload.task = tasksText || 'DailyTask';
+        queueAction('submit_task', { game_id: gid, kind, account_tag, payload, priority, timeout_sec });
+      };
+    }
+
+    if ($('refreshBrowserBtn')) $('refreshBrowserBtn').onclick = loadBrowserPage;
+    if ($('refreshProfilesBtn')) $('refreshProfilesBtn').onclick = loadBrowserPage;
+    if ($('stopAllBrowserBtn')) {
+      $('stopAllBrowserBtn').onclick = () => runBrowserAction('stop', 'all', false);
+    }
+    if ($('shotPoolTaskBtn')) {
+      $('shotPoolTaskBtn').onclick = () => {
+        shotPool = 'task';
+        $('shotPoolTaskBtn').classList.add('is-active');
+        if ($('shotPoolLoginBtn')) $('shotPoolLoginBtn').classList.remove('is-active');
+        if ($('autoShotCheck') && $('autoShotCheck').checked) captureBrowserShot();
+      };
+    }
+    if ($('shotPoolLoginBtn')) {
+      $('shotPoolLoginBtn').onclick = () => {
+        shotPool = 'login';
+        $('shotPoolLoginBtn').classList.add('is-active');
+        if ($('shotPoolTaskBtn')) $('shotPoolTaskBtn').classList.remove('is-active');
+        if ($('autoShotCheck') && $('autoShotCheck').checked) captureBrowserShot();
+      };
+    }
+    if ($('captureShotBtn')) $('captureShotBtn').onclick = captureBrowserShot;
+    if ($('autoShotCheck')) {
+      $('autoShotCheck').onchange = () => {
+        if ($('autoShotCheck').checked) startAutoShotTimer();
+        else if (autoShotTimer) { clearInterval(autoShotTimer); autoShotTimer = null; }
+      };
+    }
+
+    if ($('logsRefreshBtn')) $('logsRefreshBtn').onclick = loadRecentLogs;
+    if ($('logsFilesRefreshBtn')) $('logsFilesRefreshBtn').onclick = loadLogFiles;
+    if ($('logsLevelSelect')) $('logsLevelSelect').onchange = loadRecentLogs;
+    if ($('logsKeywordInput')) $('logsKeywordInput').onchange = loadRecentLogs;
+    if ($('logsLimitInput')) $('logsLimitInput').onchange = loadRecentLogs;
+    if ($('logsAutoRefreshCheck')) {
+      $('logsAutoRefreshCheck').onchange = () => {
+        if ($('logsAutoRefreshCheck').checked) startLogsAutoTimer();
+        else if (logsAutoTimer) { clearInterval(logsAutoTimer); logsAutoTimer = null; }
+      };
+    }
+    if ($('logsCleanupBtn')) {
+      $('logsCleanupBtn').onclick = async () => {
+        if (!(await confirmDialog(t('logs.confirmCleanup')))) return;
+        try {
+          const res = await api('/logs/cleanup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+          showToast(`清理完成：删除 ${(res && res.deleted_files) || 0} 个旧文件`, false);
+          await loadLogFiles();
+        } catch (err) {
+          showToast((err && err.message) || 'Cleanup failed', true);
+        }
+      };
+    }
+
+    if ($('rollbackMgrUpdateBtn')) {
+      $('rollbackMgrUpdateBtn').onclick = async () => {
+        if (!(await confirmDialog(t('mgrUpdate.confirmRollback')))) return;
+        const preSha = String((overview && overview.manager_update && overview.manager_update.current_sha) || '').trim();
+        try {
+          await api('/manager/update/rollback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ restart: true, force: false }),
+          });
+          showToast(t('mgrUpdate.rollbackStarted'), false);
+          startMgrReconnectPolling(preSha, false);
+        } catch (err) {
+          showToast((err && err.message) || 'Rollback failed', true);
+        }
+      };
+    }
+    if ($('restartMgrBtn')) {
+      $('restartMgrBtn').onclick = async () => {
+        if (!(await confirmDialog(t('mgrUpdate.confirmRestart')))) return;
+        const preSha = String((overview && overview.manager_update && overview.manager_update.current_sha) || '').trim();
+        try {
+          await api('/manager/restart', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ force: false }),
+          });
+          showToast(t('mgrUpdate.restartStarted'), false);
+          startMgrReconnectPolling(preSha, false);
+        } catch (err) {
+          showToast((err && err.message) || 'Restart failed', true);
+        }
+      };
+    }
+    if ($('reloadMgrSettingsBtn')) $('reloadMgrSettingsBtn').onclick = loadManagerSettings;
+    if ($('saveMgrSettingsBtn')) $('saveMgrSettingsBtn').onclick = saveManagerSettings;
+    if ($('runProbeBtn')) {
+      $('runProbeBtn').onclick = async () => {
+        const gid = ($('probeGameSelect') && $('probeGameSelect').value) || '';
+        const path = (($('probePathInput') && $('probePathInput').value) || '/api/health').trim();
+        const out = $('probeResultBox');
+        if (!gid || !out) return;
+        out.classList.remove('hidden');
+        out.textContent = '探测中...';
+        try {
+          const res = await api('/gateway/probe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ game_id: gid, path }),
+          });
+          out.textContent = JSON.stringify(res && res.response !== undefined ? res.response : res, null, 2);
+        } catch (err) {
+          out.textContent = `探测失败: ${(err && err.message) || err}`;
+        }
+      };
+    }
 
     if ($('storeTransportSelect')) {
       $('storeTransportSelect').onchange = () => {

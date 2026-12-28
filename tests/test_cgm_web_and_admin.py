@@ -645,15 +645,40 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             cfg_get = route_map[("GET", "/api/cloudgameuid/u/config/{config_token}")]
             cfg_verify = route_map[("POST", "/api/cloudgameuid/u/api/config/{config_token}/verify-pin")]
 
+            def _resp_cookies(resp: Any) -> dict[str, dict[str, Any]]:
+                if hasattr(resp, "_cookies"):
+                    return dict(resp._cookies)
+                parsed: dict[str, dict[str, Any]] = {}
+                for k_bytes, v_bytes in getattr(resp, "raw_headers", []):
+                    if k_bytes.lower() != b"set-cookie":
+                        continue
+                    parts = [p.strip() for p in v_bytes.decode("latin1").split(";")]
+                    if not parts or "=" not in parts[0]:
+                        continue
+                    cname, cval = parts[0].split("=", 1)
+                    attrs: dict[str, Any] = {"value": cval, "httponly": False, "secure": False, "samesite": "", "path": ""}
+                    for attr in parts[1:]:
+                        low = attr.lower()
+                        if low == "httponly":
+                            attrs["httponly"] = True
+                        elif low == "secure":
+                            attrs["secure"] = True
+                        elif low.startswith("samesite="):
+                            attrs["samesite"] = attr.split("=", 1)[1].strip().lower()
+                        elif low.startswith("path="):
+                            attrs["path"] = attr.split("=", 1)[1].strip()
+                    parsed[cname] = attrs
+                return parsed
+
             # 1) Multiple crawler GETs must NOT set any cookie or lock the session
             for _ in range(2):
                 r_l = await login_get(login_sess.token, _MockRouteRequest(scheme="http", xfp="https"))
                 self.assertEqual(r_l.status_code, 200)
                 self.assertEqual(r_l.headers.get("Cache-Control"), "no-store")
-                self.assertEqual(r_l._cookies, {})
+                self.assertEqual(_resp_cookies(r_l), {})
                 r_c = await cfg_get(cfg_sess.token, _MockRouteRequest(scheme="http"))
                 self.assertEqual(r_c.status_code, 200)
-                self.assertEqual(r_c._cookies, {})
+                self.assertEqual(_resp_cookies(r_c), {})
 
             # 2) POST /verify-pin sets first-time 4-digit PIN & mints HttpOnly claim cookie (HTTPS -> secure=True, HTTP -> False)
             r_lv = await login_verify(
@@ -661,7 +686,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 _MockRouteRequest(body={"pin": "4321"}, scheme="http", xfp="https"),
             )
             self.assertEqual(r_lv.status_code, 200)
-            l_cookie = r_lv._cookies.get(self.user_web_mod.LOGIN_CLAIM_COOKIE)
+            l_cookie = _resp_cookies(r_lv).get(self.user_web_mod.LOGIN_CLAIM_COOKIE)
             assert l_cookie is not None
             self.assertTrue(l_cookie["httponly"])
             self.assertTrue(l_cookie["secure"])
@@ -673,7 +698,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 _MockRouteRequest(body={"pin": "4321"}, scheme="http"),
             )
             self.assertEqual(r_cv.status_code, 200)
-            c_cookie = r_cv._cookies.get(self.user_web_mod.CONFIG_CLAIM_COOKIE)
+            c_cookie = _resp_cookies(r_cv).get(self.user_web_mod.CONFIG_CLAIM_COOKIE)
             assert c_cookie is not None
             self.assertTrue(c_cookie["httponly"])
             self.assertFalse(c_cookie["secure"])
@@ -3570,12 +3595,12 @@ vm.runInContext(APP_JS, ctx);
             )
             proc = await asyncio.create_subprocess_exec(
                 "node",
-                "-e",
-                node_code,
+                "-",
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            stdout_bytes, stderr_bytes = await proc.communicate()
+            stdout_bytes, stderr_bytes = await proc.communicate(node_code.encode("utf-8"))
             stdout_text = stdout_bytes.decode("utf-8", errors="replace")
             stderr_text = stderr_bytes.decode("utf-8", errors="replace")
             self.assertEqual(proc.returncode, 0, f"Node admin transport check failed:\n{stdout_text}\n{stderr_text}")
@@ -4199,12 +4224,12 @@ function runScenario({ failCheck }) {
             )
             proc = await asyncio.create_subprocess_exec(
                 "node",
-                "-e",
-                node_code,
+                "-",
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            stdout_bytes, stderr_bytes = await proc.communicate()
+            stdout_bytes, stderr_bytes = await proc.communicate(node_code.encode("utf-8"))
             stdout_text = stdout_bytes.decode("utf-8", errors="replace")
             stderr_text = stderr_bytes.decode("utf-8", errors="replace")
             self.assertEqual(proc.returncode, 0, f"Node admin auto-update check failed:\n{stdout_text}\n{stderr_text}")
@@ -4805,8 +4830,246 @@ vm.runInContext(SCRIPT_SRC, sandbox);
                 ("GET", "/admin/queue"),
                 ("POST", "/admin/queue/action"),
                 ("GET", "/admin/games/{game_id}/update/check"),
+                ("POST", "/admin/manager/update/rollback"),
+                ("POST", "/admin/manager/restart"),
+                ("GET", "/admin/manager/settings"),
+                ("PUT", "/admin/manager/settings"),
+                ("GET", "/admin/browser/status"),
+                ("POST", "/admin/browser/action"),
+                ("GET", "/admin/browser/screenshot"),
+                ("GET", "/admin/browser/profiles"),
+                ("DELETE", "/admin/browser/profiles/{game_id}/{account_tag}"),
+                ("POST", "/admin/native/action"),
+                ("GET", "/admin/jobs"),
+                ("GET", "/admin/logs/channels"),
+                ("GET", "/admin/logs/recent"),
+                ("GET", "/admin/logs/files"),
+                ("GET", "/admin/logs/files/download"),
+                ("POST", "/admin/logs/cleanup"),
+                ("POST", "/admin/gateway/probe"),
+                ("POST", "/admin/games/{game_id}/reinstall"),
             ):
                 self.assertIn(expected, route_pairs)
+
+    async def test_admin_full_cgm_feature_parity(self) -> None:
+        from unittest.mock import patch
+
+        calls: list[tuple[str, str, Any, dict[str, Any]]] = []
+
+        def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+            _ = headers
+            calls.append((method, path, body, dict(params)))
+            if path == "/api/manager/settings" and method == "GET":
+                return _FakeResponse(200, {"success": True, "data": {"pypi_index_url": "https://pypi.tuna.tsinghua.edu.cn/simple", "log_retention_days": 7}})
+            if path == "/api/manager/settings" and method == "PUT":
+                return _FakeResponse(200, {"success": True, "data": dict(body or {})})
+            if path == "/api/manager/update/rollback":
+                return _FakeResponse(200, {"success": True, "data": {"job_id": "job-rb-1"}})
+            if path == "/api/manager/restart":
+                return _FakeResponse(200, {"success": True, "data": {"restarting": True}})
+            if path == "/api/browser/status":
+                return _FakeResponse(200, {"success": True, "data": {"task": {"running": True}, "login": {"running": False}}})
+            if path == "/api/browser/start":
+                return _FakeResponse(200, {"success": True, "data": {"started": True}})
+            if path == "/api/browser/screenshot":
+                return _FakeResponse(200, content=b"\x89PNG\r\n\x1a\nfake", headers={"content-type": "image/png"})
+            if path == "/api/browser/profiles" and method == "GET":
+                return _FakeResponse(200, {"success": True, "data": [{"game_id": "okww", "account_tag": "u1", "size_bytes": 1024}]})
+            if path == "/api/browser/profiles/okww/u1" and method == "DELETE":
+                return _FakeResponse(200, {"success": True, "data": {"deleted": True}})
+            if path == "/api/native/start":
+                return _FakeResponse(200, {"success": True, "data": {"running": True}})
+            if path == "/api/manager/jobs":
+                return _FakeResponse(200, {"success": True, "data": [{"job_id": "j1", "status": "succeeded"}]})
+            if path == "/api/logs/channels":
+                return _FakeResponse(200, {"success": True, "data": ["manager", "browser", "native"]})
+            if path == "/api/logs/manager":
+                return _FakeResponse(200, {"success": True, "data": [{"level": "INFO", "message": "ok"}]})
+            if path == "/api/logs/files":
+                return _FakeResponse(200, {"success": True, "data": [{"path": "manager/2026-12-28.log", "size_bytes": 12}]})
+            if path == "/api/logs/files/manager/2026-12-28.log":
+                return _FakeResponse(200, content=b"line1\nline2\n", headers={"content-type": "text/plain; charset=utf-8"})
+            if path == "/api/logs/cleanup":
+                return _FakeResponse(200, {"success": True, "data": {"deleted_count": 3}})
+            if path == "/api/manager/games/okww/reinstall":
+                return _FakeResponse(200, {"success": True, "data": {"job_id": "job-reinst-1"}})
+            if path == "/api/queue" and method == "GET":
+                return _FakeResponse(200, {"success": True, "data": {"current": None, "waiting": [], "history": []}})
+            if path == "/api/queue/tasks" and method == "POST":
+                return _FakeResponse(200, {"success": True, "data": {"task_id": "qt-1"}})
+            if path == "/api/queue/tasks/login-1/complete":
+                return _FakeResponse(200, {"success": True, "data": {"completed": True}})
+            if path == "/api/games/okww/api/status":
+                return _FakeResponse(200, {"success": True, "data": {"running": False}})
+            return _FakeResponse(404, {"success": False, "message": f"unexpected {method} {path}"})
+
+        class _StoreVal:
+            def __init__(self, data: Any):
+                self.data = data
+
+        cfg_store = {
+            "CGMServerUrl": "http://127.0.0.1:15080",
+            "CGMAccessToken": "tok",
+            "CGMPublicBaseUrl": "",
+            "CGTrigger": "cg",
+            "CGMLoginTTL": 300,
+            "CGMLoginQR": True,
+            "CGMGroupLoginRequireConfirm": False,
+            "CGMConfigTTL": 600,
+            "CGHelpTheme": "红黑",
+            "CGMPollInterval": 3.0,
+            "CGMRequestTimeout": 30.0,
+        }
+
+        class _FakeCGConfig:
+            def get_config(self, key: str):
+                return _StoreVal(cfg_store[key])
+
+            def set_config(self, key: str, value: Any):
+                cfg_store[key] = value
+
+        loaded = load_modules(
+            [
+                "CloudGameUID/utils/sender.py",
+                "CloudGameUID/cloudgameuid_manager/schedules.py",
+                "CloudGameUID/cloudgameuid_manager/bindings.py",
+                "CloudGameUID/cloudgameuid_manager/client.py",
+                "CloudGameUID/cloudgameuid_manager/admin_api.py",
+            ],
+            {
+                "httpx": _httpx_stub(),
+                "CloudGameUID.cloudgameuid_config.cg_config": stub_module(
+                    "CloudGameUID.cloudgameuid_config.cg_config",
+                    cgconfig=_FakeCGConfig(),
+                    get_cg_trigger=lambda: str(cfg_store["CGTrigger"]),
+                    get_cg_help_theme=lambda: str(cfg_store["CGHelpTheme"]),
+                    get_cgm_access_token=lambda: str(cfg_store["CGMAccessToken"]),
+                    get_cgm_config_ttl=lambda: float(cfg_store["CGMConfigTTL"]),
+                    get_cgm_group_login_require_confirm=lambda: bool(cfg_store["CGMGroupLoginRequireConfirm"]),
+                    get_cgm_login_qr=lambda: bool(cfg_store["CGMLoginQR"]),
+                    get_cgm_login_ttl=lambda: float(cfg_store["CGMLoginTTL"]),
+                    get_cgm_poll_interval=lambda: float(cfg_store["CGMPollInterval"]),
+                    get_cgm_public_url=lambda: str(cfg_store["CGMPublicBaseUrl"]),
+                    get_cgm_request_timeout=lambda: float(cfg_store["CGMRequestTimeout"]),
+                    get_cgm_server_url=lambda: str(cfg_store["CGMServerUrl"]),
+                ),
+                "CloudGameUID.utils.resource.RESOURCE_PATH": stub_module(
+                    "CloudGameUID.utils.resource.RESOURCE_PATH",
+                    OKWW_BINDINGS_PATH=Path("/tmp/nonexistent_okww_bindings.json"),
+                ),
+            },
+        )
+        admin_mod = loaded["CloudGameUID/cloudgameuid_manager/admin_api.py"]
+        client_mod = loaded["CloudGameUID/cloudgameuid_manager/client.py"]
+        client = client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
+            schedules = self.schedules_mod.CGMGameScheduleStore(Path(tmp) / "s.json")
+            ctrl = admin_mod.CGMAdminController(
+                bindings=bindings,
+                schedules=schedules,
+                client_factory=lambda: client,
+            )
+
+            ok, _, s = await ctrl.get_manager_settings()
+            self.assertTrue(ok)
+            self.assertEqual(s["log_retention_days"], 7)
+
+            ok, _, s2 = await ctrl.update_manager_settings({"log_retention_days": 14})
+            self.assertTrue(ok)
+            self.assertEqual(s2["log_retention_days"], 14)
+
+            ok, _, rb = await ctrl.rollback_manager_update({"restart_after": True})
+            self.assertTrue(ok)
+            self.assertEqual(rb["job_id"], "job-rb-1")
+
+            ok, _, rst = await ctrl.restart_manager({"delay_seconds": 1.0})
+            self.assertTrue(ok)
+            self.assertTrue(rst["restarting"])
+
+            ok, _, bs = await ctrl.get_browser_status()
+            self.assertTrue(ok)
+            self.assertTrue(bs["task"]["running"])
+
+            ok, _, _ = await ctrl.browser_action({"action": "start", "pool": "task"})
+            self.assertTrue(ok)
+
+            ok, _, shot = await ctrl.get_browser_screenshot_b64(pool="task")
+            self.assertTrue(ok)
+            self.assertTrue(shot["data_url"].startswith("data:image/png;base64,"))
+
+            ok, _, profs = await ctrl.list_browser_profiles()
+            self.assertTrue(ok)
+            self.assertEqual(len(profs), 1)
+
+            ok, _, _ = await ctrl.delete_browser_profile("okww", "u1")
+            self.assertTrue(ok)
+
+            ok, _, _ = await ctrl.native_action({"action": "start"})
+            self.assertTrue(ok)
+
+            ok, _, jobs = await ctrl.list_jobs(limit=10)
+            self.assertTrue(ok)
+            self.assertEqual(jobs[0]["job_id"], "j1")
+
+            ok, _, ch = await ctrl.list_log_channels()
+            self.assertTrue(ok)
+            self.assertEqual(ch[0], "manager")
+
+            ok, _, rec = await ctrl.get_channel_logs("manager", limit=50, level="INFO", keyword="ok")
+            self.assertTrue(ok)
+            self.assertEqual(rec[0]["message"], "ok")
+
+            ok, _, files = await ctrl.list_log_files()
+            self.assertTrue(ok)
+            self.assertEqual(files[0]["path"], "manager/2026-12-28.log")
+
+            ok, _, dl = await ctrl.download_log_file_text("manager/2026-12-28.log")
+            self.assertTrue(ok)
+            self.assertIn("line1", dl["content"])
+
+            ok, _, cl = await ctrl.cleanup_logs({"retention_days": 7})
+            self.assertTrue(ok)
+            self.assertEqual(cl["deleted_count"], 3)
+
+            ok, _, pr = await ctrl.probe_gateway({"game_id": "okww", "path": "/api/status"})
+            self.assertTrue(ok)
+            self.assertFalse(pr["response"]["data"]["running"])
+
+            ok, _, sub = await ctrl.queue_action(
+                "submit_task",
+                {"game_id": "okww", "kind": "run_tasks", "account_tag": "u1", "tasks": ["DailyTask"]},
+            )
+            self.assertTrue(ok)
+            self.assertEqual(sub["waiting"], [])
+            self.assertTrue(any(m == "POST" and p == "/api/queue/tasks" for m, p, _, _ in calls))
+
+            ok, _, comp = await ctrl.queue_action("complete_session", {"task_id": "login-1"})
+            self.assertTrue(ok)
+            self.assertEqual(comp["waiting"], [])
+            self.assertTrue(any(m == "POST" and p == "/api/queue/tasks/login-1/complete" for m, p, _, _ in calls))
+
+            ok, _, reinst = await ctrl.game_action("okww", "reinstall", {"branch": "main"})
+            self.assertTrue(ok)
+            self.assertEqual(reinst["job_id"], "job-reinst-1")
+
+            # Static HTML/JS parity checks
+            admin_html = (ROOT / "CloudGameUID" / "web" / "admin" / "index.html").read_text(encoding="utf-8")
+            for elem_id in (
+                'data-page="browser"',
+                'data-page="logs"',
+                'id="rollbackMgrUpdateBtn"',
+                'id="restartMgrBtn"',
+                'id="reinstallGameBtn"',
+                'id="saveGameAdvConfigBtn"',
+                'id="qSubmitBtn"',
+                'id="captureShotBtn"',
+                'id="logsCleanupBtn"',
+                'id="saveMgrSettingsBtn"',
+                'id="runProbeBtn"',
+            ):
+                self.assertIn(elem_id, admin_html)
 
 
 if __name__ == "__main__":

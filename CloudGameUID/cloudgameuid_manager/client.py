@@ -223,9 +223,118 @@ class CloudGameManagerClient:
         payload = await self._request_json("GET", "/api/manager/system-info")
         return payload.get("data") if isinstance(payload.get("data"), dict) else {}
 
+    async def get_manager_settings(self) -> dict[str, Any]:
+        payload = await self._request_json("GET", "/api/manager/settings", timeout=15.0)
+        return payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    async def update_manager_settings(self, settings: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        payload = await self._request_json(
+            "PUT",
+            "/api/manager/settings",
+            json_body=dict(settings or {}),
+            timeout=20.0,
+        )
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        msg = str(payload.get("message") or "").strip()
+        return data, msg
+
     async def get_native_status(self) -> dict[str, Any]:
         payload = await self._request_json("GET", "/api/native/status", timeout=10.0)
         return payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    async def native_action(self, action: str, *, force: bool = False) -> tuple[dict[str, Any], str]:
+        act = action.strip().lower()
+        body: dict[str, Any] = {} if act == "start" else {"force": bool(force)}
+        payload = await self._request_json("POST", f"/api/native/{act}", json_body=body, timeout=30.0)
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        msg = str(payload.get("message") or "").strip()
+        return data, msg
+
+    async def get_browser_status(self) -> dict[str, Any]:
+        payload = await self._request_json("GET", "/api/browser/status", timeout=10.0)
+        return payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    async def browser_action(
+        self,
+        action: str,
+        *,
+        pool: str = "task",
+        force: bool = False,
+        game_id: str = "",
+        account_tag: str = "",
+    ) -> tuple[dict[str, Any], str]:
+        act = action.strip().lower()
+        body: dict[str, Any] = {"pool": pool or "task"}
+        if act != "start":
+            body["force"] = bool(force)
+        if game_id:
+            body["game_id"] = game_id
+        if account_tag:
+            body["account_tag"] = account_tag
+        payload = await self._request_json("POST", f"/api/browser/{act}", json_body=body, timeout=30.0)
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        msg = str(payload.get("message") or "").strip()
+        return data, msg
+
+    async def get_browser_screenshot(self, *, pool: str = "task") -> tuple[bytes, str]:
+        return await self._request_bytes(
+            "GET",
+            "/api/browser/screenshot",
+            params={"pool": pool or "task"},
+            timeout=20.0,
+        )
+
+    async def list_browser_profiles(self) -> list[dict[str, Any]]:
+        payload = await self._request_json("GET", "/api/browser/profiles", timeout=15.0)
+        data = payload.get("data")
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+    async def delete_browser_profile(self, game_id: str, account_tag: str) -> str:
+        gid = quote(game_id.strip(), safe="")
+        tag = quote(account_tag.strip(), safe="")
+        payload = await self._request_json("DELETE", f"/api/browser/profiles/{gid}/{tag}", timeout=15.0)
+        return str(payload.get("message") or "已删除浏览器 Profile").strip()
+
+    async def list_log_channels(self) -> list[str]:
+        payload = await self._request_json("GET", "/api/logs/channels", timeout=10.0)
+        data = payload.get("data")
+        return [str(x) for x in data] if isinstance(data, list) else []
+
+    async def get_channel_logs(
+        self,
+        channel: str,
+        *,
+        limit: int = 200,
+        level: str = "",
+        keyword: str = "",
+    ) -> list[dict[str, Any]]:
+        ch = quote(channel.strip(), safe="")
+        params: dict[str, Any] = {"limit": max(1, min(2000, int(limit)))}
+        if level:
+            params["level"] = level
+        if keyword:
+            params["keyword"] = keyword
+        payload = await self._request_json("GET", f"/api/logs/{ch}", params=params, timeout=15.0)
+        data = payload.get("data")
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+    async def list_log_files(self) -> list[dict[str, Any]]:
+        payload = await self._request_json("GET", "/api/logs/files", timeout=15.0)
+        data = payload.get("data")
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+    async def download_log_file(self, rel_path: str) -> tuple[bytes, str]:
+        safe_path = quote(rel_path.lstrip("/"), safe="/")
+        return await self._request_bytes("GET", f"/api/logs/files/{safe_path}", timeout=30.0)
+
+    async def cleanup_logs(self, *, retention_days: int | None = None) -> tuple[dict[str, Any], str]:
+        body: dict[str, Any] = {}
+        if retention_days is not None:
+            body["retention_days"] = int(retention_days)
+        payload = await self._request_json("POST", "/api/logs/cleanup", json_body=body, timeout=30.0)
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        msg = str(payload.get("message") or "过期日志清理完成").strip()
+        return data, msg
 
     async def get_game_config(self, game_id: str) -> dict[str, Any]:
         gid = quote(game_id.strip().lower(), safe="")
@@ -274,6 +383,52 @@ class CloudGameManagerClient:
             timeout=30.0,
         )
         return payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    async def rollback_manager_update(
+        self,
+        *,
+        restart: bool = True,
+        force: bool = False,
+    ) -> tuple[dict[str, Any], str]:
+        payload = await self._request_json(
+            "POST",
+            "/api/manager/update/rollback",
+            json_body={"restart": bool(restart), "force": bool(force)},
+            timeout=30.0,
+        )
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        msg = str(payload.get("message") or "已触发回滚").strip()
+        return data, msg
+
+    async def restart_manager(self, *, force: bool = False) -> tuple[dict[str, Any], str]:
+        payload = await self._request_json(
+            "POST",
+            "/api/manager/restart",
+            json_body={"force": bool(force)},
+            timeout=20.0,
+        )
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        msg = str(payload.get("message") or "正在重启 CloudGameManager").strip()
+        return data, msg
+
+    async def check_game_update(self, game_id: str) -> dict[str, Any]:
+        gid = quote(game_id.strip().lower(), safe="")
+        payload = await self._request_json("POST", f"/api/manager/games/{gid}/check-update", json_body={}, timeout=20.0)
+        return payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    async def reinstall_game(self, game_id: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
+        gid = quote(game_id.strip().lower(), safe="")
+        payload = await self._request_json(
+            "POST",
+            f"/api/manager/games/{gid}/reinstall",
+            json_body=options or {},
+        )
+        return payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    async def list_jobs(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        payload = await self._request_json("GET", "/api/manager/jobs", params={"limit": limit}, timeout=15.0)
+        data = payload.get("data")
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
 
     async def list_catalog(self) -> list[dict[str, Any]]:
         payload = await self._request_json("GET", "/api/manager/catalog")
