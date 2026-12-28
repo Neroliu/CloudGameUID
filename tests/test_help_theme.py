@@ -140,14 +140,97 @@ class HelpThemeTests(unittest.TestCase):
             self.assertEqual(calls[2]["icon_path"], help_mod.THEME_SPECS["蓝紫"].icon_dir)
             self.assertEqual(calls[2]["plugin_info"], {"v0.1.0": (22, 168, 148)})
 
-        # Custom trigger substitution
+        # Verify every icon_name in help.json exists in BOTH theme icon dirs
+        raw_help = help_mod.json.loads(help_mod.HELP_DATA_PATH.read_text(encoding="utf-8"))
+        self.assertNotIn("星穹铁道 · SRA", raw_help)
+        self.assertNotIn("鸣潮 · OK-WW", raw_help)
+        self.assertEqual(list(raw_help.keys()), ["全局总控", "云游戏聚合", "主人运维"])
+        for cag_val in raw_help.values():
+            for item in cag_val["data"]:
+                icon_name = item.get("icon_name")
+                self.assertTrue(icon_name, f"Missing icon_name for {item}")
+                for key in ("红黑", "蓝紫"):
+                    self.assertTrue(
+                        (help_mod.THEME_SPECS[key].icon_dir / f"{icon_name}.png").is_file(),
+                        f"Missing icon {icon_name}.png in theme {key}",
+                    )
+
+        # Custom trigger substitution (global CGTrigger + live per-game triggers)
         cg_cfg.cgconfig.set_value("CGTrigger", "cloud")
-        cg_cfg.cgconfig.set_value("SRATrigger", "star")
-        cg_cfg.cgconfig.set_value("OKWWTrigger", "ww")
         data = help_mod.get_help_data()
-        self.assertEqual(data["全局队列"]["data"][0]["eg"], "cloud队列 / cloud状态")
-        self.assertEqual(data["星穹铁道 · SRA"]["data"][0]["eg"], "star扫码登录[别名]")
-        self.assertEqual(data["鸣潮 · OK-WW"]["data"][0]["eg"], "ww登录[别名] (私聊)")
+        self.assertEqual(data["全局总控"]["data"][0]["eg"], "cloud游戏 / cloud游戏列表")
+        self.assertEqual(data["全局总控"]["data"][1]["eg"], "cloud队列 / cloud状态")
+        self.assertIn("cloud", data["全局总控"]["desc"])
+        self.assertIn("okww/m7a/okef/oknte/bgi/zod", data["云游戏聚合"]["desc"])
+        self.assertEqual(data["云游戏聚合"]["data"][0]["eg"], "<游戏>登录 / 重登[别名]")
+        self.assertEqual(data["主人运维"]["data"][0]["eg"], "cloud更新全部 / cloud更新")
+        self.assertEqual(data["主人运维"]["data"][2]["eg"], "cloud安装 <游戏> [分支]")
+
+        # Live game-trigger override + installed-game filtering
+        with patch.object(
+            help_mod,
+            "_get_live_game_trigger_map",
+            return_value={
+                "okww": "ww",
+                "m7a": "sr",
+                "okef": "ef",
+                "oknte": "nte",
+                "bgi": "gi",
+                "zzz": "zzz",
+            },
+        ):
+            # Only installed games appear in aggregated prefixes & names
+            partial_data = help_mod.get_help_data(
+                icon_dir=help_mod.THEME_SPECS["红黑"].icon_dir,
+                installed_game_ids=("okww", "okef", "zzz"),
+            )
+            self.assertEqual(partial_data["云游戏聚合"]["desc"], "<游戏> = ww/ef/zzz · 鸣潮/终末地/绝区零")
+            self.assertNotIn("sr", partial_data["云游戏聚合"]["desc"])
+            self.assertNotIn("gi", partial_data["云游戏聚合"]["desc"])
+            self.assertTrue(partial_data["全局总控"]["data"][0]["icon"].is_file())
+
+            # Zero installed games shows install hint
+            empty_data = help_mod.get_help_data(installed_game_ids=())
+            self.assertEqual(empty_data["云游戏聚合"]["desc"], "暂未安装云游戏，请主人先发送 cloud安装 <游戏>")
+
+            # Changing installed game set auto-invalidates cache & updates rendered help data
+            with patch.dict("sys.modules", {"gsuid_core.help.draw_new_plugin_help": draw_stub}):
+                asyncio.run(help_mod.get_help(pm=0, installed_game_ids=("okww", "zzz")))
+                self.assertFalse(calls[-1]["enable_cache"])
+                self.assertEqual(calls[-1]["plugin_help"]["云游戏聚合"]["desc"], "<游戏> = ww/zzz · 鸣潮/绝区零")
+                self.assertEqual(len(calls[-1]["cag_bg"]), 3)
+
+                # Same installed set hits cache
+                asyncio.run(help_mod.get_help(pm=0, installed_game_ids=("okww", "zzz")))
+                self.assertTrue(calls[-1]["enable_cache"])
+
+                # Newly installed game busts cache immediately
+                asyncio.run(help_mod.get_help(pm=0, installed_game_ids=("okww", "okef", "zzz")))
+                self.assertFalse(calls[-1]["enable_cache"])
+                self.assertEqual(
+                    calls[-1]["plugin_help"]["云游戏聚合"]["desc"],
+                    "<游戏> = ww/ef/zzz · 鸣潮/终末地/绝区零",
+                )
+
+            # Banner summary text formatting
+            e_all = help_mod._get_live_game_entries(None)
+            self.assertEqual(help_mod._format_banner_installed_text(e_all, installed_known=False), "已支持 6 款云游戏")
+            self.assertEqual(help_mod._format_banner_installed_text((), installed_known=True), "暂未安装云游戏")
+            self.assertEqual(
+                help_mod._format_banner_installed_text(help_mod._get_live_game_entries(("okww",)), installed_known=True),
+                "鸣潮 (ww)",
+            )
+            self.assertEqual(
+                help_mod._format_banner_installed_text(help_mod._get_live_game_entries(("okww", "zzz")), installed_known=True),
+                "鸣潮 · 绝区零",
+            )
+            self.assertEqual(
+                help_mod._format_banner_installed_text(
+                    help_mod._get_live_game_entries(("okww", "okef", "oknte", "zzz")),
+                    installed_known=True,
+                ),
+                "已安装 4 款云游戏",
+            )
 
 
 if __name__ == "__main__":

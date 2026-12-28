@@ -946,10 +946,18 @@ class CGMAdminController:
             if action == "install":
                 data = await client.install_game(gid, opts)
                 self._game_update_cache.clear()
+                with suppress(Exception):
+                    from ..cloudgameuid_help import invalidate_help_cache
+
+                    invalidate_help_cache()
                 return True, f"已创建 {gid} 安装任务", data
             if action == "reinstall":
                 data = await client.reinstall_game(gid, opts)
                 self._game_update_cache.clear()
+                with suppress(Exception):
+                    from ..cloudgameuid_help import invalidate_help_cache
+
+                    invalidate_help_cache()
                 return True, f"已创建 {gid} 重装任务", data
             if action == "update":
                 data = await client.update_game(gid, opts)
@@ -959,6 +967,10 @@ class CGMAdminController:
                 keep_data = bool(opts.get("keep_data", True))
                 data = await client.uninstall_game(gid, keep_data=keep_data)
                 self._game_update_cache.clear()
+                with suppress(Exception):
+                    from ..cloudgameuid_help import invalidate_help_cache
+
+                    invalidate_help_cache()
                 return True, f"已创建 {gid} 卸载任务", data
             if action == "start":
                 data = await client.start_game(gid)

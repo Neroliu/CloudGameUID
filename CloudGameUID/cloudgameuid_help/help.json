@@ -1,17 +1,67 @@
 {
-  "全局队列": {
-    "desc": "多云游戏共享单并发队列，跨游戏排队执行",
+  "全局总控": {
+    "desc": "共享单并发队列与跨游戏指令（前缀 cg / 云游戏）",
     "data": [
+      {
+        "name": "游戏列表",
+        "eg": "cg游戏 / cg游戏列表",
+        "icon_name": "任务列表",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
       {
         "name": "队列状态",
         "eg": "cg队列 / cg状态",
+        "icon_name": "队列状态",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "快捷登录",
+        "eg": "cg登录 <游戏> [别名]",
+        "icon_name": "网页登录",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "任务配置",
+        "eg": "cg任务配置 [游戏]",
+        "icon_name": "任务配置",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "快捷运行",
+        "eg": "cg运行 <游戏> [别名]",
+        "icon_name": "运行每日",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "确认登录",
+        "eg": "cg确认 <4位确认码>",
+        "icon_name": "确认登录",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "重置密码",
+        "eg": "cg重置密码 / 忘记密码",
+        "icon_name": "通用",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
         "name": "取消排队",
-        "eg": "cg取消[序号/#ID]",
+        "eg": "cg取消 [序号/#ID]",
+        "icon_name": "取消排队",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
@@ -19,184 +69,108 @@
       {
         "name": "停止任务",
         "eg": "cg停止 / cg强停",
+        "icon_name": "停止任务",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       }
     ]
   },
-  "星穹铁道 · SRA": {
-    "desc": "扫码登录，每日任务与单任务自动化",
+  "云游戏聚合": {
+    "desc": "<游戏> = okww/m7a/okef/oknte/bgi/zod · 鸣潮/星铁/终末地/异环/原神/绝区零",
     "data": [
       {
-        "name": "扫码登录",
-        "eg": "sra扫码登录[别名]",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "用户列表",
-        "eg": "sra用户列表[全部]",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "切换账号",
-        "eg": "sra切换<序号/别名>",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "解绑账号",
-        "eg": "sra解绑<序号/别名>",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "运行每日",
-        "eg": "sra运行[序号/别名]",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "单任务",
-        "eg": "sra单任务<任务名>",
+        "name": "网页登录",
+        "eg": "<游戏>登录 / 重登[别名]",
+        "icon_name": "网页登录",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
         "name": "任务配置",
-        "eg": "sra任务配置 / sra开启",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "自动每日",
-        "eg": "sra开启/关闭自动每日",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "自动列表",
-        "eg": "sra自动每日列表",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "任务状态",
-        "eg": "sra状态",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "取消停止",
-        "eg": "sra停止 / sra取消排队",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "游戏截图",
-        "eg": "sra截图",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      }
-    ]
-  },
-  "鸣潮 · OK-WW": {
-    "desc": "私聊一次性网页登录，每日任务自动化",
-    "data": [
-      {
-        "name": "网页登录",
-        "eg": "okww登录[别名] (私聊)",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "确认登录",
-        "eg": "okww确认登录",
+        "eg": "<游戏>任务配置 / 配置",
+        "icon_name": "任务配置",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
         "name": "用户列表",
-        "eg": "okww用户列表[全部]",
+        "eg": "<游戏>用户列表[全部]",
+        "icon_name": "用户列表",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
         "name": "切换账号",
-        "eg": "okww切换<序号/别名>",
+        "eg": "<游戏>切换 <序号/别名>",
+        "icon_name": "切换账号",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
         "name": "解绑账号",
-        "eg": "okww解绑<序号/别名>",
+        "eg": "<游戏>解绑 <序号/别名>",
+        "icon_name": "解绑账号",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
         "name": "运行每日",
-        "eg": "okww运行[序号/别名]",
+        "eg": "<游戏>运行[别名]",
+        "icon_name": "运行每日",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
         "name": "单任务",
-        "eg": "okww单任务<任务名>",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "任务列表",
-        "eg": "okww任务列表 / 配置",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "设置任务",
-        "eg": "okww设置任务<任务>",
+        "eg": "<游戏>单任务 <任务名>",
+        "icon_name": "单任务",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
         "name": "自动每日",
-        "eg": "okww开/关自动每日",
+        "eg": "<游戏>开/关自动每日",
+        "icon_name": "自动每日",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
-        "name": "任务状态",
-        "eg": "okww状态 / 停止",
+        "name": "自动列表",
+        "eg": "<游戏>自动每日列表",
+        "icon_name": "自动列表",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "时长偏好",
+        "eg": "<游戏>钱包 / 免费时长",
+        "icon_name": "设置任务",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "状态停止",
+        "eg": "<游戏>状态 / 停止 / 取消",
+        "icon_name": "取消停止",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
         "name": "游戏截图",
-        "eg": "okww截图",
+        "eg": "<游戏>截图",
+        "icon_name": "游戏截图",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
@@ -204,19 +178,45 @@
     ]
   },
   "主人运维": {
-    "desc": "仅 Bot 主人可用，跨游戏队列与后端维护",
+    "desc": "仅 Bot 主人可用，队列维护、日志与安装更新",
     "pm": 1,
     "data": [
       {
-        "name": "强停全部",
-        "eg": "cg强停全部",
+        "name": "更新全部",
+        "eg": "cg更新全部 / cg更新",
+        "icon_name": "连通测试",
         "need_ck": false,
         "need_sk": false,
         "need_admin": true
       },
       {
-        "name": "清空队列",
-        "eg": "cg清空队列",
+        "name": "单项更新",
+        "eg": "cg更新 manager/<游戏>",
+        "icon_name": "浏览维护",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
+      },
+      {
+        "name": "安装游戏",
+        "eg": "cg安装 <游戏> [分支]",
+        "icon_name": "任务列表",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
+      },
+      {
+        "name": "重装游戏",
+        "eg": "cg重装 <游戏> [分支]",
+        "icon_name": "设置任务",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
+      },
+      {
+        "name": "单游运维",
+        "eg": "<游戏>安装 / 重装 / 更新",
+        "icon_name": "任务状态",
         "need_ck": false,
         "need_sk": false,
         "need_admin": true
@@ -224,27 +224,31 @@
       {
         "name": "立即自动每日",
         "eg": "cg立即自动每日",
+        "icon_name": "立即自动每日",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
+      },
+      {
+        "name": "强停全部",
+        "eg": "cg强停全部",
+        "icon_name": "强停全部",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
+      },
+      {
+        "name": "清空队列",
+        "eg": "cg清空队列",
+        "icon_name": "清空队列",
         "need_ck": false,
         "need_sk": false,
         "need_admin": true
       },
       {
         "name": "服务日志",
-        "eg": "sra日志 / okww日志",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": true
-      },
-      {
-        "name": "连通测试",
-        "eg": "sra测试 / okww测试",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": true
-      },
-      {
-        "name": "浏览维护",
-        "eg": "okww重启/关闭浏览器",
+        "eg": "<游戏>日志 [条数]",
+        "icon_name": "服务日志",
         "need_ck": false,
         "need_sk": false,
         "need_admin": true

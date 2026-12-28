@@ -8,6 +8,7 @@ from .get_help import (
     get_help,
     get_help_data,
     get_theme_spec,
+    invalidate_help_cache,
     normalize_help_theme,
 )
 
@@ -19,5 +20,6 @@ __all__ = [
     "get_help",
     "get_help_data",
     "get_theme_spec",
+    "invalidate_help_cache",
     "normalize_help_theme",
 ]

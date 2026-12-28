@@ -1062,6 +1062,10 @@ def _invalidate_game_caches(game_id: str | None = None) -> None:
     cache_map = getattr(_ADMIN_CONTROLLER, "_game_update_cache", None)
     if isinstance(cache_map, dict):
         cache_map.clear()
+    with suppress(Exception):
+        from ..cloudgameuid_help import invalidate_help_cache
+
+        invalidate_help_cache()
 
 
 async def _poll_cgm_job(
