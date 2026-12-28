@@ -5071,6 +5071,305 @@ vm.runInContext(SCRIPT_SRC, sandbox);
             ):
                 self.assertIn(elem_id, admin_html)
 
+    async def test_chat_install_reinstall_and_update_all_commands(self) -> None:
+        """Verify owner-only chat commands: cg安装/重装/更新/更新全部/更新manager and <game>安装/重装/更新."""
+        with tempfile.TemporaryDirectory() as tmp:
+            res_root = Path(tmp) / "CloudGameUID"
+            res_root.mkdir(parents=True, exist_ok=True)
+
+            class _DummySV:
+                def __init__(self, *_a, **_kw):
+                    pass
+
+                def on_regex(self, *_a, **_kw):
+                    def deco(fn):
+                        return fn
+                    return deco
+
+            class _DummyField:
+                def __init__(self, title="", desc="", data=None, **kw):
+                    self.title = title
+                    self.desc = desc
+                    self.data = data
+                    self.options = kw.get("options") or []
+
+            class _DummyStringConfig:
+                def __init__(self, _name, _path, defaults):
+                    self._vals = {k: _DummyField(data=v.data) for k, v in defaults.items()}
+
+                def get_config(self, key: str):
+                    return self._vals[key]
+
+                def set_config(self, key: str, value: Any) -> None:
+                    self._vals[key].data = value
+
+            class _FakeBot:
+                def __init__(self) -> None:
+                    self.messages: list[str] = []
+
+                async def send(self, msg: Any) -> None:
+                    self.messages.append(str(msg))
+
+            class _FakeEvent:
+                def __init__(self, *, user_id: str = "10001", user_pm: int = 1, raw_text: str = "") -> None:
+                    self.user_id = user_id
+                    self.user_pm = user_pm
+                    self.raw_text = raw_text
+                    self.user_type = "direct"
+                    self.group_id = None
+                    self.bot_id = "onebot"
+
+            stubs = {
+                "httpx": _httpx_stub(),
+                "gsuid_core.aps": stub_module("gsuid_core.aps", scheduler=object()),
+                "gsuid_core.bot": stub_module("gsuid_core.bot", Bot=object),
+                "gsuid_core.models": stub_module("gsuid_core.models", Event=object),
+                "gsuid_core.subscribe": stub_module("gsuid_core.subscribe", Subscribe=object, gs_subscribe=object()),
+                "gsuid_core.sv": stub_module("gsuid_core.sv", SV=_DummySV),
+                "gsuid_core.data_store": stub_module("gsuid_core.data_store", get_res_path=lambda _p: res_root),
+                "gsuid_core.utils.plugins_config.models": stub_module(
+                    "gsuid_core.utils.plugins_config.models",
+                    GSC=object,
+                    GsBoolConfig=_DummyField,
+                    GsDivider=_DummyField,
+                    GsFloatConfig=_DummyField,
+                    GsIntConfig=_DummyField,
+                    GsListStrConfig=_DummyField,
+                    GsStrConfig=_DummyField,
+                    GsTimeRConfig=_DummyField,
+                ),
+                "gsuid_core.utils.plugins_config.gs_config": stub_module(
+                    "gsuid_core.utils.plugins_config.gs_config",
+                    StringConfig=_DummyStringConfig,
+                ),
+            }
+            loaded = load_modules(
+                [
+                    "CloudGameUID/utils/resource/RESOURCE_PATH.py",
+                    "CloudGameUID/utils/sender.py",
+                    "CloudGameUID/cloudgameuid_config/config_default.py",
+                    "CloudGameUID/cloudgameuid_config/cg_config.py",
+                    "CloudGameUID/cloudgameuid_manager/schedules.py",
+                    "CloudGameUID/cloudgameuid_manager/bindings.py",
+                    "CloudGameUID/cloudgameuid_manager/client.py",
+                    "CloudGameUID/cloudgameuid_manager/pins.py",
+                    "CloudGameUID/cloudgameuid_manager/user_web.py",
+                    "CloudGameUID/cloudgameuid_manager/session.py",
+                    "CloudGameUID/cloudgameuid_manager/admin_api.py",
+                    "CloudGameUID/cloudgameuid_manager/__init__.py",
+                    "CloudGameUID/cloudgameuid_core/registry.py",
+                    "CloudGameUID/cloudgameuid_core/coordinator.py",
+                    "CloudGameUID/cloudgameuid_core/__init__.py",
+                ],
+                stubs,
+            )
+
+            cg_cfg = loaded["CloudGameUID/cloudgameuid_config/cg_config.py"]
+            core_mod = loaded["CloudGameUID/cloudgameuid_core/__init__.py"]
+            mgr_mod = loaded["CloudGameUID/cloudgameuid_manager/__init__.py"]
+            client_mod = loaded["CloudGameUID/cloudgameuid_manager/client.py"]
+            cg_cfg.cgconfig.set_config("CGMServerUrl", "http://127.0.0.1:15080")
+
+            # 1. Command parsing tests (global `cg` and per-game triggers)
+            self.assertEqual(core_mod.parse_cg_command("cg安装 okww", "cg"), (True, "install", "okww"))
+            self.assertEqual(core_mod.parse_cg_command("cg安装zod main", "cg"), (True, "install", "zod main"))
+            self.assertEqual(core_mod.parse_cg_command("cg重装 鸣潮 dev", "cg"), (True, "reinstall", "鸣潮 dev"))
+            self.assertEqual(core_mod.parse_cg_command("cg更新全部", "cg"), (True, "update_all", ""))
+            self.assertEqual(core_mod.parse_cg_command("cg更新 全部", "cg"), (True, "update", "全部"))
+            self.assertEqual(core_mod.parse_cg_command("cg更新", "cg"), (True, "update", ""))
+            self.assertEqual(core_mod.parse_cg_command("cg更新 manager", "cg"), (True, "update", "manager"))
+            self.assertEqual(core_mod.parse_cg_command("cg更新okef", "cg"), (True, "update", "okef"))
+            self.assertEqual(core_mod.parse_cg_command("云游戏更新全部", "cg"), (True, "update_all", ""))
+            self.assertEqual(mgr_mod.parse_game_command("okww安装 main", "okww"), (True, "install", "main"))
+            self.assertEqual(mgr_mod.parse_game_command("zod重装", "zod"), (True, "reinstall", ""))
+            self.assertEqual(mgr_mod.parse_game_command("zod更新", "zod"), (True, "update", ""))
+
+            # 2. Fake CloudGameManager backend state
+            state: dict[str, Any] = {
+                "mgr_update_available": True,
+                "mgr_unsupported": False,
+                "mgr_sha": "1111111",
+                "mgr_remote_sha": "2222222",
+                "health_failures": 1,
+                "games": {
+                    "okww": {"installed": True, "sha": "aaaa111", "remote_sha": "aaaa111", "update_available": False},
+                    "okef": {"installed": True, "sha": "bbbb111", "remote_sha": "bbbb222", "update_available": True},
+                    "zzz": {"installed": False, "sha": "", "remote_sha": "cccc333", "update_available": False},
+                },
+                "jobs": {},
+                "install_calls": [],
+                "update_calls": [],
+                "mgr_apply_calls": 0,
+            }
+
+            def handler(method: str, path: str, body: Any, params: dict, headers: dict):
+                _ = params, headers
+                if path == "/api/health":
+                    if state["health_failures"] > 0:
+                        state["health_failures"] -= 1
+                        raise _FakeHTTPError("restarting")
+                    return _FakeResponse(200, {"success": True, "data": {"status": "ok", "version": "1.6.0"}})
+                if path == "/api/manager/update/check" and method == "POST":
+                    if state["mgr_unsupported"]:
+                        return _FakeResponse(404, {"success": False, "message": "Not Found"})
+                    return _FakeResponse(
+                        200,
+                        {
+                            "success": True,
+                            "data": {
+                                "current_version": "1.5.0",
+                                "current_sha": state["mgr_sha"],
+                                "remote_sha": state["mgr_remote_sha"],
+                                "update_available": state["mgr_update_available"],
+                            },
+                        },
+                    )
+                if path == "/api/manager/update/status" and method == "GET":
+                    return _FakeResponse(
+                        200,
+                        {"success": True, "data": {"current_sha": state["mgr_sha"], "current_version": "1.6.0"}},
+                    )
+                if path == "/api/manager/update/apply" and method == "POST":
+                    state["mgr_apply_calls"] += 1
+                    state["mgr_sha"] = state["mgr_remote_sha"]
+                    state["mgr_update_available"] = False
+                    jid = f"mgr-job-{state['mgr_apply_calls']}"
+                    state["jobs"][jid] = {"job_id": jid, "status": "succeeded"}
+                    return _FakeResponse(200, {"success": True, "data": {"job_id": jid, "status": "running"}})
+                if path == "/api/manager/catalog" and method == "GET":
+                    items = []
+                    for gid, ginfo in state["games"].items():
+                        items.append(
+                            {
+                                "spec": {"id": gid, "game_name": gid},
+                                "installed": ginfo["installed"],
+                                "instance": {"game_id": gid, "commit_sha": ginfo["sha"]} if ginfo["installed"] else None,
+                            }
+                        )
+                    return _FakeResponse(200, {"success": True, "data": items})
+                if path.startswith("/api/manager/games/"):
+                    rest_parts = path[len("/api/manager/games/") :].split("/")
+                    gid = rest_parts[0]
+                    sub = rest_parts[1] if len(rest_parts) > 1 else ""
+                    ginfo = state["games"][gid]
+                    if sub == "" and method == "GET":
+                        return _FakeResponse(
+                            200,
+                            {
+                                "success": True,
+                                "data": {
+                                    "spec": {"id": gid},
+                                    "installed": ginfo["installed"],
+                                    "instance": {"game_id": gid, "commit_sha": ginfo["sha"]} if ginfo["installed"] else None,
+                                },
+                            },
+                        )
+                    if sub == "check-update":
+                        return _FakeResponse(
+                            200,
+                            {
+                                "success": True,
+                                "data": {
+                                    "game_id": gid,
+                                    "installed": ginfo["installed"],
+                                    "checkable": ginfo["installed"],
+                                    "current_sha": ginfo["sha"],
+                                    "remote_sha": ginfo["remote_sha"],
+                                    "update_available": ginfo["update_available"],
+                                },
+                            },
+                        )
+                    if sub in ("install", "reinstall") and method == "POST":
+                        state["install_calls"].append((gid, sub, dict(body or {})))
+                        ginfo["installed"] = True
+                        ginfo["sha"] = ginfo["remote_sha"] or "dddd444"
+                        ginfo["update_available"] = False
+                        jid = f"{sub}-{gid}"
+                        state["jobs"][jid] = {"job_id": jid, "status": "succeeded"}
+                        return _FakeResponse(200, {"success": True, "data": {"job_id": jid, "status": "pending"}})
+                    if sub == "update" and method == "POST":
+                        state["update_calls"].append(gid)
+                        ginfo["sha"] = ginfo["remote_sha"]
+                        ginfo["update_available"] = False
+                        jid = f"update-{gid}"
+                        state["jobs"][jid] = {"job_id": jid, "status": "succeeded"}
+                        return _FakeResponse(200, {"success": True, "data": {"job_id": jid, "status": "pending"}})
+                if path.startswith("/api/manager/jobs/") and method == "GET":
+                    jid = path[len("/api/manager/jobs/") :]
+                    return _FakeResponse(200, {"success": True, "data": state["jobs"][jid]})
+                return _FakeResponse(404, {"success": False, "message": f"unexpected {method} {path}"})
+
+            fake_client = client_mod.CloudGameManagerClient("http://127.0.0.1:15080", http_client=_FakeAsyncClient(handler))
+            mgr_mod._build_client = lambda: fake_client
+
+            # Fast polling for unit tests
+            orig_poll = mgr_mod._poll_cgm_job
+            orig_wait = mgr_mod._wait_manager_reconnect
+
+            async def _fast_poll(client, job_id, **kw):
+                kw["poll_interval"] = 0.01
+                return await orig_poll(client, job_id, **kw)
+
+            async def _fast_wait(client, **kw):
+                kw["initial_delay"] = 0.0
+                kw["poll_interval"] = 0.01
+                return await orig_wait(client, **kw)
+
+            mgr_mod._poll_cgm_job = _fast_poll
+            mgr_mod._wait_manager_reconnect = _fast_wait
+
+            # 3. Non-owner rejected for install & update commands
+            bot_denied = _FakeBot()
+            await mgr_mod.handle_cg_unified_action(bot_denied, _FakeEvent(user_pm=6), "install", "zzz", "cg")
+            await mgr_mod.handle_cg_unified_action(bot_denied, _FakeEvent(user_pm=6), "update_all", "", "cg")
+            await mgr_mod.handle_game_command(bot_denied, _FakeEvent(user_pm=6), "okww", "update", "")
+            self.assertEqual(len(bot_denied.messages), 3)
+            for msg in bot_denied.messages:
+                self.assertIn("仅 Bot 主人", msg)
+
+            # 4. `cg更新全部`: updates Manager (waits reconnect), skips up-to-date okww, updates okef, skips uninstalled zzz
+            bot_all = _FakeBot()
+            await mgr_mod.handle_cg_unified_action(bot_all, _FakeEvent(user_pm=1), "update_all", "", "cg")
+            final_all = bot_all.messages[-1]
+            self.assertIn("全部更新完成（已更新 2 项 / 已最新 1 项 / 失败 0 项）", final_all)
+            self.assertIn("CloudGameManager：更新成功并已重启恢复（1111111 → 2222222）", final_all)
+            self.assertIn("鸣潮 (OK-WW)：已是最新版本（aaaa111）", final_all)
+            self.assertIn("明日方舟：终末地 (OK-EF)：更新成功（bbbb111 → bbbb222）", final_all)
+            self.assertNotIn("绝区零", final_all)
+            self.assertEqual(state["mgr_apply_calls"], 1)
+            self.assertEqual(state["update_calls"], ["okef"])
+
+            # 5. `cg安装 zod main`: installs zzz on branch `main`; second `cg安装 zod` reports already installed
+            bot_inst = _FakeBot()
+            await mgr_mod.handle_cg_unified_action(bot_inst, _FakeEvent(user_pm=1), "install", "zod main", "cg")
+            self.assertIn("安装完成（commit cccc333）", bot_inst.messages[-1])
+            self.assertEqual(state["install_calls"][-1], ("zzz", "install", {"branch": "main"}))
+
+            bot_inst2 = _FakeBot()
+            await mgr_mod.handle_cg_unified_action(bot_inst2, _FakeEvent(user_pm=1), "install", "zod", "cg")
+            self.assertIn("已安装，无需重复安装", bot_inst2.messages[-1])
+
+            # 6. Per-game `zod重装` & `okww更新`
+            bot_reinst = _FakeBot()
+            await mgr_mod.handle_game_command(bot_reinst, _FakeEvent(user_pm=1), "zzz", "reinstall", "dev")
+            self.assertIn("重装完成", bot_reinst.messages[-1])
+            self.assertEqual(state["install_calls"][-1], ("zzz", "reinstall", {"branch": "dev"}))
+
+            state["games"]["okww"]["remote_sha"] = "aaaa999"
+            state["games"]["okww"]["update_available"] = True
+            bot_single_upd = _FakeBot()
+            await mgr_mod.handle_game_command(bot_single_upd, _FakeEvent(user_pm=1), "okww", "update", "")
+            self.assertIn("更新成功（aaaa111 → aaaa999）", bot_single_upd.messages[-1])
+
+            # 7. `cg更新全部` still updates installed games even when Manager self-update is unsupported (404)
+            state["mgr_unsupported"] = True
+            state["games"]["okef"]["remote_sha"] = "bbbb333"
+            state["games"]["okef"]["update_available"] = True
+            bot_fallback = _FakeBot()
+            await mgr_mod.handle_cg_unified_action(bot_fallback, _FakeEvent(user_pm=1), "update", "全部", "cg")
+            self.assertIn("当前服务端不支持远程自更新", bot_fallback.messages[-1])
+            self.assertIn("明日方舟：终末地 (OK-EF)：更新成功（bbbb222 → bbbb333）", bot_fallback.messages[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

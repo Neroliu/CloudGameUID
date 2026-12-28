@@ -73,6 +73,12 @@ _PIN_STORE = CGMUserPinStore(CGM_PINS_PATH)
 
 _AUTO_DAILY_SUB_PREFIX = "[云游戏CGM自动每日]"
 _GAME_DAILY_LOCKS: dict[str, asyncio.Lock] = {}
+_MAINTENANCE_LOCK = asyncio.Lock()
+
+_MANAGER_UPDATE_TOKENS: frozenset[str] = frozenset(
+    {"manager", "cgm", "cloudgamemanager", "cloudgame-manager", "管理器", "服务端", "后端", "本体"}
+)
+_UPDATE_ALL_TOKENS: frozenset[str] = frozenset({"", "all", "全部", "所有", "*"})
 
 
 def _build_client() -> CloudGameManagerClient:
@@ -339,6 +345,13 @@ _GAME_USER_SUBCOMMANDS: dict[str, str] = {
 _GAME_ADMIN_SUBCOMMANDS: dict[str, str] = {
     "立即自动每日": "auto_daily_now",
     "执行自动每日": "auto_daily_now",
+    "重新安装": "reinstall",
+    "重装": "reinstall",
+    "reinstall": "reinstall",
+    "安装": "install",
+    "install": "install",
+    "更新": "update",
+    "update": "update",
     "日志": "logs",
     "logs": "logs",
 }
@@ -417,7 +430,7 @@ def _format_game_help(game_id: str) -> str:
             f"• {cmd}钱包时长[别名] / {cmd}免费时长[别名]：切换优先使用钱包/付费时长或免费时长",
             f"• {cmd}状态 / {cmd}停止 / {cmd}取消排队 / {cmd}截图：查看队列、停止或查看实时画面",
             f"• {cmd}重置密码 / cg重置密码：无需验证直接重置你的 4 位网页安全密码",
-            f"• [仅主人] {cmd}立即自动每日 / {cmd}日志[条数]：手动触发自动每日或查看日志",
+            f"• [仅主人] {cmd}立即自动每日 / {cmd}安装[分支] / {cmd}重装[分支] / {cmd}更新 / {cmd}日志[条数]：运维管理",
         ]
     )
 
@@ -1016,6 +1029,362 @@ async def handle_game_command(bot: Bot, ev: Event, game_id: str, action: str, re
             await bot.send(f"❌ 获取日志失败：{exc.message}")
         return
 
+    if action in ("install", "reinstall", "update"):
+        if not is_bot_owner(user_pm):
+            await bot.send("❌ 仅 Bot 主人可执行云游戏安装与更新操作。")
+            return
+        if _MAINTENANCE_LOCK.locked():
+            await bot.send("⏳ 当前已有安装或更新任务正在执行，请等待本次完成后再试。")
+            return
+        async with _MAINTENANCE_LOCK:
+            if action in ("install", "reinstall"):
+                branch = rest.strip().split()[0] if rest.strip() else ""
+                reply = await _run_game_install_or_reinstall(
+                    client,
+                    gid,
+                    reinstall=(action == "reinstall"),
+                    branch=branch,
+                    send=bot.send,
+                )
+                await bot.send(reply)
+            else:
+                await bot.send(f"🔄 正在更新 [{sched.display_name}]，请稍候...")
+                _, line = await _run_single_game_update(client, gid, check_first=False)
+                await bot.send(line)
+        return
+
+
+# ── Manager / Game Install & Update Helpers ──
+
+
+def _invalidate_game_caches(game_id: str | None = None) -> None:
+    _SCHEMA_CACHE.clear(game_id)
+    cache_map = getattr(_ADMIN_CONTROLLER, "_game_update_cache", None)
+    if isinstance(cache_map, dict):
+        cache_map.clear()
+
+
+async def _poll_cgm_job(
+    client: CloudGameManagerClient,
+    job_id: str,
+    *,
+    poll_interval: float = 2.0,
+    timeout_sec: float = 1800.0,
+    stop_on_disconnect: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Poll a CloudGameManager async job until terminal state, disconnect, or timeout."""
+    if not job_id:
+        return "failed", {"error": "未返回有效任务 ID"}
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(5.0, float(timeout_sec))
+    consecutive_errors = 0
+    last_job: dict[str, Any] = {}
+    while True:
+        try:
+            job = await client.get_job(job_id)
+            consecutive_errors = 0
+            if isinstance(job, dict):
+                last_job = job
+                status = str(job.get("status") or "").strip().lower()
+                if status in {"succeeded", "failed", "cancelled"}:
+                    return status, job
+        except CGMClientError as exc:
+            if stop_on_disconnect and exc.status_code == 0:
+                return "disconnected", last_job
+            consecutive_errors += 1
+            if consecutive_errors >= 5:
+                return "failed", {"error": exc.message}
+        if loop.time() >= deadline:
+            return "timeout", last_job
+        await asyncio.sleep(max(0.01, float(poll_interval)))
+
+
+async def _wait_manager_reconnect(
+    client: CloudGameManagerClient,
+    *,
+    initial_delay: float = 2.5,
+    poll_interval: float = 2.0,
+    timeout_sec: float = 90.0,
+) -> tuple[bool, dict[str, Any]]:
+    """Wait for CloudGameManager to finish restarting and respond to /api/health."""
+    if initial_delay > 0:
+        await asyncio.sleep(initial_delay)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(2.0, float(timeout_sec))
+    while True:
+        try:
+            health = await client.health()
+            if isinstance(health, dict) and health.get("status") in {"ok", "healthy", True, None}:
+                return True, health
+        except CGMClientError:
+            pass
+        if loop.time() >= deadline:
+            return False, {}
+        await asyncio.sleep(max(0.01, float(poll_interval)))
+
+
+async def _run_manager_update(
+    client: CloudGameManagerClient,
+    *,
+    send: Any = None,
+    poll_interval: float = 2.0,
+    restart_wait: float = 2.5,
+    reconnect_timeout: float = 90.0,
+) -> tuple[str, str]:
+    """Check and apply CloudGameManager self-update; returns (outcome, summary_line)."""
+    try:
+        info = await client.check_manager_update()
+    except CGMClientError as exc:
+        if exc.status_code in {404, 405, 501}:
+            return "unsupported", "⏭️ CloudGameManager：当前服务端不支持远程自更新"
+        return "failed", f"❌ CloudGameManager：检查更新失败（{exc.message}）"
+
+    cur_sha = str(info.get("current_sha") or "").strip()[:7]
+    rem_sha = str(info.get("remote_sha") or "").strip()[:7]
+    cur_ver = str(info.get("current_version") or "").strip()
+    if not info.get("update_available"):
+        ver_text = cur_sha or cur_ver or "latest"
+        return "up_to_date", f"✅ CloudGameManager：已是最新版本（{ver_text}）"
+
+    if send is not None:
+        with suppress(Exception):
+            await send(
+                f"🔄 发现 CloudGameManager 新版本（{cur_sha or cur_ver or '?'} → {rem_sha or '?'}），"
+                f"正在执行自更新并等待重启恢复..."
+            )
+
+    try:
+        job = await client.apply_manager_update(restart=True, force=False, update_webui=True)
+    except CGMClientError as exc:
+        return "failed", f"❌ CloudGameManager：触发自更新失败（{exc.message}）"
+
+    job_id = str(job.get("job_id") or "").strip()
+    if job_id:
+        status, final_job = await _poll_cgm_job(
+            client,
+            job_id,
+            poll_interval=poll_interval,
+            timeout_sec=600.0,
+            stop_on_disconnect=True,
+        )
+        if status == "failed":
+            err = str(final_job.get("error") or "未知错误").strip()
+            return "failed", f"❌ CloudGameManager：自更新失败（{err}）"
+        if status == "timeout":
+            return "failed", "❌ CloudGameManager：等待自更新任务超时"
+
+    reconnected, health = await _wait_manager_reconnect(
+        client,
+        initial_delay=restart_wait,
+        poll_interval=poll_interval,
+        timeout_sec=reconnect_timeout,
+    )
+    if not reconnected:
+        return (
+            "restarting",
+            "⚠️ CloudGameManager：自更新已触发但等待重启恢复超时，请稍后发送 cg游戏 确认状态",
+        )
+
+    new_sha = ""
+    with suppress(CGMClientError):
+        post_info = await client.get_manager_update_status()
+        new_sha = str(post_info.get("current_sha") or "").strip()[:7]
+    new_ver = str(health.get("version") or "").strip()
+    target_label = new_sha or rem_sha or new_ver or "latest"
+    if cur_sha and target_label and cur_sha != target_label:
+        return "updated", f"✅ CloudGameManager：更新成功并已重启恢复（{cur_sha} → {target_label}）"
+    return "updated", f"✅ CloudGameManager：更新成功并已重启恢复（{target_label}）"
+
+
+async def _run_game_install_or_reinstall(
+    client: CloudGameManagerClient,
+    game_id: str,
+    *,
+    reinstall: bool = False,
+    branch: str = "",
+    send: Any = None,
+    poll_interval: float = 2.0,
+) -> str:
+    gid = game_id.strip().lower()
+    sched = _SCHEDULE_STORE.get(gid)
+    action_zh = "重装" if reinstall else "安装"
+
+    if not reinstall:
+        try:
+            info = await client.get_game(gid)
+            if info.get("installed"):
+                return (
+                    f"ℹ️ [{sched.display_name}] 已安装，无需重复安装。\n"
+                    f"如需更新请发送：{sched.trigger}更新 或 cg更新 {gid}；"
+                    f"如需强制重装请发送：{sched.trigger}重装 或 cg重装 {gid}。"
+                )
+        except CGMClientError:
+            pass
+
+    options: dict[str, Any] = {}
+    if branch.strip():
+        options["branch"] = branch.strip()
+
+    try:
+        job = (
+            await client.reinstall_game(gid, options)
+            if reinstall
+            else await client.install_game(gid, options)
+        )
+    except CGMClientError as exc:
+        return f"❌ {action_zh} [{sched.display_name}] 失败：{exc.message}"
+
+    job_id = str(job.get("job_id") or "").strip()
+    branch_note = f"（分支 {branch.strip()}）" if branch.strip() else ""
+    if send is not None:
+        with suppress(Exception):
+            await send(
+                f"📦 已开始{action_zh} [{sched.display_name}]{branch_note}"
+                f"{f'（任务 {job_id}）' if job_id else ''}，完成后将通知你..."
+            )
+
+    status, final_job = await _poll_cgm_job(
+        client,
+        job_id,
+        poll_interval=poll_interval,
+        timeout_sec=1800.0,
+    )
+    _invalidate_game_caches(gid)
+    if status != "succeeded":
+        err = str(final_job.get("error") or ("任务超时" if status == "timeout" else "未知错误")).strip()
+        return f"❌ [{sched.display_name}] {action_zh}失败：{err}"
+
+    sha = ""
+    with suppress(CGMClientError):
+        post_info = await client.get_game(gid)
+        inst = post_info.get("instance") if isinstance(post_info.get("instance"), dict) else {}
+        sha = str(inst.get("commit_sha") or "").strip()[:7]
+    sha_note = f"（commit {sha}）" if sha else ""
+    return f"✅ [{sched.display_name}] {action_zh}完成{sha_note}。"
+
+
+async def _run_single_game_update(
+    client: CloudGameManagerClient,
+    game_id: str,
+    *,
+    check_first: bool = False,
+    poll_interval: float = 2.0,
+) -> tuple[str, str]:
+    """Update a single installed game; returns (outcome, summary_line)."""
+    gid = game_id.strip().lower()
+    sched = _SCHEDULE_STORE.get(gid)
+
+    old_sha = ""
+    try:
+        info = await client.get_game(gid)
+        if not info.get("installed"):
+            return (
+                "skipped",
+                f"⚠️ {sched.display_name}：尚未安装（请先发送 cg安装 {gid} 或 {sched.trigger}安装）",
+            )
+        inst = info.get("instance") if isinstance(info.get("instance"), dict) else {}
+        old_sha = str(inst.get("commit_sha") or "").strip()[:7]
+    except CGMClientError as exc:
+        return "failed", f"❌ {sched.display_name}：读取游戏信息失败（{exc.message}）"
+
+    if check_first:
+        with suppress(CGMClientError):
+            chk = await client.check_game_update(gid)
+            if chk.get("checkable") is True and chk.get("update_available") is False:
+                cur_sha = old_sha or str(chk.get("current_sha") or "").strip()[:7] or "latest"
+                return "up_to_date", f"✅ {sched.display_name}：已是最新版本（{cur_sha}）"
+
+    try:
+        job = await client.update_game(gid, {})
+    except CGMClientError as exc:
+        return "failed", f"❌ {sched.display_name}：触发更新失败（{exc.message}）"
+
+    job_id = str(job.get("job_id") or "").strip()
+    status, final_job = await _poll_cgm_job(
+        client,
+        job_id,
+        poll_interval=poll_interval,
+        timeout_sec=1800.0,
+    )
+    _invalidate_game_caches(gid)
+    if status != "succeeded":
+        err = str(final_job.get("error") or ("任务超时" if status == "timeout" else "未知错误")).strip()
+        return "failed", f"❌ {sched.display_name}：更新失败（{err}）"
+
+    new_sha = ""
+    with suppress(CGMClientError):
+        post_info = await client.get_game(gid)
+        inst = post_info.get("instance") if isinstance(post_info.get("instance"), dict) else {}
+        new_sha = str(inst.get("commit_sha") or "").strip()[:7]
+    if old_sha and new_sha and old_sha != new_sha:
+        return "updated", f"✅ {sched.display_name}：更新成功（{old_sha} → {new_sha}）"
+    return "updated", f"✅ {sched.display_name}：更新完成（{new_sha or old_sha or 'latest'}）"
+
+
+async def _run_update_all(
+    client: CloudGameManagerClient,
+    *,
+    send: Any = None,
+    poll_interval: float = 2.0,
+    restart_wait: float = 2.5,
+    reconnect_timeout: float = 90.0,
+) -> str:
+    """Attempt to update CloudGameManager first, then all installed games."""
+    if send is not None:
+        with suppress(Exception):
+            await send("🔄 开始检查并更新 CloudGameManager 与全部已安装云游戏，请稍候...")
+
+    results: list[tuple[str, str]] = []
+
+    mgr_outcome, mgr_line = await _run_manager_update(
+        client,
+        send=send,
+        poll_interval=poll_interval,
+        restart_wait=restart_wait,
+        reconnect_timeout=reconnect_timeout,
+    )
+    results.append((mgr_outcome, mgr_line))
+    if mgr_outcome == "restarting":
+        return "\n".join(
+            [
+                "⚠️ 全部更新中断（CloudGameManager 重启恢复超时，暂未继续更新游戏）：",
+                f"• {mgr_line}",
+            ]
+        )
+
+    try:
+        catalog = await client.list_catalog()
+    except CGMClientError as exc:
+        results.append(("failed", f"❌ 获取已安装游戏列表失败（{exc.message}）"))
+        catalog = []
+
+    installed_ids: list[str] = []
+    for item in catalog:
+        if not isinstance(item, dict) or not item.get("installed"):
+            continue
+        spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+        gid = str(spec.get("id") or "").strip().lower()
+        if gid:
+            installed_ids.append(gid)
+
+    if not installed_ids and catalog:
+        results.append(("skipped", "ℹ️ 当前尚未安装任何云游戏"))
+    else:
+        for gid in installed_ids:
+            outcome, line = await _run_single_game_update(
+                client,
+                gid,
+                check_first=True,
+                poll_interval=poll_interval,
+            )
+            results.append((outcome, line))
+
+    updated_cnt = sum(1 for o, _ in results if o == "updated")
+    latest_cnt = sum(1 for o, _ in results if o == "up_to_date")
+    failed_cnt = sum(1 for o, _ in results if o == "failed")
+    header = f"📦 全部更新完成（已更新 {updated_cnt} 项 / 已最新 {latest_cnt} 项 / 失败 {failed_cnt} 项）："
+    return "\n".join([header, *(f"• {line}" for _, line in results)])
+
 
 # ── Unified `cg` Command Integration Helpers ──
 
@@ -1134,6 +1503,70 @@ async def handle_cg_unified_action(bot: Bot, ev: Event, action: str, rest: str, 
             return True
         lines = await run_scheduled_auto_daily_all()
         await bot.send("\n".join(["🌅 已触发 CloudGameManager 全部启用游戏的自动每日入队：", *lines]))
+        return True
+
+    if action in ("install", "reinstall"):
+        if not is_bot_owner(user_pm):
+            await bot.send("❌ 仅 Bot 主人可执行云游戏安装操作。")
+            return True
+        parts = rest.strip().split(maxsplit=1)
+        if not parts or not parts[0]:
+            verb = "重装" if action == "reinstall" else "安装"
+            await bot.send(
+                f"用法：{cmd}{verb} <游戏名> [分支]\n"
+                f"可选游戏：okww(鸣潮) / m7a(星铁) / okef(终末地) / oknte(异环) / bgi(原神) / zod(绝区零)"
+            )
+            return True
+        gid = _SCHEDULE_STORE.resolve_game_id(parts[0])
+        if not gid:
+            await bot.send(
+                f"❌ 未识别的游戏「{parts[0]}」，支持：okww(鸣潮) / m7a(星铁) / okef(终末地) / oknte(异环) / bgi(原神) / zod(绝区零)。"
+            )
+            return True
+        if _MAINTENANCE_LOCK.locked():
+            await bot.send("⏳ 当前已有安装或更新任务正在执行，请等待本次完成后再试。")
+            return True
+        branch = parts[1].strip().split()[0] if len(parts) > 1 and parts[1].strip() else ""
+        async with _MAINTENANCE_LOCK:
+            reply = await _run_game_install_or_reinstall(
+                client,
+                gid,
+                reinstall=(action == "reinstall"),
+                branch=branch,
+                send=bot.send,
+            )
+            await bot.send(reply)
+        return True
+
+    if action in ("update", "update_all"):
+        if not is_bot_owner(user_pm):
+            await bot.send("❌ 仅 Bot 主人可执行更新操作。")
+            return True
+        target_raw = "" if action == "update_all" else rest.strip()
+        target_key = target_raw.lower()
+        if _MAINTENANCE_LOCK.locked():
+            await bot.send("⏳ 当前已有安装或更新任务正在执行，请等待本次完成后再试。")
+            return True
+        async with _MAINTENANCE_LOCK:
+            if target_key in _UPDATE_ALL_TOKENS:
+                summary = await _run_update_all(client, send=bot.send)
+                await bot.send(summary)
+                return True
+            if target_key in _MANAGER_UPDATE_TOKENS:
+                _, line = await _run_manager_update(client, send=bot.send)
+                await bot.send(line)
+                return True
+            gid = _SCHEDULE_STORE.resolve_game_id(target_raw)
+            if not gid:
+                await bot.send(
+                    f"❌ 未识别的更新目标「{target_raw}」。\n"
+                    f"用法：{cmd}更新全部 / {cmd}更新 manager / {cmd}更新 <游戏名(okww/m7a/okef/oknte/bgi/zod)>"
+                )
+                return True
+            sched = _SCHEDULE_STORE.get(gid)
+            await bot.send(f"🔄 正在更新 [{sched.display_name}]，请稍候...")
+            _, line = await _run_single_game_update(client, gid, check_first=False)
+            await bot.send(line)
         return True
 
     return False

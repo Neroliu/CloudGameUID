@@ -65,6 +65,17 @@ _CG_ADMIN_ALIASES: dict[str, str] = {
     "立即自动每日": "auto_daily_now",
     "全部自动每日": "auto_daily_now",
     "执行自动每日": "auto_daily_now",
+    "更新全部": "update_all",
+    "全部更新": "update_all",
+    "updateall": "update_all",
+    "更新": "update",
+    "update": "update",
+    "重新安装": "reinstall",
+    "重装": "reinstall",
+    "reinstall": "reinstall",
+    "安装游戏": "install",
+    "安装": "install",
+    "install": "install",
 }
 
 _CG_SUBCOMMAND_ALIASES: dict[str, str] = {
@@ -133,6 +144,8 @@ def _format_cg_help(cmd: str) -> str:
         f"• {cmd}取消[序号/#ID]：取消自己（或主人指定）的排队任务",
         f"• {cmd}停止 / {cmd}强停：停止当前任务（Bot 主人可跨游戏强制中断任意任务）",
         f"• [仅主人] {cmd}清空队列 / {cmd}强停全部 / {cmd}立即自动每日：全局队列与定时控制",
+        f"• [仅主人] {cmd}安装 <游戏> [分支] / {cmd}重装 <游戏> [分支]：安装或重装云游戏",
+        f"• [仅主人] {cmd}更新 [全部|manager|游戏] / {cmd}更新全部：更新 Manager 与已安装云游戏",
         "",
         "📦 CloudGameManager 支持快捷指令（默认触发词，可在管理控制台修改）：",
         "• okww（鸣潮） / m7a（星穹铁道） / okef（终末地） / oknte（异环） / bgi（原神 BetterGI） / zod（绝区零 OneDragon）",
@@ -218,6 +231,13 @@ async def handle_cg_command(bot: Bot, ev: Event, action: str, rest: str) -> None
             stop_active=True,
         )
         await bot.send(msg)
+        return
+
+    if action in {"install", "reinstall", "update", "update_all"}:
+        if not is_bot_owner(user_pm):
+            await bot.send("❌ 仅 Bot 主人可执行云游戏安装与更新操作。")
+            return
+        await bot.send("ℹ️ 尚未配置 CloudGameManager（CGMServerUrl），无法执行安装/更新操作。")
         return
 
     if action == "auto_daily_now":
