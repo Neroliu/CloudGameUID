@@ -388,6 +388,7 @@
     "logRetention": "Log Retention (days, 0=keep forever)",
     "nativePort": "Native Sidecar Port (cgm-webrtc)",
     "nativeIdle": "Native Sidecar Idle Timeout (min, 0=keep alive)",
+    "gameIdle": "Game Backend Idle Timeout (min, 0=keep alive)",
     "headless": "Headless Mode",
     "mute": "Mute Audio",
     "autoWakeProxy": "Auto-wake Worker on Gateway Proxy",

@@ -388,6 +388,7 @@
     "logRetention": "ログ保持日数（日、0=自動削除なし）",
     "nativePort": "ネイティブ側車ポート (cgm-webrtc)",
     "nativeIdle": "ネイティブ側車アイドル終了（分、0=常駐）",
+    "gameIdle": "ゲームバックエンドアイドル終了（分、0=常駐）",
     "headless": "ヘッドレスモード",
     "mute": "ミュート",
     "autoWakeProxy": "ゲートウェイ転送時に自動起動",

@@ -2382,6 +2382,7 @@
     setV('msLogRetentionInput', s.log_retention_days);
     setV('msNativePortInput', s.native_sidecar_port);
     setV('msNativeIdleInput', s.native_sidecar_idle_timeout_minutes);
+    setV('msGameIdleInput', s.game_idle_timeout_minutes);
     setC('msBrowserHeadlessCheck', s.browser_headless);
     setC('msBrowserMuteCheck', s.browser_mute_audio);
     setC('msAutoWakeProxyCheck', s.auto_wake_on_proxy);
@@ -2425,6 +2426,7 @@
       log_retention_days: intV('msLogRetentionInput', 7),
       native_sidecar_port: intV('msNativePortInput', 9225),
       native_sidecar_idle_timeout_minutes: intV('msNativeIdleInput', 10),
+      game_idle_timeout_minutes: intV('msGameIdleInput', 15),
       browser_headless: boolV('msBrowserHeadlessCheck'),
       browser_mute_audio: boolV('msBrowserMuteCheck'),
       auto_wake_on_proxy: boolV('msAutoWakeProxyCheck'),

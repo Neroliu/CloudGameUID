@@ -388,6 +388,7 @@
     "logRetention": "日志保留天数(天，0=不自动清理)",
     "nativePort": "原生侧车端口 (cgm-webrtc)",
     "nativeIdle": "原生侧车空闲关闭(分钟，0=常驻)",
+    "gameIdle": "游戏后端空闲关闭(分钟，0=常驻)",
     "headless": "无头模式 (Headless)",
     "mute": "静音模式",
     "autoWakeProxy": "代理转发时自动唤醒子进程",
