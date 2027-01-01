@@ -7,74 +7,137 @@
   <style>
     :root {
       color-scheme: dark;
-      --bg: #0e131c;
-      --card: #161e2e;
-      --card-2: #1c273b;
-      --border: #2a3954;
-      --text: #e8effa;
+      --bg: #070b13;
+      --card: #101826;
+      --card-2: #172235;
+      --field: #0b1220;
+      --border: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(148, 163, 184, 0.28);
+      --text: #e9f0fb;
       --muted: #93a6c4;
-      --primary: #2563eb;
-      --primary-hover: #1d4ed8;
-      --primary-border: #60a5fa;
-      --success: #22c55e;
-      --warn: #f59e0b;
-      --danger: #ef4444;
+      --primary: #3b82f6;
+      --primary-hover: #2f6fe4;
+      --primary-border: rgba(125, 179, 255, 0.55);
+      --success: #34d399;
+      --warn: #fbbf24;
+      --danger: #f87171;
     }
     * { box-sizing: border-box; }
+    html { background: #070b13; }
     body {
       margin: 0;
       min-height: 100vh;
-      background: var(--bg);
+      min-height: 100dvh;
+      padding: 24px 16px;
+      background:
+        radial-gradient(1100px 600px at 50% -15%, rgba(37, 99, 235, 0.22), transparent 65%),
+        radial-gradient(800px 500px at 85% 110%, rgba(14, 165, 233, 0.10), transparent 60%),
+        var(--bg);
       color: var(--text);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
       display: flex;
       justify-content: center;
-      padding: 18px 12px 40px;
     }
-    .wrap { width: 100%; max-width: 520px; }
+    .wrap {
+      position: relative;
+      width: 100%;
+      max-width: 440px;
+      margin: auto;
+      display: flex;
+      flex-direction: column;
+      border-radius: 20px;
+      overflow: hidden;
+      background: linear-gradient(180deg, rgba(20, 29, 45, 0.97) 0%, rgba(13, 20, 33, 0.97) 100%);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      box-shadow: 0 30px 80px -24px rgba(0, 0, 0, 0.85), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
+    }
+    .wrap::before {
+      content: "";
+      position: absolute;
+      top: 0; left: 24px; right: 24px; height: 1px;
+      background: linear-gradient(90deg, transparent, rgba(125, 179, 255, 0.55), transparent);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      * { transition: none !important; }
+    }
     .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 18px;
-      margin-bottom: 14px;
+      padding: 22px 24px;
+      margin: 0;
+      background: transparent;
+      border: 0;
+      border-radius: 0;
     }
-    .header { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
-    h1 { font-size: 18px; margin: 0 0 6px; }
-    .sub { color: var(--muted); font-size: 13px; line-height: 1.5; }
+    .wrap > .card:first-child { padding-top: 26px; padding-bottom: 20px; }
+    .wrap > .card + .card { border-top: 1px solid rgba(148, 163, 184, 0.12); }
+    .header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+    h1 { font-size: 19px; font-weight: 700; letter-spacing: .2px; line-height: 1.35; margin: 0 0 8px; }
+    #pinGateCard h1, #confirmCodeCard h1 { font-size: 16px; margin-bottom: 6px; }
+    .sub { color: var(--muted); font-size: 13px; line-height: 1.55; }
+    .sub b { color: #dbe7fa; font-weight: 600; }
     .badge {
-      display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px;
-      font-size: 12px; font-weight: 600; background: rgba(59,130,246,.15); color: #93c5fd;
-      border: 1px solid rgba(59,130,246,.35); white-space: nowrap;
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 11px; border-radius: 999px;
+      font-size: 12px; font-weight: 600; letter-spacing: .2px;
+      font-variant-numeric: tabular-nums;
+      background: rgba(59, 130, 246, 0.12); color: #9ec5ff;
+      border: 1px solid rgba(96, 165, 250, 0.28); white-space: nowrap;
     }
-    .badge.ok { background: rgba(34,197,94,.15); color: #86efac; border-color: rgba(34,197,94,.35); }
-    .badge.warn { background: rgba(245,158,11,.15); color: #fcd34d; border-color: rgba(245,158,11,.35); }
-    .badge.err { background: rgba(239,68,68,.15); color: #fca5a5; border-color: rgba(239,68,68,.35); }
+    .badge::before {
+      content: ""; width: 6px; height: 6px; border-radius: 50%;
+      background: currentColor; box-shadow: 0 0 8px currentColor;
+    }
+    .badge.ok { background: rgba(52, 211, 153, 0.12); color: #86efac; border-color: rgba(52, 211, 153, 0.30); }
+    .badge.warn { background: rgba(251, 191, 36, 0.12); color: #fcd34d; border-color: rgba(251, 191, 36, 0.30); }
+    .badge.err { background: rgba(248, 113, 113, 0.12); color: #fca5a5; border-color: rgba(248, 113, 113, 0.30); }
     .banner {
-      padding: 10px 12px; border-radius: 10px; font-size: 13px; line-height: 1.55;
-      background: var(--card-2); border: 1px solid var(--border); margin-top: 10px;
+      margin-top: 14px; padding: 10px 12px; border-radius: 10px;
+      font-size: 12.5px; line-height: 1.6;
+      background: rgba(148, 163, 184, 0.07);
+      border: 1px solid rgba(148, 163, 184, 0.14);
+      color: #c2d0e4;
     }
-    .banner.warn { border-color: rgba(245,158,11,.45); background: rgba(245,158,11,.1); color: #fde68a; }
-    .banner.ok { border-color: rgba(34,197,94,.45); background: rgba(34,197,94,.12); color: #bbf7d0; }
-    .banner.err { border-color: rgba(239,68,68,.45); background: rgba(239,68,68,.12); color: #fecaca; }
-    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .banner.warn { background: rgba(245, 158, 11, 0.08); border-color: rgba(245, 158, 11, 0.26); color: #fbd88b; }
+    .banner.ok { background: rgba(34, 197, 94, 0.09); border-color: rgba(34, 197, 94, 0.26); color: #a7f3c4; }
+    .banner.err { background: rgba(239, 68, 68, 0.10); border-color: rgba(239, 68, 68, 0.30); color: #fecaca; }
+    .tabs {
+      display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 16px;
+      padding: 4px; border-radius: 12px;
+      background: var(--field); border: 1px solid rgba(148, 163, 184, 0.14);
+    }
     .tab {
-      flex: 1 1 auto; text-align: center; padding: 9px 12px; border-radius: 10px;
-      background-color: var(--card-2); border: 1px solid #3b4f73; color: #cbd5e1;
+      flex: 1 1 auto; text-align: center; padding: 9px 12px; border-radius: 9px;
+      background: transparent; border: 1px solid transparent; color: #a7b6cd;
       cursor: pointer; font-size: 13px; font-weight: 600; box-shadow: none;
+      font-family: inherit;
     }
-    .tab:hover:not(:disabled) { background-color: #24334d; color: #ffffff; border-color: var(--primary-border); }
-    .tab.active { background-color: var(--primary); border-color: var(--primary-border); color: #ffffff; }
-    label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 6px; }
+    .tab:hover:not(:disabled) { background: rgba(148, 163, 184, 0.08); color: #ffffff; border-color: transparent; filter: none; box-shadow: none; }
+    .tab.active { background: linear-gradient(180deg, #3d84f7, #2563eb); border-color: rgba(125, 179, 255, 0.5); color: #ffffff; box-shadow: 0 6px 16px -8px rgba(37, 99, 235, 0.8); }
+    label { display: block; font-size: 12.5px; color: var(--muted); margin: 14px 0 7px; }
     input[type="text"], input[type="tel"], input[type="password"], select {
-      width: 100%; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--border);
-      background: #0d131d; color: var(--text); font-size: 14px; outline: none;
+      width: 100%; padding: 12px 13px; border-radius: 11px;
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      background: var(--field); color: var(--text); font-size: 14px; outline: none;
+      font-family: inherit;
+      transition: border-color .15s, box-shadow .15s, background-color .15s;
     }
-    input:focus, select:focus { border-color: var(--primary); }
+    input::placeholder { color: #7b8ca6; }
+    input:focus, select:focus { border-color: rgba(96, 165, 250, 0.75); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.22); }
+    select:disabled, input:disabled { opacity: .6; cursor: not-allowed; }
+    #pinGateCard label { margin: 18px 0 8px; }
+    #pinGateCard .row { flex-direction: column; align-items: stretch; gap: 10px; }
+    #pinGateCard .row > * { flex: none; width: 100%; }
+    #pinGateCard .row > button.fit { flex: none; width: 100%; padding: 12px 16px; }
+    #pinInput {
+      height: 54px; padding: 0 12px; text-align: center;
+      font-size: 22px; font-weight: 700; letter-spacing: .55em; text-indent: .55em;
+      font-variant-numeric: tabular-nums;
+    }
+    #pinInput::placeholder { font-size: 13.5px; font-weight: 400; letter-spacing: 0; text-indent: 0; }
     .area-phone-row { display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: 8px; }
     .wanmei-captcha-wrap {
-      margin-top: 10px; padding: 12px; border-radius: 10px;
-      background: #0d131d; border: 1px solid var(--border);
+      margin-top: 14px; padding: 12px; border-radius: 12px;
+      background: var(--field); border: 1px solid rgba(148, 163, 184, 0.14);
     }
     .wanmei-captcha-head {
       display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px;
@@ -96,53 +159,63 @@
     .row > * { flex: 1; }
     .row > button.fit { flex: 0 0 auto; }
     button {
-      padding: 10px 16px; border-radius: 10px; border: 1px solid var(--primary-border);
-      background-color: var(--primary); color: #ffffff; font-size: 14px; font-weight: 600;
-      cursor: pointer; opacity: 1;
-      box-shadow: 0 2px 10px rgba(37,99,235,.4);
-      transition: background-color .15s, border-color .15s, color .15s, box-shadow .15s;
+      padding: 11px 16px; border-radius: 11px; border: 1px solid var(--primary-border);
+      background: linear-gradient(180deg, #3d84f7 0%, #2563eb 100%);
+      color: #ffffff; font-size: 14px; font-weight: 600; cursor: pointer; opacity: 1;
+      font-family: inherit;
+      box-shadow: 0 6px 18px -6px rgba(37, 99, 235, 0.65);
+      transition: background-color .15s, border-color .15s, color .15s, box-shadow .15s, transform .1s, filter .15s;
     }
-    button:hover:not(:disabled) { background-color: var(--primary-hover); color: #ffffff; box-shadow: 0 4px 12px rgba(29,78,216,.5); }
-    button.secondary { background-color: var(--card-2); border-color: #3b4f73; color: #e8effa; box-shadow: none; }
-    button.secondary:hover:not(:disabled) { background-color: #24334d; border-color: var(--primary-border); color: #ffffff; }
+    button:hover:not(:disabled) { filter: brightness(1.08); color: #ffffff; box-shadow: 0 8px 22px -6px rgba(37, 99, 235, 0.75); }
+    button:active:not(:disabled) { transform: translateY(1px); }
+    button:focus-visible, .tab:focus-visible { outline: 2px solid rgba(96, 165, 250, 0.7); outline-offset: 2px; }
+    button.secondary {
+      background: rgba(148, 163, 184, 0.08); border-color: rgba(148, 163, 184, 0.18);
+      color: #dbe7fa; box-shadow: none;
+    }
+    button.secondary:hover:not(:disabled) {
+      background: rgba(148, 163, 184, 0.14); border-color: rgba(125, 179, 255, 0.45);
+      color: #ffffff; box-shadow: none;
+    }
     button:disabled,
     button.secondary:disabled {
-      background-color: #1e293b; border-color: #334155; color: #94a3b8;
-      box-shadow: none; opacity: 1; cursor: not-allowed;
+      background: rgba(30, 41, 59, 0.7); border-color: rgba(71, 85, 105, 0.5); color: #7f8ea6;
+      box-shadow: none; opacity: 1; cursor: not-allowed; filter: none; transform: none;
     }
     .qr-box {
-      display: flex; flex-direction: column; align-items: center; gap: 10px;
-      padding: 14px; border-radius: 12px; background: #0d131d; border: 1px dashed var(--border);
+      display: flex; flex-direction: column; align-items: center; gap: 12px;
+      padding: 18px; border-radius: 14px; background: var(--field); border: 1px solid rgba(148, 163, 184, 0.14);
     }
-    .qr-box img { max-width: 240px; width: 100%; border-radius: 8px; background: #fff; padding: 6px; }
+    .qr-box img { max-width: 220px; width: 100%; border-radius: 12px; background: #fff; padding: 3px; }
     .captcha-box {
-      margin-top: 12px; padding: 12px; border-radius: 12px; background: #0d131d;
-      border: 1px solid rgba(245,158,11,.5);
+      margin-top: 14px; padding: 12px; border-radius: 14px; background: var(--field);
+      border: 1px solid rgba(245, 158, 11, 0.35);
     }
     .captcha-canvas-wrap { position: relative; display: inline-block; width: 100%; touch-action: none; }
     .captcha-canvas-wrap img { width: 100%; display: block; border-radius: 8px; user-select: none; -webkit-user-drag: none; }
     .click-dot {
       position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px;
-      border-radius: 50%; background: rgba(239,68,68,.9); color: #fff; font-size: 12px;
+      border-radius: 50%; background: rgba(239, 68, 68, 0.9); color: #fff; font-size: 12px;
       font-weight: 700; display: flex; align-items: center; justify-content: center;
       pointer-events: none; border: 2px solid #fff;
     }
     .confirm-code {
-      font-size: 32px; letter-spacing: 8px; font-weight: 800; color: #86efac;
-      text-align: center; padding: 10px 0;
+      margin: 14px 0 0; padding: 14px 0; border-radius: 12px;
+      background: var(--field); border: 1px dashed rgba(52, 211, 153, 0.35);
+      font-size: 32px; letter-spacing: 10px; text-indent: 10px; font-weight: 800; color: #86efac;
+      text-align: center; font-variant-numeric: tabular-nums;
     }
     .hidden { display: none !important; }
-    .footer-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
-    .footer-actions button { flex: 1 1 140px; font-size: 13px; padding: 8px 10px; }
-    .muted-note { font-size: 12px; color: var(--muted); margin-top: 8px; line-height: 1.5; }
+    .footer-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+    .footer-actions button { flex: 1 1 140px; font-size: 12.5px; padding: 9px 10px; }
+    .muted-note { font-size: 12px; color: #7e90ab; margin-top: 12px; line-height: 1.6; }
     .quota-card {
-      padding: 12px 16px;
-      background: var(--card);
-      border: 1px solid var(--border);
+      padding: 14px 24px;
+      background: transparent;
+      border: 0;
     }
     .quota-card.exhausted {
-      border-color: rgba(239,68,68,.65);
-      background: rgba(239,68,68,.1);
+      background: rgba(239, 68, 68, 0.07);
     }
     .quota-row {
       display: flex;
@@ -151,30 +224,20 @@
       align-items: center;
     }
     .quota-chip {
-      display: inline-flex;
-      align-items: center;
-      padding: 5px 11px;
-      border-radius: 9px;
-      font-size: 13px;
-      font-weight: 600;
-      background: var(--card-2);
-      border: 1px solid #3b4f73;
-      color: var(--text);
+      display: inline-flex; align-items: center;
+      padding: 6px 12px; border-radius: 10px;
+      font-size: 12.5px; font-weight: 600;
+      background: var(--card-2); border: 1px solid rgba(148, 163, 184, 0.22); color: var(--text);
     }
-    .quota-chip.ok {
-      background: rgba(34,197,94,.14);
-      border-color: rgba(34,197,94,.45);
-      color: #bbf7d0;
-    }
-    .quota-chip.warn {
-      background: rgba(245,158,11,.14);
-      border-color: rgba(245,158,11,.45);
-      color: #fde68a;
-    }
-    .quota-chip.err {
-      background: rgba(239,68,68,.16);
-      border-color: rgba(239,68,68,.55);
-      color: #fecaca;
+    .quota-chip.ok { background: rgba(34, 197, 94, 0.12); border-color: rgba(34, 197, 94, 0.4); color: #bbf7d0; }
+    .quota-chip.warn { background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.4); color: #fde68a; }
+    .quota-chip.err { background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.5); color: #fecaca; }
+    @media (max-width: 460px) {
+      body { padding: 16px 12px; }
+      .card { padding: 18px 18px; }
+      .wrap > .card:first-child { padding-top: 22px; padding-bottom: 16px; }
+      .quota-card { padding: 12px 18px; }
+      .area-phone-row { grid-template-columns: 112px minmax(0, 1fr); }
     }
   </style>
 </head>
@@ -184,7 +247,7 @@
       <div class="header">
         <div>
           <h1>🔐 __GAME_LABEL__ 安全登录</h1>
-          <div class="sub">目标账号：<b>__ALIAS__</b> · 专属 QQ：<b>__MASKED_QQ__</b></div>
+          <div class="sub">目标账号：<b>__ALIAS__</b> · QQ：<b>__MASKED_QQ__</b></div>
         </div>
         <span id="countdownBadge" class="badge">加载中...</span>
       </div>
@@ -206,11 +269,11 @@
     </div>
 
     <div id="pinGateCard" class="card hidden">
-      <h1 id="pinGateTitle" style="font-size:16px;">🔑 4 位数字安全密码</h1>
-      <div id="pinGateDesc" class="sub">请输入 4 位数字密码解锁登录操作：</div>
-      <label for="pinInput">4 位数字密码</label>
+      <h1 id="pinGateTitle" style="font-size:16px;">🔑 4 位或 6 位数字安全密码</h1>
+      <div id="pinGateDesc" class="sub">请输入 4 位或 6 位数字密码解锁登录操作：</div>
+      <label for="pinInput">4 位或 6 位数字密码</label>
       <div class="row">
-        <input id="pinInput" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="请输入 4 位数字密码" autocomplete="off" />
+        <input id="pinInput" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="请输入 4 位或 6 位数字密码" autocomplete="off" />
         <button id="pinVerifyBtn" class="fit" type="button">确认</button>
       </div>
       <div class="muted-note">忘记密码？在 QQ 发送「cg重置密码」即可无需验证重置，然后重新获取链接设置新密码。</div>
@@ -285,19 +348,20 @@
         <label for="pwdPhoneInput">账号 / 手机号</label>
         <input id="pwdPhoneInput" type="text" placeholder="请输入手机号或账号" />
         <label for="pwdInput">密码</label>
-        <input id="pwdInput" type="password" placeholder="请输入账号密码" />
+        <input id="pwdInput" type="password" placeholder="请输入密码" />
         <div style="margin-top:12px;">
           <button id="submitPwdBtn" style="width:100%;" type="button">账号密码登录</button>
         </div>
       </div>
 
-      <!-- Text Fallback Mode (BGI) -->
+      <!-- 验证码输入 (BGI：其他登录渠道要求验证码时切换至此输入) -->
       <div id="panel_text" class="hidden">
-        <label for="textLoginInput">输入验证码或文本</label>
+        <label for="textLoginInput">验证码</label>
         <div class="row">
-          <input id="textLoginInput" type="text" placeholder="按页面提示输入内容" />
-          <button id="textSubmitBtn" class="fit" type="button">发送</button>
+          <input id="textLoginInput" type="text" placeholder="请输入验证码" />
+          <button id="textSubmitBtn" class="fit" type="button">提交</button>
         </div>
+        <div class="muted-note">使用扫码等其他登录方式时，如提示需要输入验证码，请切换到这里输入。</div>
       </div>
 
       <!-- Interactive Captcha Box -->
@@ -340,7 +404,37 @@
     let activeMode = '';
     let finished = false;
     let pollTimer = null;
+    let countdownTimer = null;
+    let smsTimer = null;
     let smsRemain = 0;
+    let clockOffsetMs = 0;
+    let expiryDeadlineMs = 0;
+    let expiryProbeInFlight = false;
+    let expiryProbeLastAt = 0;
+    // C11：先按服务端当前时间求本地时钟偏移，到期时刻统一存「服务端纪元」，与 serverNowMs() 同源比较
+    if (typeof BOOT.server_now_ms === 'number' && Number.isFinite(BOOT.server_now_ms)) {
+      clockOffsetMs = BOOT.server_now_ms - Date.now();
+    }
+    function serverNowMs() {
+      return Date.now() + clockOffsetMs;
+    }
+    if (typeof BOOT.remaining_seconds === 'number' && Number.isFinite(BOOT.remaining_seconds)) {
+      expiryDeadlineMs = serverNowMs() + BOOT.remaining_seconds * 1000;
+    } else {
+      const rawExpires = Number(BOOT.expires_at_ms || 0);
+      expiryDeadlineMs = rawExpires > 0 ? rawExpires : 0;
+    }
+    function syncExpiryFromData(data) {
+      if (!data || typeof data !== 'object') return;
+      if (typeof data.server_now_ms === 'number' && Number.isFinite(data.server_now_ms)) {
+        clockOffsetMs = data.server_now_ms - Date.now();
+      }
+      if (typeof data.remaining_seconds === 'number' && Number.isFinite(data.remaining_seconds)) {
+        expiryDeadlineMs = serverNowMs() + data.remaining_seconds * 1000;
+      } else if (typeof data.expires_at_ms === 'number' && Number.isFinite(data.expires_at_ms) && data.expires_at_ms > 0) {
+        expiryDeadlineMs = data.expires_at_ms;
+      }
+    }
     let captchaMode = 'drag';
     let dragStart = null;
     let clickPoints = [];
@@ -361,9 +455,9 @@
     const MODE_LABELS = {
       wanmei_sms: '🛡️ 完美验证登录',
       qrcode: '📷 扫码登录',
-      phone_sms: '📱 手机验证码',
-      password: '🔑 账号密码',
-      text: '⌨️ 文本验证',
+      phone_sms: '📱 验证码登录',
+      password: '🔑 账号密码登录',
+      text: '🔢 验证码',
     };
 
     function setBanner(msg, type = '') {
@@ -373,43 +467,63 @@
     }
 
     async function apiFetch(path, opts = {}) {
-      const res = await fetch(API + path, {
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-        ...opts,
-      });
-      let data = {};
-      try { data = await res.json(); } catch (_) {}
-      if (data.expired) {
-        finished = true;
-        stopPolling();
-        setBanner(data.message || '登录链接已失效，请返回 QQ 重新获取。', 'err');
-        byId('mainLoginCard').classList.add('hidden');
-        byId('pinGateCard').classList.add('hidden');
-      } else if (data.claim_conflict) {
-        finished = true;
-        stopPolling();
-        byId('mainLoginCard').classList.add('hidden');
-        byId('pinGateCard').classList.add('hidden');
-        byId('claimConflictCard').classList.remove('hidden');
-      } else if (data.need_pin_verify) {
-        stopPolling();
-        byId('mainLoginCard').classList.add('hidden');
-        showPinGate(Boolean(data.pin_is_set));
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 12000) : null;
+      try {
+        const fetchOpts = {
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+          ...opts,
+        };
+        if (controller) fetchOpts.signal = controller.signal;
+        const res = await fetch(API + path, fetchOpts);
+        let data = {};
+        try { data = await res.json(); } catch (_) {}
+        if (!data || typeof data !== 'object') data = {};
+        syncExpiryFromData(data);
+        if (data.expired) {
+          finished = true;
+          stopPolling();
+          stopCountdown();
+          setBanner(data.message || '登录链接已失效，请返回 QQ 重新获取。', 'err');
+          byId('mainLoginCard').classList.add('hidden');
+          byId('pinGateCard').classList.add('hidden');
+        } else if (data.claim_conflict) {
+          finished = true;
+          stopPolling();
+          stopCountdown();
+          byId('mainLoginCard').classList.add('hidden');
+          byId('pinGateCard').classList.add('hidden');
+          byId('claimConflictCard').classList.remove('hidden');
+        } else if (data.need_pin_verify) {
+          stopPolling();
+          byId('mainLoginCard').classList.add('hidden');
+          showPinGate(Boolean(data.pin_is_set));
+        }
+        return { status: res.status, data };
+      } catch (err) {
+        const aborted = Boolean(err && err.name === 'AbortError');
+        const msg = aborted ? '请求超时，请检查网络后重试' : '网络异常，请检查网络后重试';
+        setBanner(msg, 'err');
+        return { status: 0, data: { ok: false, message: msg } };
+      } finally {
+        if (timer) clearTimeout(timer);
       }
-      return { status: res.status, data };
     }
 
     function updateCountdown() {
       const badge = byId('countdownBadge');
       if (finished) return;
-      const remain = Math.max(0, Math.floor((BOOT.expires_at_ms - Date.now()) / 1000));
+      const remain = Math.max(0, Math.floor((expiryDeadlineMs - serverNowMs()) / 1000));
       if (remain <= 0) {
         badge.className = 'badge err';
         badge.textContent = '已过期';
-        finished = true;
-        stopPolling();
-        setBanner('登录链接已过期，请返回 QQ 重新发起登录。', 'err');
+        // 到期先向服务端确认一次（/status 返回 expired 时 apiFetch 会终结轮询）
+        if (!expiryProbeInFlight && Date.now() - expiryProbeLastAt >= 5000) {
+          expiryProbeLastAt = Date.now();
+          expiryProbeInFlight = true;
+          Promise.resolve(checkStatus(true)).catch(() => {}).finally(() => { expiryProbeInFlight = false; });
+        }
         return;
       }
       const m = Math.floor(remain / 60);
@@ -421,12 +535,16 @@
     function startPolling() {
       stopPolling();
       pollTimer = setInterval(() => {
-        if (!finished) checkStatus(false);
+        if (!finished) void checkStatus(false).catch(() => {});
       }, 3000);
     }
 
     function stopPolling() {
       if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    }
+
+    function stopCountdown() {
+      if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
     }
 
     function formatMinutesZh(totalMinutes) {
@@ -505,6 +623,7 @@
       if (data.done) {
         finished = true;
         stopPolling();
+        stopCountdown();
         byId('countdownBadge').className = 'badge ok';
         byId('countdownBadge').textContent = '已完成';
         byId('mainLoginCard').classList.add('hidden');
@@ -540,19 +659,33 @@
       }
     }
 
-    function startSmsCooldown(sec) {
-      smsRemain = Math.max(smsRemain, sec);
+    function renderSmsCooldown() {
       const btn = byId('sendSmsBtn');
-      const tick = () => {
-        if (smsRemain <= 0) {
-          btn.disabled = false; btn.textContent = '发送验证码';
-          return;
-        }
-        btn.disabled = true; btn.textContent = `${smsRemain}s`;
-        smsRemain -= 1;
-        setTimeout(tick, 1000);
-      };
-      tick();
+      if (!btn) return;
+      if (smsRemain > 0) {
+        btn.disabled = true;
+        btn.textContent = `${smsRemain}s`;
+      } else {
+        btn.disabled = false;
+        btn.textContent = '发送验证码';
+      }
+    }
+
+    // C3：单一 timer，轮询重复调用只更新剩余秒数，不再叠加多条倒计时链
+    function startSmsCooldown(sec) {
+      const next = Math.max(0, Math.floor(Number(sec) || 0));
+      if (next > 0) smsRemain = Math.max(smsRemain, next);
+      renderSmsCooldown();
+      if (smsRemain > 0 && !smsTimer) {
+        smsTimer = setInterval(() => {
+          smsRemain = Math.max(0, smsRemain - 1);
+          renderSmsCooldown();
+          if (smsRemain <= 0 && smsTimer) {
+            clearInterval(smsTimer);
+            smsTimer = null;
+          }
+        }, 1000);
+      }
     }
 
     function setCaptchaMode(mode, keepHint) {
@@ -811,8 +944,20 @@
     }
 
     async function checkStatus(manual) {
-      const { data } = await apiFetch('/status' + (manual ? '?manual=1' : ''));
-      handleStepData(data, { fromPoll: !manual });
+      try {
+        const { status, data } = await apiFetch('/status' + (manual ? '?manual=1' : ''));
+        if (status === 0) {
+          if (manual) setBanner((data && data.message) || '状态查询失败，请检查网络后重试', 'err');
+          return;
+        }
+        handleStepData(data, { fromPoll: !manual });
+        // 本地判定已到期但服务端仍有效：给一个宽限窗口后继续确认，避免本地时钟偏快提前终结
+        if (!finished && serverNowMs() >= expiryDeadlineMs) {
+          expiryDeadlineMs = serverNowMs() + 60000;
+        }
+      } catch (err) {
+        if (manual) setBanner((err && err.message) || '状态查询失败，请检查网络后重试', 'err');
+      }
     }
 
     async function startQr(refresh) {
@@ -846,15 +991,15 @@
     function showPinGate(pinIsSet) {
       byId('pinGateCard').classList.remove('hidden');
       if (pinIsSet) {
-        byId('pinGateTitle').textContent = '🔑 请输入 4 位数字安全密码';
-        byId('pinGateDesc').textContent = '请输入你之前设置的 4 位纯数字密码以解锁并锁定当前浏览器会话：';
+        byId('pinGateTitle').textContent = '🔑 请输入 4 位或 6 位数字安全密码';
+        byId('pinGateDesc').textContent = '请输入你之前设置的 4 位或 6 位纯数字密码以解锁并锁定当前浏览器会话：';
         byId('pinVerifyBtn').textContent = '验证密码';
-        setBanner('请输入 4 位数字安全密码以继续登录。', 'warn');
+        setBanner('请输入 4 位或 6 位数字安全密码以继续登录。', 'warn');
       } else {
-        byId('pinGateTitle').textContent = '🔑 首次使用 · 设置 4 位数字安全密码';
-        byId('pinGateDesc').textContent = '首次打开链接请设置一个 4 位纯数字密码（后续登录与个人任务配置共用此密码）：';
+        byId('pinGateTitle').textContent = '🔑 首次使用 · 设置 4 位或 6 位数字安全密码';
+        byId('pinGateDesc').textContent = '首次打开链接请设置一个 4 位或 6 位纯数字密码（后续登录与个人任务配置共用此密码）：';
         byId('pinVerifyBtn').textContent = '设置密码并继续';
-        setBanner('首次使用请先设置 4 位数字安全密码。', 'warn');
+        setBanner('首次使用请先设置 4 位或 6 位数字安全密码。', 'warn');
       }
       byId('pinInput').focus();
     }
@@ -863,27 +1008,32 @@
       byId('pinGateCard').classList.add('hidden');
       byId('mainLoginCard').classList.remove('hidden');
       renderModes();
-      checkStatus(false);
+      void checkStatus(false).catch(() => {});
       startPolling();
     }
 
     async function submitPin() {
       const pin = byId('pinInput').value.trim();
-      if (!/^\d{4}$/.test(pin)) {
-        setBanner('请输入 4 位纯数字密码（例如 1234）', 'warn');
+      if (!/^(?:\d{4}|\d{6})$/.test(pin)) {
+        setBanner('请输入 4 位或 6 位纯数字密码（例如 1234 或 123456）', 'warn');
         return;
       }
       byId('pinVerifyBtn').disabled = true;
-      const { status, data } = await apiFetch('/verify-pin', {
-        method: 'POST',
-        body: JSON.stringify({ pin }),
-      });
-      byId('pinVerifyBtn').disabled = false;
-      if (status === 200 && data.ok) {
-        setBanner(data.message || '密码校验通过', 'ok');
-        unlockMainUI();
-      } else {
-        setBanner(data.message || '密码校验失败', 'err');
+      try {
+        const { status, data } = await apiFetch('/verify-pin', {
+          method: 'POST',
+          body: JSON.stringify({ pin }),
+        });
+        if (status === 200 && data.ok) {
+          setBanner(data.message || '密码校验通过', 'ok');
+          unlockMainUI();
+        } else {
+          setBanner(data.message || '密码校验失败', 'err');
+        }
+      } catch (err) {
+        setBanner((err && err.message) || '密码校验失败', 'err');
+      } finally {
+        byId('pinVerifyBtn').disabled = false;
       }
     }
 
@@ -902,32 +1052,40 @@
       if (!phone) { setBanner('请先输入手机号', 'warn'); return; }
       if (!wanmeiSecCode) { setBanner('请先完成官方智能验证', 'warn'); return; }
       setWanmeiFormEnabled(false);
-      setBanner('正在发送短信验证码...');
-      const { status, data } = await apiFetch('/wanmei/sms/send', {
-        method: 'POST',
-        body: JSON.stringify({
-          session_id: wanmeiSessionId,
-          phone,
-          cap_ticket: wanmeiCapTicket,
-          sec_code: wanmeiSecCode,
-          area_code_id: Number(byId('wanmeiAreaCode').value || 1),
-          app_id: wanmeiAppId,
-        }),
-      });
-      if (data && data.session_id) wanmeiSessionId = String(data.session_id);
-      if (status === 200 && data.ok) {
-        setBanner(data.message || '短信验证码已发送，请查收。', 'ok');
-        startWanmeiSmsCooldown(data.sms_countdown || 60);
-        setWanmeiFormEnabled(true);
-        return;
+      let handled = false;
+      try {
+        setBanner('正在发送短信验证码...');
+        const { status, data } = await apiFetch('/wanmei/sms/send', {
+          method: 'POST',
+          body: JSON.stringify({
+            session_id: wanmeiSessionId,
+            phone,
+            cap_ticket: wanmeiCapTicket,
+            sec_code: wanmeiSecCode,
+            area_code_id: Number(byId('wanmeiAreaCode').value || 1),
+            app_id: wanmeiAppId,
+          }),
+        });
+        if (data && data.session_id) wanmeiSessionId = String(data.session_id);
+        if (status === 200 && data.ok) {
+          setBanner(data.message || '短信验证码已发送，请查收。', 'ok');
+          startWanmeiSmsCooldown(data.sms_countdown || 60);
+          setWanmeiFormEnabled(true);
+          handled = true;
+          return;
+        }
+        if (data && data.sms_countdown > 0) startWanmeiSmsCooldown(data.sms_countdown);
+        if (data && data.need_refresh_captcha) {
+          handled = true;
+          await prepareWanmei(true, data.message || data.error_message || '验证已过期，请重新完成智能验证');
+          return;
+        }
+        setBanner((data && (data.message || data.error_message)) || (status ? '发送短信验证码失败' : '网络异常，请检查网络后重试'), status ? 'warn' : 'err');
+      } catch (err) {
+        setBanner((err && err.message) || '发送短信验证码失败', 'warn');
+      } finally {
+        if (!handled && !finished) setWanmeiFormEnabled(Boolean(wanmeiCaptchaInst));
       }
-      if (data && data.sms_countdown > 0) startWanmeiSmsCooldown(data.sms_countdown);
-      if (data && data.need_refresh_captcha) {
-        await prepareWanmei(true, data.message || data.error_message || '验证已过期，请重新完成智能验证');
-        return;
-      }
-      setBanner((data && (data.message || data.error_message)) || '发送短信验证码失败', 'warn');
-      setWanmeiFormEnabled(Boolean(wanmeiCaptchaInst));
     };
 
     byId('wanmeiSubmitBtn').onclick = async () => {
@@ -961,55 +1119,107 @@
             setWanmeiFormEnabled(Boolean(wanmeiCaptchaInst));
           }
         }
+      } catch (err) {
+        setBanner((err && err.message) || '登录失败，请稍后重试', 'err');
       } finally {
         byId('wanmeiSubmitBtn').textContent = '登录';
+        if (!finished) setWanmeiFormEnabled(Boolean(wanmeiCaptchaInst));
       }
     };
 
     byId('sendSmsBtn').onclick = async () => {
       const phone = byId('phoneInput').value.trim();
       if (!phone) { setBanner('请先输入手机号', 'warn'); return; }
-      setBanner('正在填入手机号并请求发送验证码...');
-      const r1 = await apiFetch('/phone', { method: 'POST', body: JSON.stringify({ phone, agree: true }) });
-      if (r1.status >= 400 && !r1.data.ok) { handleStepData(r1.data); return; }
-      const r2 = await apiFetch('/code/send', { method: 'POST', body: '{}' });
-      handleStepData(r2.data);
-      if (r2.status === 200 && r2.data.ok) startSmsCooldown(60);
+      const btn = byId('sendSmsBtn');
+      btn.disabled = true;
+      try {
+        setBanner('正在填入手机号并请求发送验证码...');
+        const r1 = await apiFetch('/phone', { method: 'POST', body: JSON.stringify({ phone, agree: true }) });
+        if (!r1.status) { setBanner((r1.data && r1.data.message) || '发送失败，请检查网络后重试', 'err'); return; }
+        if (r1.status >= 400 && !r1.data.ok) { handleStepData(r1.data); return; }
+        const r2 = await apiFetch('/code/send', { method: 'POST', body: '{}' });
+        if (!r2.status) { setBanner((r2.data && r2.data.message) || '发送失败，请检查网络后重试', 'err'); return; }
+        handleStepData(r2.data);
+        if (r2.status === 200 && r2.data.ok) startSmsCooldown(60);
+      } catch (err) {
+        setBanner((err && err.message) || '发送验证码失败，请稍后重试', 'err');
+      } finally {
+        if (smsRemain <= 0) btn.disabled = false;
+      }
     };
 
     byId('submitSmsBtn').onclick = async () => {
       const code = byId('codeInput').value.trim();
       if (!code) { setBanner('请输入短信验证码', 'warn'); return; }
-      setBanner('正在提交验证码...');
-      await apiFetch('/code/input', { method: 'POST', body: JSON.stringify({ code }) });
-      const r = await apiFetch('/submit', { method: 'POST', body: '{}' });
-      handleStepData(r.data);
+      const btn = byId('submitSmsBtn');
+      btn.disabled = true;
+      try {
+        setBanner('正在提交验证码...');
+        const r1 = await apiFetch('/code/input', { method: 'POST', body: JSON.stringify({ code }) });
+        if (!r1.status) { setBanner((r1.data && r1.data.message) || '提交失败，请检查网络后重试', 'err'); return; }
+        const r = await apiFetch('/submit', { method: 'POST', body: '{}' });
+        if (!r.status) { setBanner((r.data && r.data.message) || '提交失败，请检查网络后重试', 'err'); return; }
+        handleStepData(r.data);
+      } catch (err) {
+        setBanner((err && err.message) || '提交失败，请稍后重试', 'err');
+      } finally {
+        btn.disabled = false;
+      }
     };
 
     byId('submitPwdBtn').onclick = async () => {
       const phone = byId('pwdPhoneInput').value.trim();
       const password = byId('pwdInput').value;
       if (!phone || !password) { setBanner('请输入账号与密码', 'warn'); return; }
-      setBanner('正在提交账号密码...');
-      await apiFetch('/phone', { method: 'POST', body: JSON.stringify({ phone, agree: true }) });
-      await apiFetch('/password', { method: 'POST', body: JSON.stringify({ password }) });
-      const r = await apiFetch('/submit', { method: 'POST', body: '{}' });
-      handleStepData(r.data);
+      const btn = byId('submitPwdBtn');
+      btn.disabled = true;
+      try {
+        setBanner('正在提交账号密码...');
+        const r0 = await apiFetch('/phone', { method: 'POST', body: JSON.stringify({ phone, agree: true }) });
+        if (!r0.status) { setBanner((r0.data && r0.data.message) || '登录失败，请检查网络后重试', 'err'); return; }
+        const r1 = await apiFetch('/password', { method: 'POST', body: JSON.stringify({ password }) });
+        if (!r1.status) { setBanner((r1.data && r1.data.message) || '登录失败，请检查网络后重试', 'err'); return; }
+        const r = await apiFetch('/submit', { method: 'POST', body: '{}' });
+        if (!r.status) { setBanner((r.data && r.data.message) || '登录失败，请检查网络后重试', 'err'); return; }
+        handleStepData(r.data);
+      } catch (err) {
+        setBanner((err && err.message) || '登录失败，请稍后重试', 'err');
+      } finally {
+        btn.disabled = false;
+      }
     };
 
     byId('textSubmitBtn').onclick = async () => {
       const text = byId('textLoginInput').value.trim();
       if (!text) { setBanner('请输入内容', 'warn'); return; }
-      const r = await apiFetch('/text', { method: 'POST', body: JSON.stringify({ text }) });
-      handleStepData(r.data);
+      const btn = byId('textSubmitBtn');
+      btn.disabled = true;
+      try {
+        const r = await apiFetch('/text', { method: 'POST', body: JSON.stringify({ text }) });
+        if (!r.status) { setBanner((r.data && r.data.message) || '提交失败，请检查网络后重试', 'err'); return; }
+        handleStepData(r.data);
+      } catch (err) {
+        setBanner((err && err.message) || '提交失败，请稍后重试', 'err');
+      } finally {
+        btn.disabled = false;
+      }
     };
 
     byId('openDialogBtn').onclick = async () => {
-      setBanner('正在重新拉起登录弹窗...');
-      const r = await apiFetch('/open', { method: 'POST', body: JSON.stringify({ force: true }) });
-      handleStepData(r.data);
+      const btn = byId('openDialogBtn');
+      btn.disabled = true;
+      try {
+        setBanner('正在重新拉起登录弹窗...');
+        const r = await apiFetch('/open', { method: 'POST', body: JSON.stringify({ force: true }) });
+        if (!r.status) { setBanner((r.data && r.data.message) || '拉起登录弹窗失败，请检查网络后重试', 'err'); return; }
+        handleStepData(r.data);
+      } catch (err) {
+        setBanner((err && err.message) || '拉起登录弹窗失败', 'err');
+      } finally {
+        btn.disabled = false;
+      }
     };
-    byId('manualCheckBtn').onclick = () => checkStatus(true);
+    byId('manualCheckBtn').onclick = () => { void checkStatus(true).catch(() => {}); };
 
     // Captcha interactions
     byId('captchaModeDrag').onclick = () => setCaptchaMode('drag', false);
@@ -1106,8 +1316,16 @@
     if (Array.isArray(BOOT.login_modes) && BOOT.login_modes.includes('wanmei_sms')) {
       loadWanmeiCaptchaScript(DEFAULT_WANMEI_CAPTCHA_URL);
     }
-    setInterval(updateCountdown, 1000);
+    countdownTimer = setInterval(updateCountdown, 1000);
     updateCountdown();
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('beforeunload', () => {
+        stopPolling();
+        stopCountdown();
+        if (smsTimer) { clearInterval(smsTimer); smsTimer = null; }
+        if (wanmeiSmsTimer) { clearInterval(wanmeiSmsTimer); wanmeiSmsTimer = null; }
+      });
+    }
     if (BOOT.claim_conflict) {
       byId('claimConflictCard').classList.remove('hidden');
       setBanner('链接已被其他浏览器会话锁定。', 'err');
