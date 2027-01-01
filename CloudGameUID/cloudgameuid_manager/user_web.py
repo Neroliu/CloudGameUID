@@ -2284,6 +2284,7 @@ class UserTaskConfigWebController:
         client_factory: Callable[[], CloudGameManagerClient],
         pin_store: CGMUserPinStore | Any | None = None,
         auto_daily_sync: AutoDailySyncCallback | None = None,
+        channel_lister: Callable[[str], list[dict[str, str]]] | None = None,
         max_pin_failures: int = 5,
     ) -> None:
         self.store = store
@@ -2293,6 +2294,7 @@ class UserTaskConfigWebController:
         self.client_factory = client_factory
         self.pin_store = pin_store if pin_store is not None else _InMemoryPinStore()
         self.auto_daily_sync = auto_daily_sync
+        self.channel_lister = channel_lister
         self._max_pin_failures = max(1, int(max_pin_failures))
 
     def _check_claim_cookie(
@@ -2464,10 +2466,35 @@ class UserTaskConfigWebController:
         if not selected_game or selected_game not in user_games:
             selected_game = games_out[0]["game_id"] if games_out else ""
 
+        available_channels: list[dict[str, str]] = []
+        channel_rows = self.channel_lister(sess.user_id) if self.channel_lister is not None else []
+        seen_channel_keys: set[str] = set()
+        for row in channel_rows:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("user_type") or "").strip().lower() == "direct":
+                continue
+            group_id = str(row.get("group_id") or "").strip()
+            key = str(row.get("key") or row.get("unified_msg_origin") or "").strip()
+            if not group_id or not key or key in seen_channel_keys:
+                continue
+            seen_channel_keys.add(key)
+            group_name = str(row.get("group_name") or "").strip()
+            label = f"{group_name} ({group_id})" if group_name else f"群聊 ({group_id})"
+            available_channels.append(
+                {
+                    "key": key,
+                    "label": label,
+                    "group_name": group_name,
+                    "group_id": group_id,
+                }
+            )
+
         return 200, {
             "ok": True,
             "masked_qq": mask_user_id(sess.user_id),
             "selected_game_id": selected_game,
+            "available_channels": available_channels,
             "games": games_out,
         }
 
@@ -2575,8 +2602,15 @@ class UserTaskConfigWebController:
         raw_extra = payload.get("extra_options")
         extra_options = dict(raw_extra) if isinstance(raw_extra, dict) else None
 
-        # Per-user web config does NOT mutate auto_daily or gs_subscribe; users configure daily
-        # auto-execution exclusively via CloudGameUID chat commands (e.g. `<游戏触发词>开启自动每日`).
+        raw_auto_daily = payload.get("auto_daily")
+        auto_daily: bool | None = None
+        if raw_auto_daily is not None:
+            if not isinstance(raw_auto_daily, bool):
+                return 400, {"ok": False, "message": "auto_daily 必须为布尔值"}
+            auto_daily = raw_auto_daily
+
+        prev_acc = self.bindings.resolve_account(gid, sess.user_id, account_selector)
+        prev_auto_daily = bool(prev_acc.auto_daily) if prev_acc is not None else False
         updated, code = self.bindings.update_task_profile(
             gid,
             sess.user_id,
@@ -2584,10 +2618,23 @@ class UserTaskConfigWebController:
             tasks=tasks,
             task_configs=task_configs,
             extra_options=extra_options,
-            auto_daily=None,
+            auto_daily=auto_daily,
         )
         if code == "not_found" or updated is None:
             return 404, {"ok": False, "message": "未找到属于你的对应绑定账号"}
+        if code == "session_invalid":
+            return 400, {"ok": False, "message": "账号登录态已失效，请先重新登录后再开启自动每日"}
+        if auto_daily is not None and self.auto_daily_sync is not None:
+            try:
+                origin_source: dict[str, Any] | None = None
+                if sess.source_channel:
+                    origin_source = {
+                        "source": dict(sess.source_channel),
+                        "just_enabled": bool(auto_daily and not prev_auto_daily),
+                    }
+                await self.auto_daily_sync(gid, sess.user_id, updated, auto_daily, origin_source)
+            except Exception as exc:
+                logger.warning(f"[CloudGameUID] 同步网页自动每日订阅失败: {exc}")
 
         return 200, {
             "ok": True,

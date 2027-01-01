@@ -377,8 +377,8 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sess.claim_id, "")
                 self.assertIn("1***1", html_p1)
                 self.assertIn('"pin_is_set": true', html_p1)
-                # Editable auto-daily toggle removed; replaced with read-only status + QQ command hint
-                self.assertNotIn("autoDailyToggle", html_p1)
+                # Editable auto-daily toggle is available on the config page
+                self.assertIn("autoDailyToggle", html_p1)
                 self.assertIn("autoDailyStatusBadge", html_p1)
                 self.assertIn("autoDailyCmdHint", html_p1)
                 self.assertIn("开启自动每日", html_p1)
@@ -487,7 +487,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(st_cross, 404)
 
             # Save own config cleanly: enforces locked field, strips hidden scheduler keys,
-            # and IGNORES/PRESERVES `auto_daily` (does NOT enable auto_daily or call auto_daily_sync!)
+            # and applies explicit `auto_daily` changes from the web panel.
             st_save, saved_body = await ctrl.save_account_config(
                 sess.token,
                 {
@@ -503,25 +503,29 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 cookie_val=cfg_claim,
             )
             self.assertEqual(st_save, 200)
-            self.assertFalse(saved_body["account"]["auto_daily"])
+            self.assertTrue(saved_body["account"]["auto_daily"])
+            self.assertGreater(saved_body["account"]["auto_daily_order"], 0)
             self.assertTrue(saved_body["account"]["task_configs"]["DailyTask"]["Exit After Task"])
             self.assertFalse(saved_body["account"]["task_configs"]["DailyTask"]["Use Stamina"])
             self.assertNotIn("scheduled_tasks", saved_body["account"]["task_configs"]["DailyTask"])
-            self.assertEqual(sync_events, [])
+            self.assertEqual(
+                sync_events,
+                [("okww", "10001", "okww_10001_1", True, None)],
+            )
 
             # Verify disk persistence survives a brand-new CGMBindingStore reload
             reloaded_bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
             reloaded_acc = reloaded_bindings.resolve_account("okww", "10001", "okww_10001_1")
             assert reloaded_acc is not None
-            self.assertFalse(reloaded_acc.auto_daily)
+            self.assertTrue(reloaded_acc.auto_daily)
+            self.assertGreater(reloaded_acc.auto_daily_order, 0)
             self.assertEqual(reloaded_acc.tasks, ["DailyTask"])
             self.assertFalse(reloaded_acc.task_configs["DailyTask"]["Use Stamina"])
             self.assertTrue(reloaded_acc.task_configs["DailyTask"]["Exit After Task"])
             self.assertNotIn("scheduled_tasks", reloaded_acc.task_configs["DailyTask"])
             self.assertEqual(reloaded_acc.extra_options.get("workflow_name"), "daily_flow")
 
-            # Conversely, when auto_daily is enabled via CloudGameUID chat command (`set_auto_daily`),
-            # saving web personal config with `auto_daily: False` MUST preserve auto_daily=True & order!
+            # The web panel can also turn auto_daily off explicitly.
             bindings.set_auto_daily("okww", "10001", "okww_10001_1", enabled=True)
             before_acc = bindings.resolve_account("okww", "10001", "okww_10001_1")
             assert before_acc is not None
@@ -540,10 +544,35 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 cookie_val=cfg_claim,
             )
             self.assertEqual(st_preserve, 200)
-            self.assertTrue(preserve_body["account"]["auto_daily"])
-            self.assertEqual(preserve_body["account"]["auto_daily_order"], orig_order)
+            self.assertFalse(preserve_body["account"]["auto_daily"])
+            self.assertEqual(preserve_body["account"]["auto_daily_order"], 0)
             self.assertEqual(preserve_body["account"]["tasks"], ["DailyTask", "FarmEchoTask"])
-            self.assertEqual(sync_events, [])
+            self.assertEqual(len(sync_events), 2)
+            self.assertEqual(
+                sync_events[1],
+                ("okww", "10001", "okww_10001_1", False, None),
+            )
+
+            # Omitting auto_daily (older clients / chat-command enabled account) preserves it.
+            bindings.set_auto_daily("okww", "10001", "okww_10001_1", enabled=True)
+            before_acc = bindings.resolve_account("okww", "10001", "okww_10001_1")
+            assert before_acc is not None
+            orig_order = before_acc.auto_daily_order
+            self.assertTrue(before_acc.auto_daily)
+            self.assertGreater(orig_order, 0)
+            st_keep, keep_body = await ctrl.save_account_config(
+                sess.token,
+                {
+                    "game_id": "okww",
+                    "account_tag": "okww_10001_1",
+                    "tasks": ["DailyTask"],
+                },
+                cookie_val=cfg_claim,
+            )
+            self.assertEqual(st_keep, 200)
+            self.assertTrue(keep_body["account"]["auto_daily"])
+            self.assertEqual(keep_body["account"]["auto_daily_order"], orig_order)
+            self.assertEqual(len(sync_events), 2)
 
             # HTTPS cookie detection helper
             class _Req:

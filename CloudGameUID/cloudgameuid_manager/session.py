@@ -222,6 +222,7 @@ class CGMSessionManager:
         schema_cache: CGMSchemaCacheStore | None = None,
         quota_grace_seconds: float = DEFAULT_QUOTA_GRACE_SECONDS,
         on_account_tag_rotated: AccountTagRotatedCallback | None = None,
+        on_login_channel_bound: Callable[[str, str, CGMBoundAccount, dict[str, str]], Awaitable[None]] | None = None,
     ) -> None:
         self.bindings = bindings
         self.schedules = schedules
@@ -229,6 +230,7 @@ class CGMSessionManager:
         self.schema_cache = schema_cache
         self.quota_grace_seconds = max(0.0, float(quota_grace_seconds))
         self.on_account_tag_rotated = on_account_tag_rotated
+        self.on_login_channel_bound = on_login_channel_bound
         self._tracked: dict[str, TrackedCGMTask] = {}
         self._submitting_run_keys: set[tuple[str, str]] = set()
         self._lock = asyncio.Lock()
@@ -816,7 +818,7 @@ class CGMSessionManager:
         login_sess: UnifiedLoginSession,
     ) -> None:
         self.login_store.mark_done(login_sess.token)
-        await self._bind_account_with_tag_migration(
+        bound = await self._bind_account_with_tag_migration(
             tracked.game_id,
             tracked.user_id,
             tracked.alias,
@@ -824,6 +826,18 @@ class CGMSessionManager:
             set_active=True,
             session_valid=True,
         )
+        if tracked.source_channel and self.on_login_channel_bound is not None:
+            try:
+                await self.on_login_channel_bound(
+                    tracked.game_id,
+                    tracked.user_id,
+                    bound,
+                    dict(tracked.source_channel),
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"[CloudGameUID] 绑定登录来源通知渠道失败({tracked.game_id}/{bound.account_tag}): {exc}"
+                )
         if login_sess.last_cloud_quota.get("checked"):
             self.bindings.update_cloud_quota(
                 tracked.game_id,
@@ -1154,6 +1168,26 @@ class CGMSessionManager:
             + f"\n开始执行与执行完成时将自动 @ 通知你（单次上限 {format_duration(timeout_sec)}）。"
         )
 
+    async def probe_auto_daily_queue(
+        self,
+        client: CloudGameManagerClient,
+    ) -> tuple[bool, dict[str, object] | None, str]:
+        """执行一次健康检查与队列快照，供同一轮多个游戏的自动每日入队复用。"""
+        try:
+            await client.health()
+        except CGMClientError as exc:
+            return False, None, exc.message
+        snap: dict[str, object] | None = None
+        get_snap = getattr(client, "get_queue_snapshot", None)
+        if callable(get_snap):
+            try:
+                raw_snap = await get_snap(history_limit=0)
+                if isinstance(raw_snap, dict):
+                    snap = {str(key): value for key, value in raw_snap.items()}
+            except CGMClientError as exc:
+                logger.warning(f"[CloudGameUID] 自动每日查询队列快照失败，本轮跳过重复入队检查: {exc.message}")
+        return True, snap, ""
+
     async def enqueue_auto_daily_game(
         self,
         client: CloudGameManagerClient,
@@ -1162,6 +1196,7 @@ class CGMSessionManager:
         cmd_prefix: str,
         poll_interval: float,
         send_resolver: QueueSendResolver,
+        precheck: tuple[bool, dict[str, object] | None, str] | None = None,
     ) -> list[str]:
         gid = game_id.strip().lower()
         sched = self.schedules.get(gid)
@@ -1169,18 +1204,12 @@ class CGMSessionManager:
         if not queue:
             return [f"ℹ️ [{sched.display_name}] 当前没有已开启自动每日且登录态有效的账号。"]
 
-        try:
-            await client.health()
-        except CGMClientError as exc:
-            return [f"❌ [{sched.display_name}] 自动每日入队失败：无法连接 CloudGameManager（{exc.message}）"]
-
-        existing_snap: dict[str, Any] | None = None
-        get_snap = getattr(client, "get_queue_snapshot", None)
-        if callable(get_snap):
-            with suppress(CGMClientError):
-                raw_snap = await get_snap(history_limit=0)
-                if isinstance(raw_snap, dict):
-                    existing_snap = raw_snap
+        if precheck is None:
+            healthy, existing_snap, health_error = await self.probe_auto_daily_queue(client)
+        else:
+            healthy, existing_snap, health_error = precheck
+        if not healthy:
+            return [f"❌ [{sched.display_name}] 自动每日入队失败：无法连接 CloudGameManager（{health_error}）"]
 
         summaries: list[str] = []
         timeout_sec = sched.task_timeout_seconds

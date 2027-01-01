@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 import re
+from types import SimpleNamespace
 from typing import Any
 
 from gsuid_core.logger import logger
@@ -251,6 +252,67 @@ def _clean_opt_str(value: Any) -> str:
     return str(value).strip()
 
 
+_CHANNEL_SOURCE_FIELDS = (
+    "user_id",
+    "user_type",
+    "group_id",
+    "bot_id",
+    "bot_self_id",
+    "msg_id",
+    "WS_BOT_ID",
+    "unified_msg_origin",
+    "group_name",
+)
+
+
+def channel_source_from_event(ev: Any) -> dict[str, str]:
+    """把 QQ 事件里推送所需的会话字段提取为可持久化的字典。"""
+    if ev is None:
+        return {}
+    if isinstance(ev, dict):
+        return {key: _clean_opt_str(ev.get(key)) for key in _CHANNEL_SOURCE_FIELDS}
+    return {key: _clean_opt_str(getattr(ev, key, "")) for key in _CHANNEL_SOURCE_FIELDS}
+
+
+def channel_source_to_event(source: Any) -> Any | None:
+    """把保存的会话渠道字典还原成 upsert 订阅可用的事件对象。"""
+    if source is None:
+        return None
+    if not isinstance(source, dict):
+        return source
+    data = {key: _clean_opt_str(source.get(key)) for key in _CHANNEL_SOURCE_FIELDS}
+    if not data["user_id"] and not data["unified_msg_origin"]:
+        return None
+    return SimpleNamespace(**data)
+
+
+def private_channel_source(source: Any, user_id: str = "") -> dict[str, str]:
+    """根据来源渠道推导私聊推送目标（标准私聊 UMO: platform:FriendMessage:user_id）。"""
+    data = channel_source_from_event(source)
+    uid = _clean_opt_str(user_id) or data.get("user_id", "")
+    umo = data.get("unified_msg_origin", "")
+    data["user_id"] = uid
+    data["user_type"] = "direct"
+    data["group_id"] = ""
+    if any(anchor in umo for anchor in (":FriendMessage:", ":PrivateMessage:")):
+        return data
+    platform = ""
+    for anchor in (":GroupMessage:", ":GuildMessage:", ":PrivateMessage:", ":FriendMessage:"):
+        idx = umo.find(anchor)
+        if idx > 0:
+            platform = umo[:idx]
+            break
+    if not platform:
+        parts = umo.split(":")
+        if len(parts) >= 3:
+            platform = parts[0]
+    if not platform:
+        platform = _clean_opt_str(data.get("WS_BOT_ID")) or _clean_opt_str(data.get("bot_id"))
+    if platform and uid:
+        data["unified_msg_origin"] = f"{platform}:FriendMessage:{uid}"
+    return data
+
+
 def _get_active_bots() -> dict[str, Any]:
     try:
         from gsuid_core.gss import gss
@@ -400,10 +462,12 @@ async def upsert_auto_daily_subscribe(
     gs_subscribe: Any,
     subscribe_model: Any,
     logger_tag: str = "CloudGame",
+    force_channel: bool = False,
 ) -> str:
     """Create or safely update an auto-daily Subscribe record without clobbering group or WS_BOT_ID.
 
-    Returns the resolved push target label: ``当前群聊`` / ``沿用原群聊`` / ``私聊``.
+    Returns the resolved push target label: ``当前群聊`` / ``沿用原群聊`` / ``私聊``；
+    保存失败时返回空字符串并记录 warning，调用方不应把它当作成功标签展示。
     """
     ev_user_id = _clean_opt_str(getattr(ev, "user_id", None))
     ev_bot_id = _clean_opt_str(getattr(ev, "bot_id", None))
@@ -445,6 +509,11 @@ async def upsert_auto_daily_subscribe(
             )
             target_group_id: str | None = ev_group_id
             push_target = "当前群聊"
+        elif force_channel:
+            keeper = best_existing
+            target_user_type = "direct"
+            target_group_id = None
+            push_target = "私聊"
         else:
             group_rows = [row for row in existing if _is_valid_group_sub(row)]
             preserved_group = (
@@ -512,7 +581,7 @@ async def upsert_auto_daily_subscribe(
         return push_target
     except Exception as exc:
         logger.warning(f"[{logger_tag}] 保存自动每日推送订阅失败({uid}): {exc}")
-        return fallback_label
+        return ""
 
 
 async def migrate_auto_daily_subscribe(

@@ -12,7 +12,8 @@ from gsuid_core.subscribe import Subscribe, gs_subscribe
 from gsuid_core.sv import SV
 
 from .admin_api import CGMAdminController, register_cgm_admin_page_and_api
-from .bindings import CGMBindingStore, CGMBoundAccount
+from .bindings import CGMBindingStore, CGMBoundAccount, normalize_notify_channel_pref
+from .channels import CGMUserChannelStore
 from .client import CGMClientError, CloudGameManagerClient, close_cgm_http_clients
 from .pins import CGMUserPinStore
 from .schedules import (
@@ -45,6 +46,7 @@ from ..cloudgameuid_config.cg_config import (
 )
 from ..utils.resource.RESOURCE_PATH import (
     CGM_BINDINGS_PATH,
+    CGM_CHANNELS_PATH,
     CGM_PINS_PATH,
     CGM_SCHEDULES_PATH,
     CGM_SCHEMA_CACHE_PATH,
@@ -53,10 +55,13 @@ from ..utils.resource.RESOURCE_PATH import (
 from ..utils.sender import (
     SendFunc,
     build_command_regex,
+    channel_source_from_event,
+    channel_source_to_event,
     is_bot_owner,
     make_session_sender,
     mask_user_id,
     migrate_auto_daily_subscribe,
+    private_channel_source,
     resolve_auto_daily_subscribe_sender,
     upsert_auto_daily_subscribe,
 )
@@ -70,6 +75,7 @@ _BINDING_STORE = CGMBindingStore(CGM_BINDINGS_PATH)
 _SCHEDULE_STORE = CGMGameScheduleStore(CGM_SCHEDULES_PATH)
 _SCHEMA_CACHE = CGMSchemaCacheStore(CGM_SCHEMA_CACHE_PATH, ttl_seconds=300.0)
 _PIN_STORE = CGMUserPinStore(CGM_PINS_PATH)
+_CHANNEL_STORE = CGMUserChannelStore(CGM_CHANNELS_PATH)
 
 _AUTO_DAILY_SUB_PREFIX = "[云游戏CGM自动每日]"
 _GAME_DAILY_LOCKS: dict[str, asyncio.Lock] = {}
@@ -99,7 +105,40 @@ def _job_id_for_game(game_id: str) -> str:
 
 async def _register_auto_daily_subscribe(ev: Event, game_id: str, account: CGMBoundAccount) -> str:
     gid = game_id.strip().lower()
+    uid = str(getattr(ev, "user_id", "") or "")
+    pref = normalize_notify_channel_pref((account.extra_options or {}).get("auto_daily_notify_channel"))
+    if pref == "none":
+        await _remove_auto_daily_subscribe(None, gid, account, user_id=uid)
+        return "不推送"
     sub_name = _auto_daily_sub_name(gid, account.account_tag)
+    if pref == "private":
+        source = private_channel_source(channel_source_from_event(ev), uid)
+        target_ev = channel_source_to_event(source)
+        if target_ev is not None:
+            return await upsert_auto_daily_subscribe(
+                target_ev,
+                sub_name=sub_name,
+                uid=account.account_tag,
+                extra_message=f"{gid}:{account.alias}",
+                gs_subscribe=gs_subscribe,
+                subscribe_model=Subscribe,
+                logger_tag=f"CloudGameManager/{gid}",
+                force_channel=True,
+            )
+    if pref.startswith("channel:"):
+        resolved = _resolve_user_channel_source(uid, pref[len("channel:"):])
+        target_ev = channel_source_to_event(resolved) if resolved is not None else None
+        if target_ev is not None:
+            return await upsert_auto_daily_subscribe(
+                target_ev,
+                sub_name=sub_name,
+                uid=account.account_tag,
+                extra_message=f"{gid}:{account.alias}",
+                gs_subscribe=gs_subscribe,
+                subscribe_model=Subscribe,
+                logger_tag=f"CloudGameManager/{gid}",
+                force_channel=True,
+            )
     return await upsert_auto_daily_subscribe(
         ev,
         sub_name=sub_name,
@@ -132,11 +171,13 @@ async def _migrate_auto_daily_subscribe(
 
 async def _remove_auto_daily_subscribe(ev: Event | None, game_id: str, account: CGMBoundAccount, user_id: str = "") -> None:
     sub_name = _auto_daily_sub_name(game_id, account.account_tag)
-    with suppress(Exception):
+    try:
         if ev is not None:
             await gs_subscribe.delete_subscribe("single", sub_name, ev, uid=account.account_tag)
         elif user_id:
             await Subscribe.delete_row(user_id=str(user_id), task_name=sub_name, uid=account.account_tag)
+    except Exception as exc:
+        logger.warning(f"[CloudGameUID] 移除自动每日订阅失败({sub_name}): {exc}")
 
 
 async def _resolve_auto_daily_sender(game_id: str, user_id: str, account: CGMBoundAccount) -> SendFunc | None:
@@ -154,12 +195,129 @@ async def _resolve_auto_daily_sender(game_id: str, user_id: str, account: CGMBou
     )
 
 
+async def _sync_web_auto_daily_subscribe(
+    game_id: str,
+    user_id: str,
+    account: CGMBoundAccount,
+    enabled: bool,
+    origin_source: Any,
+) -> None:
+    """面板保存自动每日时同步推送订阅：关闭清理；开启按用户选择的渠道写入订阅。"""
+    if not enabled:
+        await _remove_auto_daily_subscribe(None, game_id, account, user_id=user_id)
+        return
+    pref = normalize_notify_channel_pref((account.extra_options or {}).get("auto_daily_notify_channel"))
+    if pref == "none":
+        await _remove_auto_daily_subscribe(None, game_id, account, user_id=user_id)
+        return
+    just_enabled = True
+    source: Any = origin_source
+    if isinstance(origin_source, dict) and isinstance(origin_source.get("source"), dict):
+        source = origin_source.get("source")
+        just_enabled = bool(origin_source.get("just_enabled", True))
+    if pref.startswith("channel:"):
+        source = _resolve_user_channel_source(str(user_id), pref[len("channel:"):])
+        if source is None:
+            return
+    elif pref == "private":
+        source = private_channel_source(source, str(user_id))
+    elif not just_enabled:
+        # 自动绑定仅在真正开启自动每日时采用本次来源；之后换个群打开配置页保存不会改绑
+        sub_name = _auto_daily_sub_name(game_id.strip().lower(), account.account_tag)
+        try:
+            existing = await gs_subscribe.get_subscribe(sub_name, uid=account.account_tag)
+        except Exception:
+            existing = []
+        if existing:
+            return
+    ev = channel_source_to_event(source)
+    if ev is None:
+        return
+    await upsert_auto_daily_subscribe(
+        ev,
+        sub_name=_auto_daily_sub_name(game_id, account.account_tag),
+        uid=account.account_tag,
+        extra_message=f"{game_id.strip().lower()}:{account.alias}",
+        gs_subscribe=gs_subscribe,
+        subscribe_model=Subscribe,
+        logger_tag=f"CloudGameManager/{game_id.strip().lower()}",
+        force_channel=True,
+    )
+    if pref == "auto" and just_enabled:
+        src_data = channel_source_from_event(source)
+        if str(src_data.get("user_type") or "").lower() == "direct" or not src_data.get("group_id"):
+            bound_pref = "private"
+        else:
+            key = _CHANNEL_STORE.channel_key(src_data)
+            if key:
+                await _CHANNEL_STORE.record_async(str(user_id), src_data)
+                bound_pref = "channel:" + key
+            else:
+                bound_pref = ""
+        if bound_pref:
+            _BINDING_STORE.set_auto_daily_notify_channel(
+                game_id.strip().lower(),
+                str(user_id),
+                account.account_tag,
+                bound_pref,
+            )
+            extra = dict(account.extra_options or {})
+            extra["auto_daily_notify_channel"] = bound_pref
+            account.extra_options = extra
+
+
+async def _bind_login_auto_daily_channel(
+    game_id: str,
+    user_id: str,
+    account: CGMBoundAccount,
+    source_channel: dict[str, str],
+) -> None:
+    """登录成功后把该账号的自动每日通知渠道绑定到本次登录来源（或私聊偏好）。"""
+    if not source_channel:
+        return
+    pref = normalize_notify_channel_pref((account.extra_options or {}).get("auto_daily_notify_channel"))
+    if pref == "none":
+        await _remove_auto_daily_subscribe(None, game_id, account, user_id=str(user_id))
+        return
+    gid = game_id.strip().lower()
+    sub_name = _auto_daily_sub_name(gid, account.account_tag)
+    if pref.startswith("channel:"):
+        resolved = _resolve_user_channel_source(str(user_id), pref[len("channel:"):])
+        if resolved is None:
+            return
+        source: Any = resolved
+    elif pref == "private":
+        source = private_channel_source(source_channel, str(user_id))
+    else:
+        try:
+            existing = await gs_subscribe.get_subscribe(sub_name, uid=account.account_tag)
+        except Exception:
+            existing = []
+        if existing:
+            return
+        source = dict(source_channel)
+    ev = channel_source_to_event(source)
+    if ev is None:
+        return
+    await upsert_auto_daily_subscribe(
+        ev,
+        sub_name=sub_name,
+        uid=account.account_tag,
+        extra_message=f"{gid}:{account.alias}",
+        gs_subscribe=gs_subscribe,
+        subscribe_model=Subscribe,
+        logger_tag=f"CloudGameManager/{gid}",
+        force_channel=True,
+    )
+
+
 _SESSION_MANAGER = CGMSessionManager(
     bindings=_BINDING_STORE,
     schedules=_SCHEDULE_STORE,
     login_store=CGM_LOGIN_STORE,
     schema_cache=_SCHEMA_CACHE,
     on_account_tag_rotated=_migrate_auto_daily_subscribe,
+    on_login_channel_bound=_bind_login_auto_daily_channel,
 )
 
 
@@ -246,6 +404,36 @@ def sync_all_game_schedules() -> None:
 
 # ── Web Controllers & Route Registration ──
 
+
+def _resolve_user_channel_source(user_id: str, key: str) -> dict[str, str] | None:
+    row = _CHANNEL_STORE.resolve(user_id, key)
+    if row is not None:
+        return row
+    wanted = str(key or "").strip()
+    if not wanted:
+        return None
+    # gsuid_core 没有 unified_msg_origin；group:<group_id>:<bot_id>:<bot_self_id>:<WS_BOT_ID> 可还原
+    if wanted.startswith("group:"):
+        parts = wanted.split(":")
+        if len(parts) >= 2 and parts[1].strip():
+            return {
+                "key": wanted,
+                "user_id": str(user_id),
+                "user_type": "group",
+                "group_id": parts[1],
+                "bot_id": parts[2] if len(parts) > 2 else "",
+                "bot_self_id": parts[3] if len(parts) > 3 else "",
+                "WS_BOT_ID": parts[4] if len(parts) > 4 else "",
+                "msg_id": "",
+                "unified_msg_origin": "",
+                "group_name": "",
+            }
+    return None
+
+
+def _list_user_channels(user_id: str) -> list[dict[str, str]]:
+    return _CHANNEL_STORE.list_channels(user_id)
+
 _LOGIN_CONTROLLER = UnifiedLoginWebController(CGM_LOGIN_STORE, pin_store=_PIN_STORE, bindings=_BINDING_STORE)
 _CONFIG_CONTROLLER = UserTaskConfigWebController(
     store=CGM_CONFIG_STORE,
@@ -254,6 +442,8 @@ _CONFIG_CONTROLLER = UserTaskConfigWebController(
     schema_cache=_SCHEMA_CACHE,
     client_factory=_build_client,
     pin_store=_PIN_STORE,
+    auto_daily_sync=_sync_web_auto_daily_subscribe,
+    channel_lister=_list_user_channels,
 )
 _ADMIN_CONTROLLER = CGMAdminController(
     schedules=_SCHEDULE_STORE,
@@ -438,6 +628,7 @@ def _format_game_help(game_id: str) -> str:
 async def issue_user_config_link(bot: Bot, ev: Event, game_id: str = "") -> None:
     user_id = str(ev.user_id)
     is_group = _is_group_event(ev)
+    await _CHANNEL_STORE.record_async(user_id, channel_source_from_event(ev))
     public_url = resolve_public_base_url(get_cgm_public_url())
     if not public_url:
         await bot.send(
@@ -699,6 +890,7 @@ async def handle_game_command(bot: Bot, ev: Event, game_id: str, action: str, re
     sched = _SCHEDULE_STORE.get(gid)
     cmd = sched.trigger
     user_id = str(ev.user_id)
+    await _CHANNEL_STORE.record_async(user_id, channel_source_from_event(ev))
     user_pm = getattr(ev, "user_pm", 6)
     is_group = _is_group_event(ev)
 
@@ -782,6 +974,13 @@ async def handle_game_command(bot: Bot, ev: Event, game_id: str, action: str, re
             await bot.send(f"⚠️ 账号【{acc.alias}】登录态已失效，请先发送 {cmd}重新登录 {acc.alias}。")
             return
         push_target = await _register_auto_daily_subscribe(ev, gid, acc)
+        if not push_target:
+            await bot.send(
+                f"✅ 已开启 [{sched.display_name}] 账号【{acc.alias}】的自动每日"
+                f"（每天 {sched.auto_daily_time} 入队执行，但推送订阅保存失败，"
+                f"可稍后再次发送 {cmd}自动每日 开启 重试）。"
+            )
+            return
         await bot.send(
             f"✅ 已开启 [{sched.display_name}] 账号【{acc.alias}】的自动每日"
             f"（每天 {sched.auto_daily_time} 入队执行，推送位置：{push_target}）。"
@@ -1397,6 +1596,7 @@ async def handle_cg_unified_action(bot: Bot, ev: Event, action: str, rest: str, 
     """Handle CloudGameManager-backed unified `cg` commands; returns True if handled."""
     user_id = str(ev.user_id)
     user_pm = getattr(ev, "user_pm", 6)
+    await _CHANNEL_STORE.record_async(user_id, channel_source_from_event(ev))
 
     if action == "reset_pin":
         await bot.send(reset_user_pin(user_id, cmd_hint=cmd))

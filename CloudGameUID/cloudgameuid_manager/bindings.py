@@ -16,6 +16,17 @@ from .schedules import (
 from ..utils.sender import sanitize_token
 
 
+def normalize_notify_channel_pref(raw: Any) -> str:
+    """规范化通知渠道偏好；channel:<umo> 里的群标识保留原始大小写。"""
+    value = str(raw or "auto").strip()
+    lower = value.lower()
+    if lower in ("auto", "private", "none"):
+        return lower
+    if lower.startswith("channel:"):
+        return "channel:" + value[len("channel:"):]
+    return "auto"
+
+
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
@@ -500,6 +511,39 @@ class CGMBindingStore(JsonStore):
             self._write_raw(payload)
             return target, "ok"
 
+    def set_auto_daily_notify_channel(
+        self,
+        game_id: str,
+        user_id: str,
+        account_tag: str,
+        channel: str,
+    ) -> CGMBoundAccount | None:
+        """记录账号已绑定的自动每日通知渠道（auto / private / none / channel:<key>）。"""
+        gid = str(game_id or "").strip().lower()
+        uid = str(user_id)
+        tag = str(account_tag or "").strip()
+        clean = normalize_notify_channel_pref(channel)
+        with self._lock:
+            payload = self._read_raw()
+            users = self._game_users_locked(payload, gid)
+            accounts, active_alias = self._parse_user_entry(gid, users.get(uid))
+            target: CGMBoundAccount | None = None
+            for acc in accounts:
+                if acc.account_tag == tag:
+                    target = acc
+                    break
+            if target is None:
+                return None
+            extra = dict(target.extra_options or {})
+            extra["auto_daily_notify_channel"] = clean
+            target.extra_options = extra
+            users[uid] = {
+                "active_alias": active_alias,
+                "accounts": [acc.to_dict() for acc in accounts],
+            }
+            self._write_raw(payload)
+            return target
+
     def update_task_profile(
         self,
         game_id: str,
@@ -558,6 +602,14 @@ class CGMBindingStore(JsonStore):
                     cleaned_extra["use_paid_time"] = bool(extra_options["use_paid_time"])
                 elif "use_paid_time" in (target.extra_options or {}):
                     cleaned_extra["use_paid_time"] = bool(target.extra_options["use_paid_time"])
+                if "auto_daily_notify_channel" in extra_options:
+                    cleaned_extra["auto_daily_notify_channel"] = normalize_notify_channel_pref(
+                        extra_options.get("auto_daily_notify_channel")
+                    )
+                elif "auto_daily_notify_channel" in (target.extra_options or {}):
+                    cleaned_extra["auto_daily_notify_channel"] = normalize_notify_channel_pref(
+                        target.extra_options.get("auto_daily_notify_channel")
+                    )
                 target.extra_options = cleaned_extra
 
             users[uid] = {
