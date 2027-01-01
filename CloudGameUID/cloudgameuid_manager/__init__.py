@@ -404,6 +404,33 @@ def sync_all_game_schedules() -> None:
 
 # ── Web Controllers & Route Registration ──
 
+async def _launch_config_inline_login(
+    *,
+    user_id: str,
+    game_id: str,
+    alias: str | None,
+    is_group: bool,
+    source_channel: dict[str, str] | None = None,
+    force_relogin: bool = False,
+) -> dict[str, Any]:
+    client = _build_client()
+    return await _SESSION_MANAGER.start_inline_login(
+        client,
+        game_id=game_id,
+        user_id=user_id,
+        requested_alias=alias,
+        login_ttl=get_cgm_login_ttl(),
+        is_group=is_group,
+        require_chat_confirm=get_cgm_group_login_require_confirm(),
+        poll_interval=min(3.0, get_cgm_poll_interval()),
+        source_channel=source_channel,
+        force_relogin=force_relogin,
+    )
+
+
+def _poll_config_inline_login(request_id: str, user_id: str = "") -> dict[str, Any] | None:
+    return _SESSION_MANAGER.get_inline_login_result(request_id, user_id)
+
 
 def _resolve_user_channel_source(user_id: str, key: str) -> dict[str, str] | None:
     row = _CHANNEL_STORE.resolve(user_id, key)
@@ -434,6 +461,20 @@ def _resolve_user_channel_source(user_id: str, key: str) -> dict[str, str] | Non
 def _list_user_channels(user_id: str) -> list[dict[str, str]]:
     return _CHANNEL_STORE.list_channels(user_id)
 
+
+async def _cancel_config_inline_login(
+    *,
+    request_id: str,
+    login_token: str,
+    user_id: str = "",
+) -> bool:
+    return await _SESSION_MANAGER.cancel_inline_login(
+        request_id=request_id,
+        login_token=login_token,
+        user_id=user_id,
+    )
+
+
 _LOGIN_CONTROLLER = UnifiedLoginWebController(CGM_LOGIN_STORE, pin_store=_PIN_STORE, bindings=_BINDING_STORE)
 _CONFIG_CONTROLLER = UserTaskConfigWebController(
     store=CGM_CONFIG_STORE,
@@ -443,6 +484,10 @@ _CONFIG_CONTROLLER = UserTaskConfigWebController(
     client_factory=_build_client,
     pin_store=_PIN_STORE,
     auto_daily_sync=_sync_web_auto_daily_subscribe,
+    login_store=CGM_LOGIN_STORE,
+    login_launcher=_launch_config_inline_login,
+    login_poller=_poll_config_inline_login,
+    login_canceller=_cancel_config_inline_login,
     channel_lister=_list_user_channels,
 )
 _ADMIN_CONTROLLER = CGMAdminController(
@@ -625,7 +670,14 @@ def _format_game_help(game_id: str) -> str:
     )
 
 
-async def issue_user_config_link(bot: Bot, ev: Event, game_id: str = "") -> None:
+async def issue_user_config_link(
+    bot: Bot,
+    ev: Event,
+    game_id: str = "",
+    *,
+    open_login: bool = False,
+    alias: str = "",
+) -> None:
     user_id = str(ev.user_id)
     is_group = _is_group_event(ev)
     await _CHANNEL_STORE.record_async(user_id, channel_source_from_event(ev))
@@ -638,33 +690,35 @@ async def issue_user_config_link(bot: Bot, ev: Event, game_id: str = "") -> None
         return
 
     user_games = _BINDING_STORE.list_user_games(user_id)
-    if not user_games:
-        await bot.send("📭 你还没有绑定任何云游戏账号，请先发送登录指令（如 okww登录 / cg登录 okww）完成绑定。")
-        return
-
-    target_gid = game_id.strip().lower()
-    if target_gid and target_gid not in user_games:
-        sched = _SCHEDULE_STORE.get(target_gid)
-        await bot.send(f"📭 你还没有绑定 [{sched.display_name}] 账号，请先发送 {sched.trigger}登录 完成绑定。")
+    target_gid = _SCHEDULE_STORE.resolve_game_id(game_id) if game_id.strip() else ""
+    if game_id.strip() and not target_gid:
+        await bot.send(
+            f"❌ 未识别的游戏「{game_id.strip()}」，可选：okww / m7a / okef / oknte / bgi / zzz。"
+        )
         return
     if not target_gid:
-        target_gid = next(iter(user_games.keys()))
+        target_gid = next(iter(user_games.keys()), "")
 
     ttl = get_cgm_config_ttl()
     sess = CGM_CONFIG_STORE.create(
         user_id=user_id,
         initial_game_id=target_gid,
+        open_login=open_login,
+        login_alias=alias,
         ttl_seconds=ttl,
         source_is_group=is_group,
+        source_channel=channel_source_from_event(ev),
+        owner_name=str(getattr(ev, "sender_name", "") or "").strip(),
     )
     config_url = f"{public_url}{CGM_USER_ROUTE_PREFIX}/config/{sess.token}"
-    sched = _SCHEDULE_STORE.get(target_gid)
+    sched = _SCHEDULE_STORE.get(target_gid) if target_gid else None
     msg = build_config_link_message(
         user_id=user_id,
-        game_label=sched.display_name,
+        game_label=sched.display_name if sched is not None else "个人中心",
         config_url=config_url,
         ttl_seconds=ttl,
         is_group=is_group,
+        open_login=open_login,
     )
     await bot.send(msg)
 

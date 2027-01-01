@@ -27,7 +27,7 @@ def cleanup_temp_files() -> None:
     """Remove leftover temporary QR files inside TEMP_PATH."""
     if not TEMP_PATH.is_dir():
         return
-    for pattern in ("okww_login_*.gif", "cgm_login_*.gif"):
+    for pattern in ("okww_login_*.gif", "cgm_login_*.gif", "cgm_login_*.png"):
         for item in TEMP_PATH.glob(pattern):
             try:
                 item.unlink(missing_ok=True)
