@@ -1030,8 +1030,8 @@ class CGMSessionManager:
                     self._tracked.pop(tracked.cgm_task_id, None)
             msg = (
                 f"✅ 检测到 [{tracked.game_label}] 账号【{tracked.alias}】已有有效登录态！\n"
-                f"已绑定并设为当前账号，可直接发送 {tracked.cmd_prefix}运行 或 {tracked.cmd_prefix}任务配置。\n"
-                f"如需换号重登，请发送 {tracked.cmd_prefix}重新登录 {tracked.alias}。"
+                f"已绑定并设为当前账号，可直接发送 {tracked.cmd_prefix}运行 或 {tracked.cmd_prefix}个人中心。\n"
+                f"如需换号重登，请发送 {tracked.cmd_prefix}个人中心 打开网页重新添加账号。"
             )
             if inline_request_id:
                 self._set_inline_login_result(
@@ -1256,7 +1256,7 @@ class CGMSessionManager:
             tracked.send,
             tracked.user_id,
             f"✅ [{tracked.game_label}] 账号【{tracked.alias}】网页登录成功并已绑定！（耗时 {elapsed}）\n"
-            f"接下来可发送 {tracked.cmd_prefix}任务配置 自定义你的专属每日任务，或发送 {tracked.cmd_prefix}运行 立即执行。",
+            f"接下来可发送 {tracked.cmd_prefix}个人中心 自定义你的专属每日任务，或发送 {tracked.cmd_prefix}运行 立即执行。",
             logger_tag=tracked.game_label,
         )
 
@@ -1465,7 +1465,7 @@ class CGMSessionManager:
         if not account.session_valid:
             return (
                 f"⚠️ 账号【{account.alias}】的 [{sched.display_name}] 登录态已失效，"
-                f"请先发送 {cmd_prefix}重新登录 {account.alias}。"
+                f"请先发送 {cmd_prefix}个人中心 打开网页重新登录。"
             )
 
         dedup_key = (gid, str(user_id))
@@ -1830,7 +1830,7 @@ class CGMSessionManager:
                     )
                     msg = (
                         f"🔐 {auto_tag}[{tracked.game_label}] 账号【{tracked.alias}】登录态已过期，"
-                        f"请发送 {tracked.cmd_prefix}重新登录 {tracked.alias} 重新登录。"
+                        f"请发送 {tracked.cmd_prefix}个人中心 打开网页重新登录。"
                     )
                 else:
                     msg = (
@@ -1922,7 +1922,7 @@ class CGMSessionManager:
                 lines.append("⏳ 等待登录：空")
 
         if waiting or login_waiting:
-            lines.append(f"💡 发送 {cmd_prefix}取消[序号/#ID] 可取消排队，主人发送 {cmd_prefix}强停 / {cmd_prefix}强停全部 可中断当前任务。")
+            lines.append(f"💡 发送 {cmd_prefix}任务 取消[序号/#ID] 可取消排队，管理员发送 {cmd_prefix}任务 清空 / {cmd_prefix}任务 强停全部 可管理队列。")
         return "\n".join(lines)
 
     async def stop_current(
@@ -1968,7 +1968,7 @@ class CGMSessionManager:
             if game_id and all(str(it.get("game_id") or "").lower() != game_id.lower() for _, it in candidates):
                 running_games = " / ".join(str(it.get("game_id") or "") for _, it in candidates)
                 return f"ℹ️ 当前运行的是 [{running_games}]，非当前游戏，未予停止。跨游戏强停请使用 cg强停。"
-            return "⏳ 当前正在执行其他用户的云游戏任务，仅本人或 Bot 主人可停止。"
+            return "⏳ 当前正在执行其他用户的云游戏任务，仅本人或管理员可停止。"
 
         pool, cur = chosen
         try:
@@ -1995,8 +1995,13 @@ class CGMSessionManager:
         task_waiting = [w for w in (snap.get("waiting") or []) if isinstance(w, dict)]
         login_waiting = [w for w in (snap.get("login_waiting") or []) if isinstance(w, dict)]
         waiting = [*task_waiting, *login_waiting]
-        if not waiting:
-            return "📭 当前等待队列为空。"
+        active: list[dict[str, Any]] = []
+        for key in ("current", "login_current"):
+            item = snap.get(key)
+            if isinstance(item, dict):
+                active.append(item)
+        if not waiting and not active:
+            return "📭 当前等待队列与正在执行的任务均为空。"
 
         query = (selector or "").strip()
         targets: list[dict[str, Any]] = []
@@ -2013,12 +2018,17 @@ class CGMSessionManager:
                         chosen = item
                         break
             if chosen is None:
-                return f"❌ 未在等待队列中找到任务「{query}」。"
+                for item in active:
+                    if str(item.get("task_id") or "") == tid_query:
+                        chosen = item
+                        break
+            if chosen is None:
+                return f"❌ 未在等待队列或正在执行的任务中找到任务「{query}」。"
             if game_id and str(chosen.get("game_id") or "").lower() != game_id.lower():
                 return f"❌ 任务 #{chosen.get('task_id')} 不属于 {game_id}。"
             req = chosen.get("requester") if isinstance(chosen.get("requester"), dict) else {}
             if str(req.get("user_id") or "") != str(user_id) and not owner:
-                return "❌ 仅允许取消自己的排队任务，或由 Bot 主人取消。"
+                return "❌ 仅允许取消自己的排队任务，或由管理员取消。"
             targets.append(chosen)
         else:
             for item in waiting:
@@ -2027,18 +2037,35 @@ class CGMSessionManager:
                 match_game = (game_id is None) or (str(item.get("game_id") or "").lower() == game_id.lower())
                 if match_user and match_game:
                     targets.append(item)
+            for item in active:
+                if str(item.get("kind") or "").lower() != "login_session":
+                    continue
+                req = item.get("requester") if isinstance(item.get("requester"), dict) else {}
+                match_user = str(req.get("user_id") or "") == str(user_id)
+                match_game = (game_id is None) or (str(item.get("game_id") or "").lower() == game_id.lower())
+                if (match_user or owner) and match_game:
+                    targets.append(item)
 
         if not targets:
             return "📭 等待队列中没有属于你的任务。"
 
         cancelled_ids: list[str] = []
+        failed: list[str] = []
         for item in targets:
             tid = str(item.get("task_id") or "")
-            if tid:
-                with suppress(CGMClientError):
-                    await client.cancel_task(tid, reason="cancelled by user")
-                    cancelled_ids.append(f"#{tid}")
-        return f"✅ 已取消排队任务：{', '.join(cancelled_ids)}"
+            if not tid:
+                continue
+            try:
+                await client.cancel_task(tid, reason="cancelled by user")
+                cancelled_ids.append(f"#{tid}")
+            except CGMClientError as exc:
+                failed.append(f"#{tid}（{exc.message}）")
+        if not cancelled_ids:
+            return f"❌ 取消失败：{', '.join(failed) or '未知错误'}"
+        msg = f"✅ 已取消排队任务或登录会话：{', '.join(cancelled_ids)}"
+        if failed:
+            msg += f"\n⚠️ 部分取消失败：{', '.join(failed)}"
+        return msg
 
     async def clear_queue(
         self,
@@ -2048,7 +2075,7 @@ class CGMSessionManager:
         stop_active: bool = False,
     ) -> str:
         if not is_bot_owner(user_pm):
-            return "❌ 仅 Bot 主人可清空共享队列。"
+            return "❌ 仅管理员可清空共享队列。"
         parts: list[str] = []
         try:
             res = await client.clear_waiting_queue(pool="all")
