@@ -479,7 +479,7 @@ async def issue_user_config_link(bot: Bot, ev: Event, game_id: str = "") -> None
 
 
 def reset_user_pin(user_id: str, cmd_hint: str = "cg") -> str:
-    """Verification-free reset of a user's 4-digit web PIN and revocation of active web links."""
+    """Verification-free reset of a user's web PIN and revocation of active web links."""
     uid = str(user_id)
     existed = _PIN_STORE.reset_pin(uid)
     revoked_login = CGM_LOGIN_STORE.revoke_for_user(uid)
@@ -488,12 +488,12 @@ def reset_user_pin(user_id: str, cmd_hint: str = "cg") -> str:
     extra = f"（已自动作废 {revoked_total} 条进行中的旧网页链接）" if revoked_total else ""
     if existed:
         return (
-            f"✅ 已重置你的 4 位网页安全密码{extra}。\n"
-            f"请重新发送登录或任务配置指令（如 {cmd_hint}登录 / {cmd_hint}配置）打开新链接并设置新的 4 位数字密码。"
+            f"✅ 已重置你的网页安全密码{extra}。\n"
+            f"请重新发送登录或个人中心指令（如 {cmd_hint}登录 / {cmd_hint}个人中心）打开新链接并设置新的 4 位或 6 位数字密码。"
         )
     return (
-        f"ℹ️ 你当前尚未设置 4 位网页安全密码{extra}。\n"
-        f"发送登录或任务配置指令（如 {cmd_hint}登录 / {cmd_hint}配置）打开链接时即可直接设置新的 4 位数字密码。"
+        f"ℹ️ 你当前尚未设置网页安全密码{extra}。\n"
+        f"发送登录或个人中心指令（如 {cmd_hint}登录 / {cmd_hint}个人中心）打开链接时即可直接设置新的 4 位或 6 位数字密码。"
     )
 
 

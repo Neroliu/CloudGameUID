@@ -535,7 +535,7 @@ async def build_login_link_message(
         f"⏰ 有效期 {ttl_min} 分钟，登录完成后立即失效。",
     ]
     lines.append(
-        f"🔑 安全保护：首次打开请设置 4 位数字密码，后续凭该密码解锁并锁定当前浏览器会话；"
+        f"🔑 安全保护：首次打开请设置 4 位或 6 位数字密码，后续凭该密码解锁并锁定当前浏览器会话；"
         f"忘记密码可随时发送「{cmd_prefix}重置密码」无需验证重置。"
     )
     if is_group and require_chat_confirm:
@@ -590,12 +590,12 @@ def build_config_link_message(
 ) -> Any:
     ttl_min = max(1, round(ttl_seconds / 60.0))
     lines = [
-        f"⚙️ [{game_label}] 个人每日任务配置网页（专属 QQ {mask_user_id(user_id)}）",
-        f"打开链接自定义你的每日任务与任务详细选项：{config_url}",
+        headline,
+        action_line,
         f"⏰ 链接 {ttl_min} 分钟内有效，仅可修改你本人的账号任务配置（不含任何账号凭证）。",
     ]
     lines.append(
-        "🔑 安全保护：首次打开请设置 4 位数字密码，后续凭该密码解锁并锁定当前浏览器会话；"
+        "🔑 安全保护：首次打开请设置 4 位或 6 位数字密码，后续凭该密码解锁并锁定当前浏览器会话；"
         "忘记密码可随时发送「cg重置密码」无需验证重置。"
     )
     text = "\n".join(lines)
@@ -711,7 +711,7 @@ class UnifiedLoginWebController:
                     "ok": False,
                     "need_pin_verify": True,
                     "pin_is_set": self.pin_store.has_pin(session.user_id),
-                    "message": "请先输入 4 位数字安全密码解锁本次登录。",
+                    "message": "请先输入 4 位或 6 位数字安全密码解锁本次登录。",
                 },
             )
         return session, None
@@ -738,7 +738,8 @@ class UnifiedLoginWebController:
             return code, payload, None
         candidate = str(pin_input or "").strip()
         if not is_valid_pin_format(candidate):
-            return 400, {"ok": False, "message": "请输入 4 位纯数字密码（例如 1234）"}, None
+            return 400, {"ok": False, "message": "请输入 4 位或 6 位纯数字密码（例如 1234 或 123456）"}, None
+        has_pin = self.pin_store.has_pin(session.user_id)
 
         new_claim: str | None = None
         pin_created = False
@@ -755,7 +756,7 @@ class UnifiedLoginWebController:
                         },
                         None,
                     )
-            if not self.pin_store.has_pin(session.user_id):
+            if not has_pin:
                 self.pin_store.set_pin(session.user_id, candidate)
                 pin_created = True
                 matched = True
@@ -773,7 +774,7 @@ class UnifiedLoginWebController:
 
         if matched:
             msg = (
-                "4 位安全密码已设置并锁定当前浏览器，请继续完成云游戏登录。"
+                "4 位或 6 位安全密码已设置并锁定当前浏览器，请继续完成云游戏登录。"
                 if pin_created
                 else "密码校验通过，请继续完成云游戏登录。"
             )
@@ -794,7 +795,7 @@ class UnifiedLoginWebController:
             403,
             {
                 "ok": False,
-                "message": "4 位密码不正确，请重试（忘记密码可在 QQ 发送「cg重置密码」无需验证重置）。",
+                "message": "密码不正确，请重试（忘记密码可在 QQ 发送「cg重置密码」无需验证重置）。",
             },
             None,
         )
@@ -2338,7 +2339,7 @@ class UserTaskConfigWebController:
                     "ok": False,
                     "need_pin_verify": True,
                     "pin_is_set": self.pin_store.has_pin(sess.user_id),
-                    "message": "请先输入 4 位数字安全密码解锁个人配置。",
+                    "message": "请先输入 4 位或 6 位数字安全密码解锁个人配置。",
                 },
             )
         return sess, None
@@ -2365,7 +2366,8 @@ class UserTaskConfigWebController:
             return code, payload, None
         candidate = str(pin_input or "").strip()
         if not is_valid_pin_format(candidate):
-            return 400, {"ok": False, "message": "请输入 4 位纯数字密码（例如 1234）"}, None
+            return 400, {"ok": False, "message": "请输入 4 位或 6 位纯数字密码（例如 1234 或 123456）"}, None
+        has_pin = self.pin_store.has_pin(sess.user_id)
 
         new_claim: str | None = None
         pin_created = False
@@ -2382,7 +2384,7 @@ class UserTaskConfigWebController:
                         },
                         None,
                     )
-            if not self.pin_store.has_pin(sess.user_id):
+            if not has_pin:
                 self.pin_store.set_pin(sess.user_id, candidate)
                 pin_created = True
                 matched = True
@@ -2400,7 +2402,7 @@ class UserTaskConfigWebController:
 
         if matched:
             msg = (
-                "4 位安全密码已设置并锁定当前浏览器，正在加载你的任务配置..."
+                "4 位或 6 位安全密码已设置并锁定当前浏览器，正在加载你的任务配置..."
                 if pin_created
                 else "密码校验通过，正在加载你的任务配置..."
             )
@@ -2421,7 +2423,7 @@ class UserTaskConfigWebController:
             403,
             {
                 "ok": False,
-                "message": "4 位密码不正确，请重试（忘记密码可在 QQ 发送「cg重置密码」无需验证重置）。",
+                "message": "密码不正确，请重试（忘记密码可在 QQ 发送「cg重置密码」无需验证重置）。",
             },
             None,
         )
