@@ -5,9 +5,9 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import json
 from pathlib import Path
-import threading
 from typing import Any
 
+from .jsonstore import JsonStore
 from .schedules import (
     DEFAULT_GAME_METADATA,
     filter_allowed_task_configs,
@@ -93,7 +93,7 @@ class CGMBoundAccount:
         if isinstance(raw_task_configs, dict):
             for tid, cfg in raw_task_configs.items():
                 if str(tid).strip() and isinstance(cfg, dict):
-                    task_configs[str(tid).strip()] = deepcopy(cfg)
+                    task_configs[str(tid).strip()] = cfg
         task_configs = filter_allowed_task_configs(gid, task_configs)
         raw_extra = raw.get("extra_options")
         extra_options = deepcopy(raw_extra) if isinstance(raw_extra, dict) else {}
@@ -118,26 +118,40 @@ class CGMBoundAccount:
         return asdict(self)
 
 
-class CGMBindingStore:
+class CGMBindingStore(JsonStore):
     """Thread-safe atomic JSON store mapping (game_id, user_id) to accounts & per-user task configs."""
 
     def __init__(self, path: Path) -> None:
-        self.path = path
-        self._lock = threading.RLock()
-        self._cache: dict[str, Any] | None = None
-        self._cache_mtime_ns: int | None = None
+        super().__init__(path)
         self._sanitized_migrated: bool = False
+        # F31 延迟迁移会破坏测试（构造后立即检查磁盘已清洗），因此保留构造期迁移。
         if self.path.is_file():
             self.migrate_sanitized_configs()
 
-    @staticmethod
-    def _empty_payload() -> dict[str, Any]:
+    def _empty_payload(self) -> dict[str, object]:
         return {
             "games": {},
             "queue_seq": 0,
             "tag_seq": 0,
             "retired_tags": [],
         }
+
+    def _normalize_payload(self, raw: object) -> dict[str, object] | None:
+        if not isinstance(raw, dict) or not isinstance(raw.get("games"), dict):
+            return None
+        payload = {str(key): value for key, value in raw.items()}
+        if not isinstance(payload.get("queue_seq"), int):
+            payload["queue_seq"] = 0
+        if not isinstance(payload.get("tag_seq"), int):
+            payload["tag_seq"] = 0
+        if not isinstance(payload.get("retired_tags"), list):
+            payload["retired_tags"] = []
+        return payload
+
+    def _migrate_payload(self, payload: dict[str, object]) -> bool:
+        migrated = self._sanitize_payload_locked(payload)
+        self._sanitized_migrated = True
+        return migrated > 0
 
     def _sanitize_payload_locked(self, payload: dict[str, Any]) -> int:
         """Sanitize all bound accounts in-place and return the count of modified accounts."""
@@ -194,53 +208,6 @@ class CGMBindingStore:
             if migrated > 0:
                 self._write_raw(payload)
             return migrated
-
-    def _read_raw(self, *, run_migration: bool = True) -> dict[str, Any]:
-        if not self.path.is_file():
-            self._cache = self._empty_payload()
-            self._cache_mtime_ns = None
-            return deepcopy(self._cache)
-        try:
-            mtime_ns = self.path.stat().st_mtime_ns
-        except OSError:
-            return self._empty_payload()
-        if self._cache is not None and self._cache_mtime_ns == mtime_ns:
-            return deepcopy(self._cache)
-        try:
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return self._empty_payload()
-        if not isinstance(payload, dict) or not isinstance(payload.get("games"), dict):
-            return self._empty_payload()
-        if not isinstance(payload.get("queue_seq"), int):
-            payload["queue_seq"] = 0
-        if not isinstance(payload.get("tag_seq"), int):
-            payload["tag_seq"] = 0
-        if not isinstance(payload.get("retired_tags"), list):
-            payload["retired_tags"] = []
-        if run_migration:
-            migrated = self._sanitize_payload_locked(payload)
-            self._sanitized_migrated = True
-            if migrated > 0:
-                self._write_raw(payload)
-                return deepcopy(payload)
-        self._cache = deepcopy(payload)
-        self._cache_mtime_ns = mtime_ns
-        return payload
-
-    def _write_raw(self, payload: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.path.with_suffix(f"{self.path.suffix}.tmp")
-        tmp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        tmp_path.replace(self.path)
-        self._cache = deepcopy(payload)
-        try:
-            self._cache_mtime_ns = self.path.stat().st_mtime_ns
-        except OSError:
-            self._cache_mtime_ns = None
 
     @staticmethod
     def _parse_user_entry(game_id: str, entry: Any) -> tuple[list[CGMBoundAccount], str]:
