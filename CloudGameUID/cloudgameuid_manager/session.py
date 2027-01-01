@@ -340,12 +340,27 @@ class CGMSessionManager:
         default_tasks: list[str],
         single_task_name: str | None = None,
         catalog_tasks: Any = None,
+        task_profile: str = "regular",
     ) -> tuple[str, dict[str, Any], str]:
         """Build CloudGameManager /api/queue/tasks payload including per-user task_config_overrides."""
         gid = game_id.strip().lower()
+        profile_key = str(task_profile or "regular").strip().lower()
+        if account is not None:
+            if profile_key == "daily":
+                profile_tasks = account.tasks
+                profile_configs = account.task_configs
+            elif account.regular_tasks:
+                profile_tasks = account.regular_tasks
+                profile_configs = account.regular_task_configs
+            else:
+                profile_tasks = account.tasks
+                profile_configs = account.task_configs
+        else:
+            profile_tasks = []
+            profile_configs = {}
         user_overrides = (
-            enforce_locked_task_configs(gid, filter_allowed_task_configs(gid, account.task_configs))
-            if (account is not None and account.task_configs)
+            enforce_locked_task_configs(gid, filter_allowed_task_configs(gid, profile_configs))
+            if profile_configs
             else {}
         )
         overrides = deepcopy(user_overrides)
@@ -375,7 +390,7 @@ class CGMSessionManager:
         else:
             kind = "run_tasks"
             sanitized_user_tasks = (
-                filter_allowed_tasks(gid, account.tasks) if (account is not None and account.tasks) else []
+                filter_allowed_tasks(gid, profile_tasks) if profile_tasks else []
             )
             allowed_defaults = filter_allowed_tasks(gid, default_tasks) or list(default_tasks)
             tasks_to_run = sanitized_user_tasks if sanitized_user_tasks else allowed_defaults
@@ -1115,6 +1130,7 @@ class CGMSessionManager:
                 default_tasks=sched.default_tasks,
                 single_task_name=single_task_name,
                 catalog_tasks=catalog_tasks,
+                task_profile="regular",
             )
             timeout_sec = sched.task_timeout_seconds
             if sched.queue_timeout_seconds > 0:
@@ -1238,6 +1254,7 @@ class CGMSessionManager:
                 gid,
                 account,
                 default_tasks=sched.default_tasks,
+                task_profile="daily",
             )
             if sched.queue_timeout_seconds > 0:
                 payload["max_queue_time"] = sched.queue_timeout_seconds

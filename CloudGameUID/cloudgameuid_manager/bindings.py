@@ -73,6 +73,8 @@ class CGMBoundAccount:
     auto_daily_order: int = 0
     tasks: list[str] = field(default_factory=list)
     task_configs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    regular_tasks: list[str] = field(default_factory=list)
+    regular_task_configs: dict[str, dict[str, Any]] = field(default_factory=dict)
     extra_options: dict[str, Any] = field(default_factory=dict)
     last_cloud_quota: dict[str, Any] = field(default_factory=dict)
 
@@ -106,6 +108,22 @@ class CGMBoundAccount:
                 if str(tid).strip() and isinstance(cfg, dict):
                     task_configs[str(tid).strip()] = cfg
         task_configs = filter_allowed_task_configs(gid, task_configs)
+        raw_regular_tasks = raw.get("regular_tasks")
+        if isinstance(raw_regular_tasks, list):
+            cleaned_regular_tasks = [str(t).strip() for t in raw_regular_tasks if str(t).strip()]
+            regular_tasks = filter_allowed_tasks(gid, cleaned_regular_tasks)
+            if cleaned_regular_tasks and not regular_tasks:
+                meta = DEFAULT_GAME_METADATA.get(gid) or {}
+                regular_tasks = list(meta.get("default_tasks") or [])
+        else:
+            regular_tasks = []
+        raw_regular_configs = raw.get("regular_task_configs")
+        regular_task_configs: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_regular_configs, dict):
+            for tid, cfg in raw_regular_configs.items():
+                if str(tid).strip() and isinstance(cfg, dict):
+                    regular_task_configs[str(tid).strip()] = cfg
+        regular_task_configs = filter_allowed_task_configs(gid, regular_task_configs)
         raw_extra = raw.get("extra_options")
         extra_options = deepcopy(raw_extra) if isinstance(raw_extra, dict) else {}
         raw_quota = raw.get("last_cloud_quota")
@@ -121,6 +139,8 @@ class CGMBoundAccount:
             auto_daily_order=auto_daily_order,
             tasks=tasks,
             task_configs=enforce_locked_task_configs(gid, task_configs),
+            regular_tasks=regular_tasks,
+            regular_task_configs=enforce_locked_task_configs(gid, regular_task_configs),
             extra_options=extra_options,
             last_cloud_quota=last_cloud_quota,
         )
@@ -429,6 +449,8 @@ class CGMBindingStore(JsonStore):
                         auto_daily_order=existing.auto_daily_order,
                         tasks=list(existing.tasks),
                         task_configs=deepcopy(existing.task_configs),
+                        regular_tasks=list(existing.regular_tasks),
+                        regular_task_configs=deepcopy(existing.regular_task_configs),
                         extra_options=deepcopy(existing.extra_options),
                         last_cloud_quota=deepcopy(existing.last_cloud_quota),
                     )
@@ -552,10 +574,12 @@ class CGMBindingStore(JsonStore):
         *,
         tasks: list[str] | None = None,
         task_configs: dict[str, dict[str, Any]] | None = None,
+        regular_tasks: list[str] | None = None,
+        regular_task_configs: dict[str, dict[str, Any]] | None = None,
         extra_options: dict[str, Any] | None = None,
         auto_daily: bool | None = None,
     ) -> tuple[CGMBoundAccount | None, str]:
-        """Atomically update a user's per-account task list, per-task config overrides, and auto_daily."""
+        """Atomically update a user's daily/regular task profiles and auto_daily."""
         gid = str(game_id or "").strip().lower()
         uid = str(user_id)
         with self._lock:
@@ -590,6 +614,20 @@ class CGMBindingStore(JsonStore):
                 target.task_configs = enforce_locked_task_configs(
                     gid,
                     filter_allowed_task_configs(gid, task_configs),
+                )
+
+            if regular_tasks is not None:
+                cleaned_regular_tasks = [str(t).strip() for t in regular_tasks if str(t).strip()]
+                filtered_regular_tasks = filter_allowed_tasks(gid, cleaned_regular_tasks)
+                if cleaned_regular_tasks and not filtered_regular_tasks:
+                    meta = DEFAULT_GAME_METADATA.get(gid) or {}
+                    filtered_regular_tasks = list(meta.get("default_tasks") or [])
+                target.regular_tasks = filtered_regular_tasks
+
+            if regular_task_configs is not None:
+                target.regular_task_configs = enforce_locked_task_configs(
+                    gid,
+                    filter_allowed_task_configs(gid, regular_task_configs),
                 )
 
             if extra_options is not None:
@@ -651,6 +689,7 @@ class CGMBindingStore(JsonStore):
         selector: str | None,
         *,
         task_id: str | None = None,
+        profile: str | None = None,
     ) -> CGMBoundAccount | None:
         gid = str(game_id or "").strip().lower()
         uid = str(user_id)
@@ -661,11 +700,21 @@ class CGMBindingStore(JsonStore):
             target = self._resolve_in_accounts(accounts, active_alias, selector)
             if target is None:
                 return None
+            profile_key = str(profile or "").strip().lower()
             if task_id and task_id.strip():
-                target.task_configs.pop(task_id.strip(), None)
+                tid = task_id.strip()
+                if profile_key == "regular":
+                    target.regular_task_configs.pop(tid, None)
+                elif profile_key == "daily":
+                    target.task_configs.pop(tid, None)
+                else:
+                    target.task_configs.pop(tid, None)
+                    target.regular_task_configs.pop(tid, None)
             else:
                 target.tasks = []
                 target.task_configs = {}
+                target.regular_tasks = []
+                target.regular_task_configs = {}
                 target.extra_options = {}
             users[uid] = {
                 "active_alias": active_alias,

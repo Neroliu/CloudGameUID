@@ -2598,6 +2598,42 @@ class UserTaskConfigWebController:
                 clean_tid = str(tid).strip()
                 if clean_tid and isinstance(cfg, dict) and is_task_allowed_for_game(gid, clean_tid):
                     task_configs[clean_tid] = dict(cfg)
+        raw_regular_tasks = payload.get("regular_tasks")
+        regular_tasks: list[str] | None = None
+        if raw_regular_tasks is not None:
+            regular_list_err = _validate_task_name_list(raw_regular_tasks, "regular_tasks")
+            if regular_list_err:
+                return 400, {"ok": False, "message": regular_list_err}
+            cleaned_regular_tasks = [str(t).strip() for t in raw_regular_tasks if str(t).strip()]
+            disallowed_regular = [t for t in cleaned_regular_tasks if not is_task_allowed_for_game(gid, t)]
+            if disallowed_regular:
+                return 400, {
+                    "ok": False,
+                    "message": f"包含不允许配置的非日常/周常任务：{', '.join(disallowed_regular)}",
+                }
+            regular_tasks = filter_allowed_tasks(gid, cleaned_regular_tasks)
+
+        raw_regular_configs = payload.get("regular_task_configs")
+        regular_task_configs: dict[str, dict[str, Any]] | None = None
+        if raw_regular_configs is not None:
+            if not isinstance(raw_regular_configs, dict):
+                return 400, {"ok": False, "message": "regular_task_configs 必须为对象"}
+            if len(raw_regular_configs) > _MAX_TASK_CONFIG_ENTRIES:
+                return 400, {
+                    "ok": False,
+                    "message": f"regular_task_configs 条目过多（最多 {_MAX_TASK_CONFIG_ENTRIES} 个）",
+                }
+            regular_task_configs = {}
+            for tid, cfg in raw_regular_configs.items():
+                clean_tid = str(tid).strip()
+                if clean_tid and isinstance(cfg, dict) and is_task_allowed_for_game(gid, clean_tid):
+                    stripped = _strip_hidden_config_fields(cfg)
+                    if not isinstance(stripped, dict):
+                        continue
+                    config_err = _validate_config_value(stripped)
+                    if config_err:
+                        return 400, {"ok": False, "message": f"常驻任务 {clean_tid} 的配置不合法：{config_err}"}
+                    regular_task_configs[clean_tid] = stripped
 
         raw_extra = payload.get("extra_options")
         extra_options = dict(raw_extra) if isinstance(raw_extra, dict) else None
@@ -2617,6 +2653,8 @@ class UserTaskConfigWebController:
             account_selector,
             tasks=tasks,
             task_configs=task_configs,
+            regular_tasks=regular_tasks,
+            regular_task_configs=regular_task_configs,
             extra_options=extra_options,
             auto_daily=auto_daily,
         )
@@ -2656,10 +2694,11 @@ class UserTaskConfigWebController:
         gid = str(payload.get("game_id") or "").strip().lower()
         account_selector = str(payload.get("account_tag") or payload.get("alias") or "").strip()
         task_id = str(payload.get("task_id") or "").strip() or None
+        profile = str(payload.get("profile") or "").strip().lower() or None
         if not gid or not account_selector:
             return 400, {"ok": False, "message": "缺少 game_id 或 account_tag"}
 
-        updated = self.bindings.reset_task_profile(gid, sess.user_id, account_selector, task_id=task_id)
+        updated = self.bindings.reset_task_profile(gid, sess.user_id, account_selector, task_id=task_id, profile=profile)
         if updated is None:
             return 404, {"ok": False, "message": "未找到属于你的对应绑定账号"}
 

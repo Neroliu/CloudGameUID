@@ -4475,6 +4475,8 @@ const stateResp = {
       auto_daily: false,
       tasks: ['FarmEchoTask'],
       task_configs: {},
+      regular_tasks: ['FarmEchoTask'],
+      regular_task_configs: {},
       extra_options: {},
     }],
   }],
