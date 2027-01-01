@@ -6,6 +6,7 @@ from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import time
 from typing import Any
@@ -52,6 +53,7 @@ EXIT_MAINTENANCE = 20
 EXIT_LOGIN_REQUIRED = 21
 _MAX_COMPLETION_WARNING_LEN = 200
 DEFAULT_QUOTA_GRACE_SECONDS = 12.0
+_QUOTA_PERSIST_MIN_INTERVAL_SECONDS = 30.0
 
 
 def _format_minutes_zh(total_minutes: int) -> str:
@@ -101,6 +103,18 @@ def _extract_cloud_quota(task: dict[str, Any]) -> dict[str, Any] | None:
     if isinstance(top, dict):
         return dict(top)
     return None
+
+
+def _quota_signature(quota: dict[str, object] | None) -> str:
+    """Stable signature of a quota snapshot, ignoring the volatile updated_at timestamp."""
+    if not isinstance(quota, dict):
+        return ""
+    return json.dumps(
+        {key: value for key, value in quota.items() if key != "updated_at"},
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    )
 
 
 def _is_no_playtime_result(task: dict[str, Any]) -> bool:
@@ -235,6 +249,29 @@ class CGMSessionManager:
         self._tracked: dict[str, TrackedCGMTask] = {}
         self._submitting_run_keys: set[tuple[str, str]] = set()
         self._lock = asyncio.Lock()
+    async def _save_cloud_quota(
+        self,
+        game_id: str,
+        user_id: str,
+        account_tag: str,
+        quota: dict[str, object] | None,
+    ) -> None:
+        """在线程池里保存配额快照；写盘失败只记日志，不打断任务通知流程。"""
+        if not isinstance(quota, dict) or not quota.get("checked"):
+            return
+        try:
+            await asyncio.to_thread(
+                self.bindings.update_cloud_quota,
+                game_id,
+                user_id,
+                account_tag,
+                quota,
+            )
+        except OSError as exc:
+            logger.warning(f"[CloudGameUID] 保存 [{game_id}] 账号【{account_tag}】云游戏配额失败: {exc!r}")
+
+    async def _persist_cloud_quota(self, tracked: TrackedCGMTask, quota: dict[str, object] | None) -> None:
+        await self._save_cloud_quota(tracked.game_id, tracked.user_id, tracked.account_tag, quota)
 
     async def _bind_account_with_tag_migration(
         self,
@@ -682,13 +719,8 @@ class CGMSessionManager:
                 session_valid=True,
             )
             if initial_quota and initial_quota.get("checked"):
-                self.bindings.update_cloud_quota(
-                    gid,
-                    tracked.user_id,
-                    tracked.account_tag,
-                    initial_quota,
-                )
             with suppress(CGMClientError):
+                await self._persist_cloud_quota(tracked, initial_quota)
                 await client.complete_login_session(tracked.cgm_task_id, result={"reused": True})
             async with self._lock:
                 self._tracked.pop(tracked.cgm_task_id, None)
@@ -757,6 +789,8 @@ class CGMSessionManager:
         *,
         poll_interval: float,
     ) -> None:
+        last_quota_key = ""
+        last_quota_write_at = 0.0
         try:
             while True:
                 await asyncio.sleep(max(1.5, poll_interval))
@@ -800,16 +834,6 @@ class CGMSessionManager:
                 if not login_sess.pending_chat_confirm and login_sess.pin_verified:
                     with suppress(CGMClientError):
                         resp = await client.login_status(tracked.game_id)
-                        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
-                        raw_quota = data.get("cloud_quota")
-                        if isinstance(raw_quota, dict) and raw_quota.get("checked"):
-                            login_sess.last_cloud_quota = dict(raw_quota)
-                            self.bindings.update_cloud_quota(
-                                tracked.game_id,
-                                tracked.user_id,
-                                tracked.account_tag,
-                                raw_quota,
-                            )
                         has_logged_in = "logged_in" in data
                         logged_in = bool(data.get("logged_in", False))
                         if has_logged_in and not logged_in:
@@ -821,6 +845,19 @@ class CGMSessionManager:
                                 self.login_store.mark_done(login_sess.token)
                                 await self._finalize_login_success(client, tracked, login_sess)
                                 return
+                    data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+                    raw_quota = data.get("cloud_quota")
+                    if isinstance(raw_quota, dict) and raw_quota.get("checked"):
+                        login_sess.last_cloud_quota = dict(raw_quota)
+                        quota_key = _quota_signature(raw_quota)
+                        now = time.monotonic()
+                        if quota_key != last_quota_key and (
+                            last_quota_write_at == 0.0
+                            or now - last_quota_write_at >= _QUOTA_PERSIST_MIN_INTERVAL_SECONDS
+                        ):
+                            last_quota_key = quota_key
+                            last_quota_write_at = now
+                            await self._persist_cloud_quota(tracked, raw_quota)
         except asyncio.CancelledError:
             raise
         finally:
@@ -857,13 +894,8 @@ class CGMSessionManager:
                     f"[CloudGameUID] 绑定登录来源通知渠道失败({tracked.game_id}/{bound.account_tag}): {exc}"
                 )
         if login_sess.last_cloud_quota.get("checked"):
-            self.bindings.update_cloud_quota(
-                tracked.game_id,
-                tracked.user_id,
-                tracked.account_tag,
-                login_sess.last_cloud_quota,
-            )
         with suppress(CGMClientError):
+            await self._persist_cloud_quota(tracked, login_sess.last_cloud_quota)
             await client.complete_login_session(
                 tracked.cgm_task_id,
                 result={"user_id": tracked.user_id, "alias": tracked.alias},
@@ -907,13 +939,8 @@ class CGMSessionManager:
             session_valid=True,
         )
         if sess.last_cloud_quota.get("checked"):
-            self.bindings.update_cloud_quota(
-                sess.game_id,
-                sess.user_id,
-                sess.account_tag,
-                sess.last_cloud_quota,
-            )
         with suppress(CGMClientError):
+            await self._save_cloud_quota(sess.game_id, sess.user_id, sess.account_tag, sess.last_cloud_quota)
             await sess.client.complete_login_session(
                 sess.cgm_task_id,
                 result={"user_id": sess.user_id, "alias": sess.alias, "chat_confirmed": True},
@@ -1331,8 +1358,9 @@ class CGMSessionManager:
             logger_tag=tracked.game_label,
         )
 
-    def _get_cached_cloud_quota(self, tracked: TrackedCGMTask) -> dict[str, Any] | None:
-        account = self.bindings.resolve_account(
+    async def _get_cached_cloud_quota(self, tracked: TrackedCGMTask) -> dict[str, Any] | None:
+        account = await asyncio.to_thread(
+            self.bindings.resolve_account,
             tracked.game_id,
             tracked.user_id,
             tracked.account_tag,
@@ -1350,6 +1378,8 @@ class CGMSessionManager:
         quota_grace_seconds: float | None = None,
     ) -> None:
         consecutive_errors = 0
+        last_quota_key = ""
+        last_quota_write_at = 0.0
         grace_sec = self.quota_grace_seconds if quota_grace_seconds is None else max(0.0, float(quota_grace_seconds))
         try:
             while True:
@@ -1374,12 +1404,15 @@ class CGMSessionManager:
                 live_quota = _extract_cloud_quota(task)
                 has_checked_live = bool(live_quota and live_quota.get("checked"))
                 if has_checked_live and live_quota is not None:
-                    self.bindings.update_cloud_quota(
-                        tracked.game_id,
-                        tracked.user_id,
-                        tracked.account_tag,
-                        live_quota,
-                    )
+                    quota_key = _quota_signature(live_quota)
+                    now = time.monotonic()
+                    if quota_key != last_quota_key and (
+                        last_quota_write_at == 0.0
+                        or now - last_quota_write_at >= _QUOTA_PERSIST_MIN_INTERVAL_SECONDS
+                    ):
+                        last_quota_key = quota_key
+                        last_quota_write_at = now
+                        await self._persist_cloud_quota(tracked, live_quota)
 
                 if st in _EXECUTING_QUEUE_STATES:
                     if tracked.running_since is None:
@@ -1392,7 +1425,7 @@ class CGMSessionManager:
                         elif (time.monotonic() - tracked.running_since) >= grace_sec:
                             await self._notify_task_started(
                                 tracked,
-                                cloud_quota=self._get_cached_cloud_quota(tracked),
+                                cloud_quota=await self._get_cached_cloud_quota(tracked),
                             )
                     continue
                 if st not in _TERMINAL_QUEUE_STATES:
@@ -1400,7 +1433,7 @@ class CGMSessionManager:
 
                 is_no_playtime = st == "failed" and _is_no_playtime_result(task)
                 if tracked.running_since is not None and not tracked.start_notified and not is_no_playtime:
-                    start_quota = live_quota if has_checked_live else self._get_cached_cloud_quota(tracked)
+                    start_quota = live_quota if has_checked_live else await self._get_cached_cloud_quota(tracked)
                     await self._notify_task_started(tracked, cloud_quota=start_quota)
 
                 elapsed_sec = compute_task_elapsed(task, tracked)

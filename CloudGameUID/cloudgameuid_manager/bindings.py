@@ -31,6 +31,13 @@ def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _quota_business_fields(quota: dict[str, object] | None) -> dict[str, object]:
+    """Extract quota business fields while ignoring the volatile updated_at timestamp."""
+    if not isinstance(quota, dict):
+        return {}
+    return {key: value for key, value in quota.items() if key != "updated_at"}
+
+
 def build_account_tag(game_id: str, user_id: str, alias: str) -> str:
     safe_game = sanitize_token(str(game_id).lower(), "cgm", max_len=16)
     safe_uid = sanitize_token(str(user_id), "qq", max_len=32)
@@ -744,6 +751,9 @@ class CGMBindingStore(JsonStore):
                 return None
             saved_quota = deepcopy(quota)
             saved_quota.setdefault("updated_at", _now_iso())
+            if _quota_business_fields(target.last_cloud_quota) == _quota_business_fields(saved_quota):
+                # 业务字段未变化时跳过写盘，避免轮询把整份绑定库反复重写。
+                return target
             target.last_cloud_quota = saved_quota
             users[uid] = {
                 "active_alias": active_alias,
