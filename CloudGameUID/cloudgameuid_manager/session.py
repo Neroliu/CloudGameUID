@@ -14,6 +14,7 @@ from gsuid_core.logger import logger
 
 from .bindings import CGMBindingStore, CGMBoundAccount, enforce_locked_task_configs
 from .client import CGMClientError, CGMMaintenanceError, CloudGameManagerClient
+from .profile_usage import record_profile_use
 from .schedules import (
     DEFAULT_GAME_METADATA,
     PERSONAL_TASK_WHITELIST,
@@ -461,6 +462,7 @@ class CGMSessionManager:
                 priority=10,
                 timeout_sec=int(login_ttl) + 60,
             )
+            record_profile_use(gid, account_tag)
         except CGMClientError as exc:
             return f"❌ 向 CloudGameManager 提交 [{game_label}] 登录会话失败：{exc.message}"
 
@@ -582,6 +584,7 @@ class CGMSessionManager:
                     return
                 st = str(task.get("status") or "")
                 if st == "running":
+                    record_profile_use(tracked.game_id, tracked.account_tag)
                     payload = await self._prepare_and_start_login_session(
                         client=client,
                         tracked=tracked,
@@ -1128,6 +1131,7 @@ class CGMSessionManager:
                     requester={"user_id": str(user_id), "alias": account.alias},
                     timeout_sec=timeout_sec,
                 )
+                record_profile_use(gid, account.account_tag)
             except CGMClientError as exc:
                 return f"❌ 提交 [{sched.display_name}] {desc}失败：{exc.message}"
 
@@ -1248,6 +1252,7 @@ class CGMSessionManager:
                     requester={"user_id": str(uid), "alias": account.alias, "auto_daily": True},
                     timeout_sec=timeout_sec,
                 )
+                record_profile_use(gid, account.account_tag)
             except CGMClientError as exc:
                 summaries.append(f"❌ {account.alias}({mask_user_id(uid)}): {exc.message}")
                 continue

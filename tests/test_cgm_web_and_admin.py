@@ -4634,6 +4634,7 @@ vm.runInContext(SCRIPT_SRC, sandbox);
         fake_res_path = stub_module(
             "CloudGameUID.utils.resource.RESOURCE_PATH",
             OKWW_BINDINGS_PATH=Path("/tmp/nonexistent_okww_bindings.json"),
+            CGM_PROFILE_USAGE_PATH=Path("/tmp/nonexistent_profile_usage.json"),
         )
 
         # Fake httpx.AsyncClient for _remote_head_sha racing test
@@ -4985,6 +4986,7 @@ vm.runInContext(SCRIPT_SRC, sandbox);
                 "CloudGameUID.utils.resource.RESOURCE_PATH": stub_module(
                     "CloudGameUID.utils.resource.RESOURCE_PATH",
                     OKWW_BINDINGS_PATH=Path("/tmp/nonexistent_okww_bindings.json"),
+                    CGM_PROFILE_USAGE_PATH=Path("/tmp/nonexistent_profile_usage.json"),
                 ),
             },
         )

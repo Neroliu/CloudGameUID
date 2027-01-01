@@ -31,6 +31,7 @@ else:
 
 from .bindings import CGMBindingStore
 from .client import CGMClientError, CloudGameManagerClient
+from .profile_usage import get_profile_usage_map, normalize_profile_tag
 from .schedules import CGMGameScheduleStore
 from ..cloudgameuid_config.cg_config import (
     cgconfig,
@@ -681,9 +682,55 @@ class CGMAdminController:
     async def list_browser_profiles(self) -> tuple[bool, str, list[dict[str, Any]]]:
         try:
             client = self.client_factory()
-            return True, "ok", await client.list_browser_profiles()
+            items = await client.list_browser_profiles()
         except CGMClientError as exc:
             return False, exc.message, []
+        lookups: dict[str, dict[str, dict[str, Any]]] = {}
+        try:
+            binding_rows = self.bindings.list_all_accounts()
+        except Exception as exc:
+            logger.warning(f"[CloudGameUID] 读取绑定账号失败: {exc}")
+            binding_rows = []
+        for row in binding_rows:
+            gid = str(row.get("game_id") or "").strip().lower()
+            uid = str(row.get("user_id") or "")
+            alias = str(row.get("alias") or "")
+            raw_tag = str(row.get("account_tag") or "")
+            if not gid or not raw_tag:
+                continue
+            table = lookups.setdefault(gid, {"mapping": {}, "by_uid": {}})
+            mapping = table["mapping"]
+            mapping[raw_tag] = (alias, uid)
+            mapping[normalize_profile_tag(raw_tag)] = (alias, uid)
+            table["by_uid"].setdefault(uid, []).append((alias, uid))
+        usage = get_profile_usage_map()
+        enriched: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            row = dict(item)
+            gid = str(row.get("game_id") or "").strip().lower()
+            tag = str(row.get("account_tag") or "").strip()
+            if gid in {"shared", "shared-login"}:
+                continue
+            if gid and tag:
+                table = lookups.get(gid) or {"mapping": {}, "by_uid": {}}
+                norm_tag = normalize_profile_tag(tag)
+                alias, uid = table["mapping"].get(tag) or table["mapping"].get(norm_tag) or ("", "")
+                if not alias:
+                    # 旧标签可能带冲突后缀：尝试用标签里嵌入的 QQ 匹配唯一账号
+                    prefix = f"{gid}_"
+                    rest = tag[len(prefix):] if tag.lower().startswith(prefix) else ""
+                    owner = rest.split("_", 1)[0] if rest else ""
+                    candidates = table["by_uid"].get(owner) or []
+                    if len(candidates) == 1:
+                        alias, uid = candidates[0]
+                row["alias"] = alias
+                row["user_id"] = uid
+                row["last_used_at"] = usage.get(f"{gid}|{norm_tag}", "")
+            row["display_tag"] = re.sub(r"_+", "_", tag)
+            enriched.append(row)
+        return True, "ok", enriched
 
     async def delete_browser_profile(self, game_id: str, account_tag: str) -> tuple[bool, str, dict[str, Any]]:
         try:

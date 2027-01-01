@@ -12,6 +12,7 @@ CGM_SCHEDULES_PATH: Path = MAIN_PATH / "cgm_game_schedules.json"
 CGM_SCHEMA_CACHE_PATH: Path = MAIN_PATH / "cgm_schema_cache.json"
 CGM_PINS_PATH: Path = MAIN_PATH / "cgm_user_pins.json"
 CGM_CHANNELS_PATH: Path = MAIN_PATH / "cgm_user_channels.json"
+CGM_PROFILE_USAGE_PATH: Path = MAIN_PATH / "cgm_profile_usage.json"
 OKWW_BINDINGS_PATH: Path = MAIN_PATH / "okww_bindings.json"
 SRA_BINDINGS_PATH: Path = MAIN_PATH / "sra_bindings.json"
 
