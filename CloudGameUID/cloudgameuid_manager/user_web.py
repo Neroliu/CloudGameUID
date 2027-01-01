@@ -1,10 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterable
+import asyncio
+from collections.abc import Awaitable, Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 import hmac
 import html
+import inspect
+import ipaddress
 import json
 import math
 from pathlib import Path
@@ -12,6 +16,7 @@ import secrets
 import threading
 import time
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from gsuid_core.logger import logger
 
@@ -88,6 +93,159 @@ CONFIG_CLAIM_COOKIE = "cgm_config_claim"
 _MIN_WAIT_AFTER = 0.0
 _MAX_WAIT_AFTER = 10.0
 
+_PIN_IP_MAX_FAILURES = 10
+_PIN_IP_WINDOW_SECONDS = 300.0
+_PIN_IP_BLOCK_SECONDS = 300.0
+_STORE_READONLY_MESSAGE = "存储处于只读保护，暂时无法保存，请稍后重试或联系管理员检查数据文件"
+
+
+class _PinIpAttemptLimiter:
+    """按来源 IP 对 PIN 校验失败做滑动窗口限流。
+
+    达到阈值后封禁该 IP 一段时间；封禁只作用于封禁开始前创建的链接
+    （session_created_at <= blocked_at），封禁开始后新发的登录/配置链接不受影响。
+    """
+
+    def __init__(
+        self,
+        *,
+        max_failures: int = _PIN_IP_MAX_FAILURES,
+        window_seconds: float = _PIN_IP_WINDOW_SECONDS,
+        block_seconds: float = _PIN_IP_BLOCK_SECONDS,
+    ) -> None:
+        self._max_failures = max(1, int(max_failures))
+        self._window_seconds = max(1.0, float(window_seconds))
+        self._block_seconds = max(1.0, float(block_seconds))
+        self._lock = threading.Lock()
+        self._failures: dict[str, list[float]] = {}
+        self._blocked_at: dict[str, float] = {}
+        self._blocked_until: dict[str, float] = {}
+
+    def blocked_seconds(self, ip: str, session_created_at: float | None) -> float:
+        """返回该 IP 针对指定链接的剩余封禁秒数；封禁后新发的链接返回 0。"""
+        if not ip or session_created_at is None:
+            return 0.0
+        now = time.time()
+        with self._lock:
+            until = self._blocked_until.get(ip, 0.0)
+            if until <= now:
+                self._blocked_until.pop(ip, None)
+                self._blocked_at.pop(ip, None)
+                return 0.0
+            blocked_at = self._blocked_at.get(ip, until)
+            if session_created_at > blocked_at:
+                return 0.0
+            return until - now
+
+    def record_failure(self, ip: str) -> None:
+        if not ip:
+            return
+        now = time.time()
+        with self._lock:
+            recent = [t for t in self._failures.get(ip, []) if now - t <= self._window_seconds]
+            recent.append(now)
+            if len(recent) >= self._max_failures:
+                self._blocked_at[ip] = now
+                self._blocked_until[ip] = now + self._block_seconds
+                self._failures.pop(ip, None)
+            else:
+                self._failures[ip] = recent
+            if len(self._failures) > 2048:
+                stale = [k for k, v in self._failures.items() if not v or now - v[-1] > self._window_seconds]
+                for k in stale:
+                    self._failures.pop(k, None)
+            if len(self._blocked_until) > 2048:
+                expired = [k for k, until in self._blocked_until.items() if until <= now]
+                for k in expired:
+                    self._blocked_until.pop(k, None)
+                    self._blocked_at.pop(k, None)
+
+    def record_success(self, ip: str) -> None:
+        if not ip:
+            return
+        with self._lock:
+            self._failures.pop(ip, None)
+
+
+_PIN_IP_LIMITER = _PinIpAttemptLimiter()
+
+
+def _client_ip(request: Request) -> str:
+    client = getattr(request, "client", None)
+    peer = str(getattr(client, "host", "") or "").strip()
+    if not peer:
+        return ""
+    try:
+        peer_addr = ipaddress.ip_address(peer)
+    except ValueError as exc:
+        logger.debug(f"[CloudGameUID] 无法解析请求来源地址 {peer}，回退使用原始 peer: {exc}")
+        return peer
+    if not (peer_addr.is_loopback or peer_addr.is_private):
+        return peer
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return peer
+    forwarded = str(headers.get("x-forwarded-for") or "").strip()
+    if not forwarded:
+        return peer
+    first = forwarded.split(",")[0].strip()
+    if not first:
+        return peer
+    try:
+        ipaddress.ip_address(first)
+    except ValueError as exc:
+        logger.debug(f"[CloudGameUID] X-Forwarded-For 首值 {first} 不是合法 IP，回退使用来源地址 {peer}: {exc}")
+        return peer
+    return first
+_BODY_TOO_LARGE_KEY = "__cgm_body_too_large__"
+_MAX_REQUEST_BODY_BYTES = 64 * 1024
+_MAX_CONFIG_DEPTH = 4
+_MAX_CONFIG_STRING_BYTES = 2048
+_MAX_CONFIG_LIST_ITEMS = 256
+_MAX_CONFIG_DICT_ITEMS = 128
+_MAX_TASK_CONFIG_ENTRIES = 64
+_MAX_TASK_CONFIG_BYTES = 32 * 1024
+_MAX_TASK_NAME_BYTES = 256
+_MAX_TASKS_PER_LIST = 64
+_USER_WEB_SECURITY_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' https://cstatic.games.wanmei.com https://*.wanmei.com https://wanmei.com; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob: https://*.wanmei.com; "
+        "font-src 'self' data:; "
+        "connect-src 'self' https://*.wanmei.com; "
+        "frame-src 'self' https://*.wanmei.com; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'; "
+        "frame-ancestors 'none'"
+    ),
+}
+
+
+def _user_web_response_headers() -> dict[str, str]:
+    return dict(_USER_WEB_SECURITY_HEADERS)
+
+
+def _is_local_http_url(url: str) -> bool:
+    parts = urlsplit(url)
+    return parts.scheme.lower() == "http" and (parts.hostname or "").lower() in {"127.0.0.1", "localhost"}
+
+
+def _callback_accepts_user_id(callback: Callable[..., object]) -> bool:
+    """Best-effort check whether an injected callback accepts a ``user_id`` keyword."""
+    try:
+        params = inspect.signature(callback).parameters
+    except (TypeError, ValueError):
+        return False
+    return "user_id" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 AutoDailySyncCallback = Callable[[str, str, CGMBoundAccount, bool, Any], Awaitable[None]]
 
 
@@ -141,6 +299,8 @@ def resolve_public_base_url(configured_url: str = "") -> str:
         return ""
     if not url.startswith(("http://", "https://")):
         url = f"https://{url}"
+    if url.startswith("http://") and not _is_local_http_url(url):
+        logger.warning(f"[CloudGameUID] 对外反代地址 CGMPublicUrl 使用明文 HTTP，建议改为 HTTPS：{url}")
     return url
 
 
@@ -159,6 +319,7 @@ class UnifiedLoginSession:
     client: CloudGameManagerClient
     login_modes: list[str]
     source_is_group: bool = False
+    source_channel: dict[str, str] = field(default_factory=dict)
     require_chat_confirm: bool = False
     created_at: float = field(default_factory=time.time)
     expires_at: float = 0.0
@@ -171,6 +332,8 @@ class UnifiedLoginSession:
     maintenance_detail: str = ""
     sms_send_count: int = 0
     last_sms_sent_at: float = 0.0
+    phone_submit_count: int = 0
+    last_phone_submit_at: float = 0.0
     verify_fail_count: int = 0
     pin_fail_count: int = 0
     last_cloud_quota: dict[str, Any] = field(default_factory=dict)
@@ -188,6 +351,12 @@ class UnifiedLoginSessionStore:
         self._maxsize = max(1, int(maxsize))
         self._sessions: dict[str, UnifiedLoginSession] = {}
 
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Public guard for callers that need to mutate a session consistently with store operations."""
+        with self._lock:
+            yield
+
     def create(
         self,
         *,
@@ -201,6 +370,7 @@ class UnifiedLoginSessionStore:
         login_modes: list[str],
         ttl_seconds: float = 300.0,
         source_is_group: bool = False,
+        source_channel: dict[str, str] | None = None,
         require_chat_confirm: bool = False,
         initial_logged_in: bool = False,
     ) -> UnifiedLoginSession:
@@ -218,6 +388,7 @@ class UnifiedLoginSessionStore:
             client=client,
             login_modes=list(login_modes),
             source_is_group=bool(source_is_group),
+            source_channel=dict(source_channel or {}),
             require_chat_confirm=bool(source_is_group and require_chat_confirm),
             created_at=now,
             expires_at=now + max(30.0, min(1800.0, float(ttl_seconds))),
@@ -347,7 +518,11 @@ class UserTaskConfigSession:
     token: str
     user_id: str
     initial_game_id: str
+    open_login: bool = False
+    login_alias: str = ""
+    owner_name: str = ""
     source_is_group: bool = False
+    source_channel: dict[str, str] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
     expires_at: float = 0.0
     pin_verified: bool = False
@@ -367,13 +542,23 @@ class UserTaskConfigSessionStore:
         self._maxsize = max(1, int(maxsize))
         self._sessions: dict[str, UserTaskConfigSession] = {}
 
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Public guard for callers that need to mutate a session consistently with store operations."""
+        with self._lock:
+            yield
+
     def create(
         self,
         *,
         user_id: str,
         initial_game_id: str = "",
+        open_login: bool = False,
+        login_alias: str = "",
         ttl_seconds: float = 600.0,
         source_is_group: bool = False,
+        source_channel: dict[str, str] | None = None,
+        owner_name: str = "",
     ) -> UserTaskConfigSession:
         now = time.time()
         uid = str(user_id)
@@ -382,7 +567,11 @@ class UserTaskConfigSessionStore:
             token=token,
             user_id=uid,
             initial_game_id=initial_game_id.strip().lower(),
+            open_login=bool(open_login),
+            login_alias=str(login_alias or "").strip()[:32],
+            owner_name=str(owner_name or "").strip()[:64],
             source_is_group=bool(source_is_group),
+            source_channel=dict(source_channel or {}),
             created_at=now,
             expires_at=now + max(60.0, min(3600.0, float(ttl_seconds))),
             pin_verified=False,
@@ -440,6 +629,15 @@ def _safe_json_for_script(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
 
 
+def _clock_fields(expires_at: float) -> dict[str, Any]:
+    """服务端时间基准字段，避免客户端本地时钟偏快导致链接提前判定过期。"""
+    now = time.time()
+    return {
+        "server_now_ms": int(now * 1000),
+        "remaining_seconds": max(0.0, float(expires_at) - now),
+    }
+
+
 def render_unified_login_html(
     session: UnifiedLoginSession,
     *,
@@ -460,6 +658,7 @@ def render_unified_login_html(
         "require_chat_confirm": session.require_chat_confirm,
         "login_modes": session.login_modes,
         "expires_at_ms": int(session.expires_at * 1000),
+        **_clock_fields(session.expires_at),
         "claim_conflict": claim_conflict,
         "api_base": f"{CGM_USER_ROUTE_PREFIX}/api/login/{session.token}",
     }
@@ -479,15 +678,22 @@ def render_user_config_html(
 ) -> str:
     template = _load_config_template()
     masked_qq = mask_user_id(session.user_id)
+    meta = DEFAULT_GAME_METADATA.get(session.initial_game_id) or {}
     bootstrap = {
         "token": session.token,
         "initial_game_id": session.initial_game_id,
+        "open_login": bool(session.open_login),
+        "alias": session.login_alias,
+        "login_alias": session.login_alias,
+        "game_label": str(meta.get("display_name") or "") or "个人中心",
+        "login_modes": list(meta.get("login_modes") or []),
         "masked_qq": masked_qq,
         "source_is_group": session.source_is_group,
         "pin_verified": session.pin_verified,
         "pin_is_set": bool(pin_is_set),
         "claim_conflict": claim_conflict,
         "expires_at_ms": int(session.expires_at * 1000),
+        **_clock_fields(session.expires_at),
         "api_base": f"{CGM_USER_ROUTE_PREFIX}/api/config/{session.token}",
     }
     return (
@@ -533,9 +739,10 @@ async def build_login_link_message(
         f"🔐 [{game_label}] 账号【{alias}】一次性安全网页登录链接",
         f"请本人点击或复制下方链接在浏览器中打开：{login_url}",
         f"⏰ 有效期 {ttl_min} 分钟，登录完成后立即失效。",
+        "♻️ 重新生成链接会令同一 QQ 之前的旧链接立即失效。",
     ]
     lines.append(
-        f"🔑 安全保护：首次打开请设置 4 位数字密码，后续凭该密码解锁并锁定当前浏览器会话；"
+        f"🔑 安全保护：首次打开请设置 4 位或 6 位数字密码，后续凭该密码解锁并锁定当前浏览器会话；"
         f"忘记密码可随时发送「{cmd_prefix}重置密码」无需验证重置。"
     )
     if is_group and require_chat_confirm:
@@ -552,7 +759,7 @@ async def build_login_link_message(
             base_dir = Path(temp_dir) if temp_dir is not None else _default_temp_dir()
             base_dir.mkdir(parents=True, exist_ok=True)
             safe_uid = sanitize_token(str(user_id), "user", max_len=32)
-            qr_path = base_dir / f"cgm_login_{safe_uid}_{secrets.token_hex(6)}.gif"
+            qr_path = base_dir / f"cgm_login_{safe_uid}_{secrets.token_hex(6)}.png"
             if not qr_path.resolve().is_relative_to(base_dir.resolve()):
                 raise ValueError("Invalid QR temp path")
             try:
@@ -562,7 +769,7 @@ async def build_login_link_message(
                 if qr_path.exists():
                     qr_path.unlink(missing_ok=True)
         except Exception as exc:
-            logger.warning(f"[CloudGameManager] 生成登录二维码失败，回退纯链接: {exc}")
+            logger.warning(f"[CloudGameUID] 生成登录二维码失败，回退纯链接: {exc}")
 
     if MessageSegment is not None and (is_group or qr_seg is not None):
         segs: list[Any] = []
@@ -587,15 +794,27 @@ def build_config_link_message(
     config_url: str,
     ttl_seconds: float,
     is_group: bool,
+    open_login: bool = False,
 ) -> Any:
     ttl_min = max(1, round(ttl_seconds / 60.0))
+    if open_login:
+        if game_label and game_label != "个人中心":
+            headline = f"🔐 [{game_label}] 个人中心登录入口（QQ：{mask_user_id(user_id)}）"
+            action_line = f"打开链接后将自动打开该游戏的登录界面：{config_url}"
+        else:
+            headline = f"🔐 个人中心登录入口（QQ：{mask_user_id(user_id)}）"
+            action_line = f"打开链接后在个人中心选择游戏并登录：{config_url}"
+    else:
+        headline = f"⚙️ [{game_label}] 个人中心（QQ：{mask_user_id(user_id)}）"
+        action_line = f"打开链接管理账号、任务配置与自动每日：{config_url}"
     lines = [
-        f"⚙️ [{game_label}] 个人每日任务配置网页（专属 QQ {mask_user_id(user_id)}）",
-        f"打开链接自定义你的每日任务与任务详细选项：{config_url}",
+        headline,
+        action_line,
         f"⏰ 链接 {ttl_min} 分钟内有效，仅可修改你本人的账号任务配置（不含任何账号凭证）。",
+        "♻️ 重新生成链接会令同一 QQ 之前的旧链接立即失效。",
     ]
     lines.append(
-        "🔑 安全保护：首次打开请设置 4 位数字密码，后续凭该密码解锁并锁定当前浏览器会话；"
+        "🔑 安全保护：首次打开请设置 4 位或 6 位数字密码，后续凭该密码解锁并锁定当前浏览器会话；"
         "忘记密码可随时发送「cg重置密码」无需验证重置。"
     )
     text = "\n".join(lines)
@@ -629,7 +848,7 @@ class _InMemoryPinStore:
     def set_pin(self, user_id: str, pin: str) -> None:
         clean = str(pin or "").strip()
         if not is_valid_pin_format(clean):
-            raise ValueError("安全密码必须为 4 位纯数字（例如 1234）")
+            raise ValueError("安全密码必须为 4 位或 6 位纯数字（例如 1234 或 123456）")
         with self._lock:
             self._pins[str(user_id)] = clean
 
@@ -655,6 +874,8 @@ class UnifiedLoginWebController:
         bindings: CGMBindingStore | None = None,
         sms_cooldown_seconds: float = 60.0,
         max_sms_sends: int = 3,
+        phone_cooldown_seconds: float = 5.0,
+        max_phone_submits: int = 10,
         max_verify_failures: int = 5,
         max_pin_failures: int = 5,
     ) -> None:
@@ -663,6 +884,8 @@ class UnifiedLoginWebController:
         self.bindings = bindings
         self._sms_cooldown_seconds = max(0.0, float(sms_cooldown_seconds))
         self._max_sms_sends = max(1, int(max_sms_sends))
+        self._phone_cooldown_seconds = max(0.0, float(phone_cooldown_seconds))
+        self._max_phone_submits = max(1, int(max_phone_submits))
         self._max_verify_failures = max(1, int(max_verify_failures))
         self._max_pin_failures = max(1, int(max_pin_failures))
 
@@ -675,7 +898,7 @@ class UnifiedLoginWebController:
     ) -> bool:
         """Check browser claim cookie without mutating state."""
         incoming = str(cookie_val or "").strip()
-        with self.store._lock:
+        with self.store.transaction():
             if not session.claim_id:
                 return not require_claimed
             return bool(incoming and hmac.compare_digest(session.claim_id, incoming))
@@ -691,7 +914,7 @@ class UnifiedLoginWebController:
         if session is None:
             return None, (404, {"ok": False, "expired": True, "message": "登录链接已失效或已完成"})
         incoming = str(cookie_val or "").strip()
-        with self.store._lock:
+        with self.store.transaction():
             has_claim = bool(session.claim_id)
             claim_matches = has_claim and bool(incoming) and hmac.compare_digest(session.claim_id, incoming)
             pin_ok = session.pin_verified
@@ -711,7 +934,7 @@ class UnifiedLoginWebController:
                     "ok": False,
                     "need_pin_verify": True,
                     "pin_is_set": self.pin_store.has_pin(session.user_id),
-                    "message": "请先输入 4 位数字安全密码解锁本次登录。",
+                    "message": "请先输入 4 位或 6 位数字安全密码解锁本次登录。",
                 },
             )
         return session, None
@@ -726,6 +949,13 @@ class UnifiedLoginWebController:
             return 403, render_unified_login_html(session, pin_is_set=pin_is_set, claim_conflict=True), None
         return 200, render_unified_login_html(session, pin_is_set=pin_is_set, claim_conflict=False), None
 
+    def session_created_at(self, token: str) -> float | None:
+        """Return the creation timestamp of a login session without exposing store internals."""
+        session = self.store.get(token)
+        if session is None:
+            return None
+        return float(session.created_at)
+
     def verify_pin(
         self,
         auth_token: str,
@@ -738,11 +968,13 @@ class UnifiedLoginWebController:
             return code, payload, None
         candidate = str(pin_input or "").strip()
         if not is_valid_pin_format(candidate):
-            return 400, {"ok": False, "message": "请输入 4 位纯数字密码（例如 1234）"}, None
+            return 400, {"ok": False, "message": "请输入 4 位或 6 位纯数字密码（例如 1234 或 123456）"}, None
+        has_pin = self.pin_store.has_pin(session.user_id)
 
         new_claim: str | None = None
         pin_created = False
-        with self.store._lock:
+        exceeded = False
+        with self.store.transaction():
             if session.claim_id:
                 incoming = str(cookie_val or "").strip()
                 if not incoming or not hmac.compare_digest(session.claim_id, incoming):
@@ -755,7 +987,7 @@ class UnifiedLoginWebController:
                         },
                         None,
                     )
-            if not self.pin_store.has_pin(session.user_id):
+            if not has_pin:
                 self.pin_store.set_pin(session.user_id, candidate)
                 pin_created = True
                 matched = True
@@ -764,6 +996,7 @@ class UnifiedLoginWebController:
 
             if matched:
                 session.pin_verified = True
+                session.pin_fail_count = 0
                 if not session.claim_id:
                     new_claim = secrets.token_urlsafe(18)
                     session.claim_id = new_claim
@@ -773,7 +1006,7 @@ class UnifiedLoginWebController:
 
         if matched:
             msg = (
-                "4 位安全密码已设置并锁定当前浏览器，请继续完成云游戏登录。"
+                "4 位或 6 位安全密码已设置并锁定当前浏览器，请继续完成云游戏登录。"
                 if pin_created
                 else "密码校验通过，请继续完成云游戏登录。"
             )
@@ -794,14 +1027,14 @@ class UnifiedLoginWebController:
             403,
             {
                 "ok": False,
-                "message": "4 位密码不正确，请重试（忘记密码可在 QQ 发送「cg重置密码」无需验证重置）。",
+                "message": "密码不正确，请重试（忘记密码可在 QQ 发送「cg重置密码」无需验证重置）。",
             },
             None,
         )
 
     def _check_sms_rate_limit(self, session: UnifiedLoginSession) -> tuple[int, dict[str, Any]] | None:
         now = time.monotonic()
-        with self.store._lock:
+        with self.store.transaction():
             if session.sms_send_count >= self._max_sms_sends:
                 return 429, {
                     "ok": False,
@@ -825,16 +1058,40 @@ class UnifiedLoginWebController:
         return None
 
     def _refund_sms_rate_limit(self, session: UnifiedLoginSession, prev_sent_at: float) -> None:
-        with self.store._lock:
+        with self.store.transaction():
             session.sms_send_count = max(0, session.sms_send_count - 1)
             session.last_sms_sent_at = prev_sent_at
+
+    def _check_phone_rate_limit(self, session: UnifiedLoginSession) -> tuple[int, dict[str, Any]] | None:
+        now = time.monotonic()
+        with self.store.transaction():
+            if session.phone_submit_count >= self._max_phone_submits:
+                return 429, {
+                    "ok": False,
+                    "done": False,
+                    "logged_in": False,
+                    "message": "本次登录提交手机号次数已达上限，请返回 QQ 重新获取登录链接。",
+                }
+            if session.last_phone_submit_at > 0 and self._phone_cooldown_seconds > 0:
+                elapsed = now - session.last_phone_submit_at
+                if elapsed < self._phone_cooldown_seconds:
+                    remain = max(1, math.ceil(self._phone_cooldown_seconds - elapsed))
+                    return 429, {
+                        "ok": False,
+                        "done": False,
+                        "logged_in": False,
+                        "message": f"提交手机号过于频繁，请在 {remain} 秒后重试。",
+                    }
+            session.last_phone_submit_at = now
+            session.phone_submit_count += 1
+        return None
 
     def _record_verify_failure(
         self,
         auth_token: str,
         session: UnifiedLoginSession,
     ) -> tuple[int, dict[str, Any]] | None:
-        with self.store._lock:
+        with self.store.transaction():
             session.verify_fail_count += 1
             exceeded = session.verify_fail_count >= self._max_verify_failures
         if exceeded:
@@ -894,6 +1151,7 @@ class UnifiedLoginWebController:
             }
             if effective_quota is not None:
                 out["cloud_quota"] = effective_quota
+            out.update(_clock_fields(session.expires_at))
             return out
         self.store.mark_done(auth_token)
         out = {
@@ -907,6 +1165,7 @@ class UnifiedLoginWebController:
         }
         if effective_quota is not None:
             out["cloud_quota"] = effective_quota
+        out.update(_clock_fields(session.expires_at))
         return out
 
     @staticmethod
@@ -937,6 +1196,7 @@ class UnifiedLoginWebController:
         resp: dict[str, Any],
         *,
         allow_complete: bool = True,
+        count_failure: bool = True,
     ) -> tuple[int, dict[str, Any]]:
         ok, msg, data = self._extract_step_data(resp)
         cloud_quota = self._extract_and_record_cloud_quota(session, data)
@@ -974,10 +1234,20 @@ class UnifiedLoginWebController:
             "login_dialog_visible": bool(data.get("login_dialog_visible", False)),
             "message": msg or str(data.get("message") or ""),
         }
+        out.update(_clock_fields(session.expires_at))
         if "qrcode_available" in data:
             out["qrcode_available"] = bool(data.get("qrcode_available"))
         if cloud_quota is not None:
             out["cloud_quota"] = cloud_quota
+        if (
+            count_failure
+            and not ok
+            and not logged_in
+            and not session.pending_chat_confirm
+        ):
+            locked = self._record_verify_failure(auth_token, session)
+            if locked is not None:
+                return locked
         return (200 if ok else 400), out
 
     async def get_status(
@@ -1003,6 +1273,7 @@ class UnifiedLoginWebController:
             }
             if session.last_cloud_quota.get("checked"):
                 pending_out["cloud_quota"] = dict(session.last_cloud_quota)
+            pending_out.update(_clock_fields(session.expires_at))
             return 200, pending_out
         try:
             resp = await session.client.login_status(session.game_id)
@@ -1015,9 +1286,16 @@ class UnifiedLoginWebController:
                 "stage": "maintenance",
                 "state": "maintenance",
                 "message": f"服务器维护中: {exc.detail}",
+                **_clock_fields(session.expires_at),
             }
         except CGMClientError as exc:
-            return 502, {"ok": False, "done": False, "logged_in": False, "message": exc.message}
+            return 502, {
+                "ok": False,
+                "done": False,
+                "logged_in": False,
+                "message": exc.message,
+                **_clock_fields(session.expires_at),
+            }
 
         _ok, _msg, data = self._extract_step_data(resp)
         cloud_quota = self._extract_and_record_cloud_quota(session, data)
@@ -1044,8 +1322,9 @@ class UnifiedLoginWebController:
             }
             if cloud_quota is not None:
                 need_confirm_out["cloud_quota"] = cloud_quota
+            need_confirm_out.update(_clock_fields(session.expires_at))
             return 200, need_confirm_out
-        return self._format_step_response(auth_token, session, resp, allow_complete=False)
+        return self._format_step_response(auth_token, session, resp, allow_complete=False, count_failure=False)
 
     async def login_open(
         self,
@@ -1084,6 +1363,9 @@ class UnifiedLoginWebController:
         mode_err = self._require_login_mode(session, ("phone_sms", "password"))
         if mode_err is not None:
             return mode_err
+        limited = self._check_phone_rate_limit(session)
+        if limited is not None:
+            return limited
         try:
             resp = await session.client.login_phone(session.game_id, phone, agree=agree)
         except CGMClientError as exc:
@@ -1125,7 +1407,7 @@ class UnifiedLoginWebController:
             resp = await session.client.login_code_send(session.game_id)
         except CGMClientError as exc:
             return 502, {"ok": False, "logged_in": False, "message": exc.message}
-        return self._format_step_response(auth_token, session, resp, allow_complete=False)
+        return self._format_step_response(auth_token, session, resp, allow_complete=False, count_failure=False)
 
     async def login_code_input(
         self,
@@ -1162,13 +1444,7 @@ class UnifiedLoginWebController:
             resp = await session.client.login_submit(session.game_id, account_tag=session.account_tag)
         except CGMClientError as exc:
             return 502, {"ok": False, "logged_in": False, "message": exc.message}
-        status, body = self._format_step_response(auth_token, session, resp, allow_complete=True)
-        if body.get("logged_in"):
-            return status, body
-        locked = self._record_verify_failure(auth_token, session)
-        if locked is not None:
-            return locked
-        return status, body
+        return self._format_step_response(auth_token, session, resp, allow_complete=True)
 
     async def login_text(
         self,
@@ -1341,7 +1617,7 @@ class UnifiedLoginWebController:
         session, err = self._require_ready_session(auth_token, cookie_val)
         if err is not None or session is None:
             return err or (404, {"ok": False, "expired": True, "message": "登录链接已失效"})
-        with self.store._lock:
+        with self.store.transaction():
             prev_sent_at = session.last_sms_sent_at
         limited = self._check_sms_rate_limit(session)
         if limited is not None:
@@ -2270,6 +2546,66 @@ def _filter_cached_schema(game_id: str, schema: dict[str, Any]) -> dict[str, Any
     return out
 
 
+def _strip_hidden_config_fields(value: object) -> object:
+    """Recursively drop game-internal scheduler/auto-daily keys from a submitted task config."""
+    if isinstance(value, dict):
+        cleaned: dict[str, object] = {}
+        for key, item in value.items():
+            key_str = str(key)
+            if is_task_config_field_hidden(key_str):
+                continue
+            cleaned[key_str] = _strip_hidden_config_fields(item)
+        return cleaned
+    if isinstance(value, list):
+        return [_strip_hidden_config_fields(item) for item in value]
+    if isinstance(value, tuple):
+        return [_strip_hidden_config_fields(item) for item in value]
+    return value
+
+
+def _validate_config_value(value: object, *, depth: int = 0) -> str:
+    """Return an error message when a task config value exceeds size, depth, or entry limits."""
+    if depth > _MAX_CONFIG_DEPTH:
+        return f"任务配置嵌套层级过深（最多 {_MAX_CONFIG_DEPTH} 层）"
+    if isinstance(value, str):
+        if len(value.encode("utf-8")) > _MAX_CONFIG_STRING_BYTES:
+            return f"配置项文本过长（单个字符串最多 {_MAX_CONFIG_STRING_BYTES // 1024} KB）"
+        return ""
+    if value is None or isinstance(value, (bool, int, float)):
+        return ""
+    if isinstance(value, list):
+        if len(value) > _MAX_CONFIG_LIST_ITEMS:
+            return f"配置数组过长（最多 {_MAX_CONFIG_LIST_ITEMS} 项）"
+        for item in value:
+            err = _validate_config_value(item, depth=depth + 1)
+            if err:
+                return err
+        return ""
+    if isinstance(value, dict):
+        if len(value) > _MAX_CONFIG_DICT_ITEMS:
+            return f"配置对象字段过多（最多 {_MAX_CONFIG_DICT_ITEMS} 个）"
+        for key, item in value.items():
+            if len(str(key).encode("utf-8")) > _MAX_CONFIG_STRING_BYTES:
+                return "配置项字段名过长"
+            err = _validate_config_value(item, depth=depth + 1)
+            if err:
+                return err
+        return ""
+    return "配置值包含不支持的数据类型"
+
+
+def _validate_task_name_list(raw: object, field_label: str) -> str:
+    """Validate a submitted task-name list, returning an error message when limits are exceeded."""
+    if not isinstance(raw, list):
+        return f"{field_label} 必须为字符串数组"
+    if len(raw) > _MAX_TASKS_PER_LIST:
+        return f"{field_label} 条目过多（最多 {_MAX_TASKS_PER_LIST} 项）"
+    for item in raw:
+        if len(str(item).encode("utf-8")) > _MAX_TASK_NAME_BYTES:
+            return f"{field_label} 中存在过长的任务名"
+    return ""
+
+
 class UserTaskConfigWebController:
     """Framework-agnostic handler layer for /api/cloudgameuid/u/config/{token} endpoints."""
 
@@ -2283,6 +2619,11 @@ class UserTaskConfigWebController:
         client_factory: Callable[[], CloudGameManagerClient],
         pin_store: CGMUserPinStore | Any | None = None,
         auto_daily_sync: AutoDailySyncCallback | None = None,
+        login_store: UnifiedLoginSessionStore | None = None,
+        login_launcher: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+        login_poller: Callable[..., dict[str, Any] | None] | None = None,
+        login_canceller: Callable[..., Awaitable[bool]] | None = None,
+        channel_lister: Callable[[str], list[dict[str, str]]] | None = None,
         max_pin_failures: int = 5,
     ) -> None:
         self.store = store
@@ -2292,7 +2633,35 @@ class UserTaskConfigWebController:
         self.client_factory = client_factory
         self.pin_store = pin_store if pin_store is not None else _InMemoryPinStore()
         self.auto_daily_sync = auto_daily_sync
+        self.login_store = login_store if login_store is not None else CGM_LOGIN_STORE
+        self.login_launcher = login_launcher
+        self.login_poller = login_poller
+        self.login_canceller = login_canceller
+        self.channel_lister = channel_lister
         self._max_pin_failures = max(1, int(max_pin_failures))
+        self._inline_request_owners: dict[str, str] = {}
+
+    def _remember_inline_request_owner(self, request_id: str, user_id: str) -> None:
+        rid = str(request_id or "").strip()
+        uid = str(user_id or "").strip()
+        if not rid or not uid:
+            return
+        with self.store.transaction():
+            self._inline_request_owners[rid] = uid
+            if len(self._inline_request_owners) > 128:
+                for stale in list(self._inline_request_owners.keys())[:-128]:
+                    self._inline_request_owners.pop(stale, None)
+
+    def _inline_request_owned_by(self, request_id: str, user_id: str) -> bool | None:
+        """Return ownership when recorded, or None when the request id is unknown to this controller."""
+        rid = str(request_id or "").strip()
+        if not rid:
+            return None
+        with self.store.transaction():
+            owner = self._inline_request_owners.get(rid)
+        if owner is None:
+            return None
+        return owner == str(user_id or "").strip()
 
     def _check_claim_cookie(
         self,
@@ -2302,7 +2671,7 @@ class UserTaskConfigWebController:
         require_claimed: bool = False,
     ) -> bool:
         incoming = str(cookie_val or "").strip()
-        with self.store._lock:
+        with self.store.transaction():
             if not session.claim_id:
                 return not require_claimed
             return bool(incoming and hmac.compare_digest(session.claim_id, incoming))
@@ -2318,7 +2687,7 @@ class UserTaskConfigWebController:
         if sess is None:
             return None, (404, {"ok": False, "expired": True, "message": "配置链接已失效，请返回 QQ 重新获取"})
         incoming = str(cookie_val or "").strip()
-        with self.store._lock:
+        with self.store.transaction():
             has_claim = bool(sess.claim_id)
             claim_matches = has_claim and bool(incoming) and hmac.compare_digest(sess.claim_id, incoming)
             pin_ok = sess.pin_verified
@@ -2338,7 +2707,7 @@ class UserTaskConfigWebController:
                     "ok": False,
                     "need_pin_verify": True,
                     "pin_is_set": self.pin_store.has_pin(sess.user_id),
-                    "message": "请先输入 4 位数字安全密码解锁个人配置。",
+                    "message": "请先输入 4 位或 6 位数字安全密码解锁个人配置。",
                 },
             )
         return sess, None
@@ -2353,6 +2722,13 @@ class UserTaskConfigWebController:
             return 403, render_user_config_html(sess, pin_is_set=pin_is_set, claim_conflict=True), None
         return 200, render_user_config_html(sess, pin_is_set=pin_is_set, claim_conflict=False), None
 
+    def session_created_at(self, token: str) -> float | None:
+        """Return the creation timestamp of a config session without exposing store internals."""
+        sess = self.store.get(token)
+        if sess is None:
+            return None
+        return float(sess.created_at)
+
     def verify_pin(
         self,
         token: str,
@@ -2365,11 +2741,13 @@ class UserTaskConfigWebController:
             return code, payload, None
         candidate = str(pin_input or "").strip()
         if not is_valid_pin_format(candidate):
-            return 400, {"ok": False, "message": "请输入 4 位纯数字密码（例如 1234）"}, None
+            return 400, {"ok": False, "message": "请输入 4 位或 6 位纯数字密码（例如 1234 或 123456）"}, None
+        has_pin = self.pin_store.has_pin(sess.user_id)
 
         new_claim: str | None = None
         pin_created = False
-        with self.store._lock:
+        exceeded = False
+        with self.store.transaction():
             if sess.claim_id:
                 incoming = str(cookie_val or "").strip()
                 if not incoming or not hmac.compare_digest(sess.claim_id, incoming):
@@ -2382,7 +2760,7 @@ class UserTaskConfigWebController:
                         },
                         None,
                     )
-            if not self.pin_store.has_pin(sess.user_id):
+            if not has_pin:
                 self.pin_store.set_pin(sess.user_id, candidate)
                 pin_created = True
                 matched = True
@@ -2391,6 +2769,7 @@ class UserTaskConfigWebController:
 
             if matched:
                 sess.pin_verified = True
+                sess.pin_fail_count = 0
                 if not sess.claim_id:
                     new_claim = secrets.token_urlsafe(18)
                     sess.claim_id = new_claim
@@ -2400,7 +2779,7 @@ class UserTaskConfigWebController:
 
         if matched:
             msg = (
-                "4 位安全密码已设置并锁定当前浏览器，正在加载你的任务配置..."
+                "4 位或 6 位安全密码已设置并锁定当前浏览器，正在加载你的任务配置..."
                 if pin_created
                 else "密码校验通过，正在加载你的任务配置..."
             )
@@ -2421,10 +2800,193 @@ class UserTaskConfigWebController:
             403,
             {
                 "ok": False,
-                "message": "4 位密码不正确，请重试（忘记密码可在 QQ 发送「cg重置密码」无需验证重置）。",
+                "message": "密码不正确，请重试（忘记密码可在 QQ 发送「cg重置密码」无需验证重置）。",
             },
             None,
         )
+
+    def _prepare_inline_login_payload(
+        self,
+        token: str,
+        data: dict[str, Any],
+    ) -> tuple[dict[str, Any], str | None]:
+        payload = dict(data)
+        login_token = str(payload.get("login_token") or "").strip()
+        new_claim: str | None = None
+        if login_token:
+            login_sess = self.login_store.get(login_token)
+            if login_sess is not None:
+                with self.login_store.transaction():
+                    login_sess.pin_verified = True
+                    if not login_sess.claim_id:
+                        new_claim = secrets.token_urlsafe(18)
+                        login_sess.claim_id = new_claim
+                payload.setdefault("login_modes", list(login_sess.login_modes))
+                payload.setdefault("game_id", login_sess.game_id)
+                payload.setdefault("game_label", login_sess.game_label)
+                payload.setdefault("alias", login_sess.alias)
+                payload.setdefault("account_tag", login_sess.account_tag)
+                payload.setdefault("expires_at_ms", int(login_sess.expires_at * 1000))
+                payload.setdefault("server_now_ms", int(time.time() * 1000))
+                payload.setdefault("remaining_seconds", max(0.0, login_sess.expires_at - time.time()))
+                payload.setdefault("require_chat_confirm", bool(login_sess.require_chat_confirm))
+            payload["login_url"] = f"{CGM_USER_ROUTE_PREFIX}/login/{login_token}"
+            payload["api_base"] = f"{CGM_USER_ROUTE_PREFIX}/api/login/{login_token}"
+        return payload, new_claim
+
+    async def start_inline_login(
+        self,
+        token: str,
+        game_id: str,
+        alias: str = "",
+        *,
+        force_relogin: bool = False,
+        cookie_val: str | None = None,
+    ) -> tuple[int, dict[str, Any], str | None]:
+        sess, err = self._require_ready_session(token, cookie_val, require_pin_verified=True)
+        if err is not None or sess is None:
+            code, payload = err or (404, {"ok": False, "expired": True, "message": "配置链接已失效，请返回 QQ 重新获取"})
+            return code, payload, None
+        gid = str(game_id or "").strip().lower()
+        if not gid or gid not in {s.game_id for s in self.schedules.list_all()}:
+            return 400, {"ok": False, "message": "请选择要登录的游戏。"}, None
+        if self.login_launcher is None:
+            return 503, {"ok": False, "message": "当前环境未启用网页面板内登录。"}, None
+        clean_alias = str(alias or "").strip()[:32] or None
+        try:
+            result = await self.login_launcher(
+                user_id=sess.user_id,
+                game_id=gid,
+                alias=clean_alias,
+                is_group=sess.source_is_group,
+                source_channel=dict(sess.source_channel) if sess.source_channel else None,
+                force_relogin=bool(force_relogin),
+            )
+        except Exception as exc:
+            logger.warning(f"[CloudGameUID] 网页面板发起登录失败: {exc}")
+            return 502, {"ok": False, "message": f"发起登录失败：{exc}"}, None
+        if not isinstance(result, dict):
+            return 502, {"ok": False, "message": "发起登录失败：未返回有效结果。"}, None
+        if not result.get("ok"):
+            return 502, {"ok": False, "message": str(result.get("message") or "发起登录失败。")}, None
+        self._remember_inline_request_owner(str(result.get("request_id") or ""), sess.user_id)
+        if result.get("queued"):
+            return 200, {
+                "ok": True,
+                "queued": True,
+                "request_id": str(result.get("request_id") or ""),
+                "message": "共享队列正忙，正在排队等待登录会话……",
+            }, None
+        payload, new_claim = self._prepare_inline_login_payload(token, result)
+        payload.setdefault("ok", True)
+        payload.setdefault("queued", False)
+        return 200, payload, new_claim
+
+    def poll_inline_login(
+        self,
+        token: str,
+        request_id: str,
+        *,
+        cookie_val: str | None = None,
+    ) -> tuple[int, dict[str, Any], str | None]:
+        sess, err = self._require_ready_session(token, cookie_val, require_pin_verified=True)
+        if err is not None or sess is None:
+            code, payload = err or (404, {"ok": False, "expired": True, "message": "配置链接已失效，请返回 QQ 重新获取"})
+            return code, payload, None
+        rid = str(request_id or "").strip()
+        if not rid:
+            return 400, {"ok": False, "message": "缺少排队请求 ID。"}, None
+        result: dict[str, Any] | None = None
+        if self.login_poller is not None:
+            if _callback_accepts_user_id(self.login_poller):
+                try:
+                    result = self.login_poller(rid, user_id=sess.user_id)
+                except TypeError as exc:
+                    logger.debug(f"[CloudGameUID] 登录轮询回调不接受 user_id，回退旧调用: {exc}")
+                    result = self.login_poller(rid)
+            else:
+                result = self.login_poller(rid)
+        if not isinstance(result, dict):
+            return 200, {
+                "ok": True,
+                "queued": True,
+                "request_id": rid,
+                "message": "正在排队等待登录会话……",
+            }, None
+        rid_owner = self._inline_request_owned_by(rid, sess.user_id)
+        if rid_owner is False:
+            return 403, {"ok": False, "message": "无权查看该登录会话。"}, None
+        login_token = str(result.get("login_token") or "").strip()
+        if login_token:
+            login_sess = self.login_store.get(login_token)
+            if login_sess is None or login_sess.user_id != sess.user_id:
+                return 403, {"ok": False, "message": "无权查看该登录会话。"}, None
+            self._remember_inline_request_owner(rid, sess.user_id)
+        elif rid_owner is None:
+            return 403, {"ok": False, "message": "无权查看该登录会话。"}, None
+        if not result.get("ok"):
+            return 502, {"ok": False, "message": str(result.get("message") or "发起登录失败。")}, None
+        payload, new_claim = self._prepare_inline_login_payload(token, result)
+        payload.setdefault("ok", True)
+        payload.setdefault("queued", False)
+        return 200, payload, new_claim
+
+    async def cancel_inline_login(
+        self,
+        token: str,
+        request_id: str = "",
+        login_token: str = "",
+        *,
+        cookie_val: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        sess, err = self._require_ready_session(token, cookie_val, require_pin_verified=True)
+        if err is not None or sess is None:
+            return err or (404, {"ok": False, "expired": True, "message": "配置链接已失效，请返回 QQ 重新获取"})
+        if self.login_canceller is None:
+            return 200, {"ok": True, "cancelled": False}
+        rid = str(request_id or "").strip()
+        tok = str(login_token or "").strip()
+        login_sess = self.login_store.get(tok) if tok else None
+        if tok and login_sess is not None and login_sess.user_id != sess.user_id:
+            return 403, {"ok": False, "message": "无权取消该登录会话。"}
+        rid_owner = self._inline_request_owned_by(rid, sess.user_id) if rid else None
+        if rid_owner is False:
+            return 403, {"ok": False, "message": "无权取消该登录会话。"}
+        if rid and rid_owner is None and login_sess is None:
+            return 403, {"ok": False, "message": "无权取消该登录会话。"}
+        if tok and login_sess is None and not rid:
+            return 403, {"ok": False, "message": "无权取消该登录会话。"}
+        canceller = self.login_canceller
+        if _callback_accepts_user_id(canceller):
+            try:
+                cancelled = await canceller(request_id=rid, login_token=tok, user_id=sess.user_id)
+            except TypeError as exc:
+                logger.debug(f"[CloudGameUID] 登录取消回调不接受 user_id，回退旧调用: {exc}")
+                cancelled = await canceller(request_id=rid, login_token=tok)
+        else:
+            cancelled = await canceller(request_id=rid, login_token=tok)
+        return 200, {"ok": True, "cancelled": bool(cancelled)}
+
+    def check_login_account(
+        self,
+        token: str,
+        game_id: str,
+        account_tag: str = "",
+        *,
+        cookie_val: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        sess, err = self._require_ready_session(token, cookie_val, require_pin_verified=True)
+        if err is not None or sess is None:
+            return err or (404, {"ok": False, "expired": True, "message": "配置链接已失效，请返回 QQ 重新获取"})
+        gid = str(game_id or "").strip().lower()
+        tag = str(account_tag or "").strip()
+        accounts, _ = self.bindings.list_accounts(gid, sess.user_id) if gid else ([], "")
+        acc = next((item for item in accounts if item.account_tag == tag), None) if tag else None
+        return 200, {
+            "ok": True,
+            "exists": acc is not None,
+            "session_valid": bool(acc.session_valid) if acc is not None else False,
+        }
 
     async def get_state(self, token: str, *, cookie_val: str | None = None) -> tuple[int, dict[str, Any]]:
         sess, err = self._require_ready_session(token, cookie_val, require_pin_verified=True)
@@ -2432,7 +2994,8 @@ class UserTaskConfigWebController:
             return err or (404, {"ok": False, "expired": True, "message": "配置链接已失效，请返回 QQ 重新获取"})
 
         user_games = self.bindings.list_user_games(sess.user_id)
-        schedules_map = {s.game_id: s for s in self.schedules.list_all()}
+        all_schedules = self.schedules.list_all()
+        schedules_map = {s.game_id: s for s in all_schedules}
 
         games_out: list[dict[str, Any]] = []
         for gid, (accounts, active_alias) in user_games.items():
@@ -2444,6 +3007,7 @@ class UserTaskConfigWebController:
                 d["task_configs"] = filter_allowed_task_configs(gid, d.get("task_configs"))
                 sanitized_accounts.append(d)
             allowed_defaults = filter_allowed_tasks(gid, sched.default_tasks) or list(sched.default_tasks)
+            login_modes = list((DEFAULT_GAME_METADATA.get(gid) or {}).get("login_modes") or ["phone_sms", "captcha"])
             games_out.append(
                 {
                     "game_id": gid,
@@ -2454,19 +3018,66 @@ class UserTaskConfigWebController:
                     "task_timeout_minutes": sched.task_timeout_minutes,
                     "default_tasks": allowed_defaults,
                     "active_alias": active_alias,
+                    "login_modes": login_modes,
                     "accounts": sanitized_accounts,
                 }
             )
 
+        all_games_out: list[dict[str, Any]] = []
+        for sched in all_schedules:
+            gid = sched.game_id
+            meta = DEFAULT_GAME_METADATA.get(gid) or {}
+            all_games_out.append(
+                {
+                    "game_id": gid,
+                    "display_name": sched.display_name,
+                    "trigger": sched.trigger,
+                    "login_modes": list(meta.get("login_modes") or ["phone_sms", "captcha"]),
+                }
+            )
+
         selected_game = sess.initial_game_id
-        if not selected_game or selected_game not in user_games:
+        if selected_game and selected_game not in schedules_map:
+            selected_game = ""
+        if not selected_game:
             selected_game = games_out[0]["game_id"] if games_out else ""
+
+        available_channels: list[dict[str, str]] = []
+        channel_rows = self.channel_lister(sess.user_id) if self.channel_lister is not None else []
+        seen_channel_keys: set[str] = set()
+        for row in channel_rows:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("user_type") or "").strip().lower() == "direct":
+                continue
+            group_id = str(row.get("group_id") or "").strip()
+            key = str(row.get("key") or row.get("unified_msg_origin") or "").strip()
+            if not group_id or not key or key in seen_channel_keys:
+                continue
+            seen_channel_keys.add(key)
+            group_name = str(row.get("group_name") or "").strip()
+            label = f"{group_name} ({group_id})" if group_name else f"群聊 ({group_id})"
+            available_channels.append(
+                {
+                    "key": key,
+                    "label": label,
+                    "group_name": group_name,
+                    "group_id": group_id,
+                }
+            )
 
         return 200, {
             "ok": True,
             "masked_qq": mask_user_id(sess.user_id),
+            "owner_name": sess.owner_name,
             "selected_game_id": selected_game,
+            "source_is_group": bool(sess.source_is_group),
+            "source_channel_available": bool(sess.source_channel),
+            "available_channels": available_channels,
             "games": games_out,
+            "all_games": all_games_out,
+            "expires_at_ms": int(sess.expires_at * 1000),
+            **_clock_fields(sess.expires_at),
         }
 
     async def get_game_schema(
@@ -2508,11 +3119,21 @@ class UserTaskConfigWebController:
                                 break
 
             details: dict[str, dict[str, Any]] = {}
-            for tid in task_ids:
-                try:
-                    details[tid] = await client.get_task_config(gid, tid, auto_wake=False)
-                except CGMClientError:
-                    continue
+            sem = asyncio.Semaphore(8)
+
+            async def _fetch_task_config(tid: str) -> tuple[str, dict[str, Any] | None]:
+                async with sem:
+                    try:
+                        return tid, await client.get_task_config(gid, tid, auto_wake=False)
+                    except CGMClientError as exc:
+                        logger.debug(f"[CloudGameUID] 读取 {gid} 任务 {tid} 配置失败，跳过: {exc.message}")
+                        return tid, None
+
+            if task_ids:
+                fetched = await asyncio.gather(*(_fetch_task_config(tid) for tid in task_ids))
+                for tid, detail in fetched:
+                    if detail is not None:
+                        details[tid] = detail
 
             schema = normalize_game_schema(gid, raw_tasks, details, workflows=workflows)
             self.schema_cache.set(gid, schema)
@@ -2539,6 +3160,8 @@ class UserTaskConfigWebController:
         sess, err = self._require_ready_session(token, cookie_val, require_pin_verified=True)
         if err is not None or sess is None:
             return err or (404, {"ok": False, "expired": True, "message": "配置链接已失效，请返回 QQ 重新获取"})
+        if payload.get(_BODY_TOO_LARGE_KEY):
+            return 413, {"ok": False, "message": "请求体过大，请精简后重试（单次保存上限 64 KB）"}
 
         gid = str(payload.get("game_id") or "").strip().lower()
         account_selector = str(payload.get("account_tag") or payload.get("alias") or "").strip()
@@ -2548,8 +3171,9 @@ class UserTaskConfigWebController:
         raw_tasks = payload.get("tasks")
         tasks: list[str] | None = None
         if raw_tasks is not None:
-            if not isinstance(raw_tasks, list):
-                return 400, {"ok": False, "message": "tasks 必须为字符串数组"}
+            list_err = _validate_task_name_list(raw_tasks, "tasks")
+            if list_err:
+                return 400, {"ok": False, "message": list_err}
             cleaned_tasks = [str(t).strip() for t in raw_tasks if str(t).strip()]
             disallowed = [t for t in cleaned_tasks if not is_task_allowed_for_game(gid, t)]
             if disallowed:
@@ -2564,33 +3188,156 @@ class UserTaskConfigWebController:
         if raw_task_configs is not None:
             if not isinstance(raw_task_configs, dict):
                 return 400, {"ok": False, "message": "task_configs 必须为对象"}
+            if len(raw_task_configs) > _MAX_TASK_CONFIG_ENTRIES:
+                return 400, {
+                    "ok": False,
+                    "message": f"task_configs 条目过多（最多 {_MAX_TASK_CONFIG_ENTRIES} 个）",
+                }
             task_configs = {}
             for tid, cfg in raw_task_configs.items():
                 clean_tid = str(tid).strip()
                 if clean_tid and isinstance(cfg, dict) and is_task_allowed_for_game(gid, clean_tid):
-                    task_configs[clean_tid] = dict(cfg)
+                    stripped = _strip_hidden_config_fields(cfg)
+                    if not isinstance(stripped, dict):
+                        continue
+                    config_err = _validate_config_value(stripped)
+                    if config_err:
+                        return 400, {"ok": False, "message": f"任务 {clean_tid} 的配置不合法：{config_err}"}
+                    task_configs[clean_tid] = stripped
+
+        raw_regular_tasks = payload.get("regular_tasks")
+        regular_tasks: list[str] | None = None
+        if raw_regular_tasks is not None:
+            regular_list_err = _validate_task_name_list(raw_regular_tasks, "regular_tasks")
+            if regular_list_err:
+                return 400, {"ok": False, "message": regular_list_err}
+            cleaned_regular_tasks = [str(t).strip() for t in raw_regular_tasks if str(t).strip()]
+            disallowed_regular = [t for t in cleaned_regular_tasks if not is_task_allowed_for_game(gid, t)]
+            if disallowed_regular:
+                return 400, {
+                    "ok": False,
+                    "message": f"包含不允许配置的非日常/周常任务：{', '.join(disallowed_regular)}",
+                }
+            regular_tasks = filter_allowed_tasks(gid, cleaned_regular_tasks)
+
+        raw_regular_configs = payload.get("regular_task_configs")
+        regular_task_configs: dict[str, dict[str, Any]] | None = None
+        if raw_regular_configs is not None:
+            if not isinstance(raw_regular_configs, dict):
+                return 400, {"ok": False, "message": "regular_task_configs 必须为对象"}
+            if len(raw_regular_configs) > _MAX_TASK_CONFIG_ENTRIES:
+                return 400, {
+                    "ok": False,
+                    "message": f"regular_task_configs 条目过多（最多 {_MAX_TASK_CONFIG_ENTRIES} 个）",
+                }
+            regular_task_configs = {}
+            for tid, cfg in raw_regular_configs.items():
+                clean_tid = str(tid).strip()
+                if clean_tid and isinstance(cfg, dict) and is_task_allowed_for_game(gid, clean_tid):
+                    stripped = _strip_hidden_config_fields(cfg)
+                    if not isinstance(stripped, dict):
+                        continue
+                    config_err = _validate_config_value(stripped)
+                    if config_err:
+                        return 400, {"ok": False, "message": f"常驻任务 {clean_tid} 的配置不合法：{config_err}"}
+                    regular_task_configs[clean_tid] = stripped
 
         raw_extra = payload.get("extra_options")
         extra_options = dict(raw_extra) if isinstance(raw_extra, dict) else None
+        if extra_options is not None:
+            extra_err = _validate_config_value(extra_options)
+            if extra_err:
+                return 400, {"ok": False, "message": f"extra_options 不合法：{extra_err}"}
 
-        # Per-user web config does NOT mutate auto_daily or gs_subscribe; users configure daily
-        # auto-execution exclusively via CloudGameUID chat commands (e.g. `<游戏触发词>开启自动每日`).
+        if task_configs or regular_task_configs or extra_options:
+            try:
+                combined_bytes = len(
+                    json.dumps(
+                        {
+                            "task_configs": task_configs or {},
+                            "regular_task_configs": regular_task_configs or {},
+                            "extra_options": extra_options or {},
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                )
+            except (TypeError, ValueError) as exc:
+                logger.debug(f"[CloudGameUID] 估算账号配置体积失败: {exc}")
+                return 400, {"ok": False, "message": "配置内容无法序列化，请检查后重试"}
+            if combined_bytes > _MAX_TASK_CONFIG_BYTES:
+                return 413, {
+                    "ok": False,
+                    "message": f"任务配置体积过大（单个账号最多 {_MAX_TASK_CONFIG_BYTES // 1024} KB）",
+                }
+
+        raw_auto_daily = payload.get("auto_daily")
+        auto_daily: bool | None = None
+        if raw_auto_daily is not None:
+            if not isinstance(raw_auto_daily, bool):
+                return 400, {"ok": False, "message": "auto_daily 必须为布尔值"}
+            auto_daily = raw_auto_daily
+
+        prev_acc = self.bindings.resolve_account(gid, sess.user_id, account_selector)
+        prev_auto_daily = bool(prev_acc.auto_daily) if prev_acc is not None else False
         updated, code = self.bindings.update_task_profile(
             gid,
             sess.user_id,
             account_selector,
             tasks=tasks,
             task_configs=task_configs,
+            regular_tasks=regular_tasks,
+            regular_task_configs=regular_task_configs,
             extra_options=extra_options,
-            auto_daily=None,
+            auto_daily=auto_daily,
         )
         if code == "not_found" or updated is None:
             return 404, {"ok": False, "message": "未找到属于你的对应绑定账号"}
+        if code == "session_invalid":
+            return 400, {"ok": False, "message": "账号登录态已失效，请先重新登录后再开启自动每日"}
+        if auto_daily is not None and self.auto_daily_sync is not None:
+            try:
+                origin_source: dict[str, Any] | None = None
+                if sess.source_channel:
+                    origin_source = {
+                        "source": dict(sess.source_channel),
+                        "just_enabled": bool(auto_daily and not prev_auto_daily),
+                    }
+                await self.auto_daily_sync(gid, sess.user_id, updated, auto_daily, origin_source)
+            except Exception as exc:
+                logger.warning(f"[CloudGameUID] 同步网页自动每日订阅失败: {exc}")
 
         return 200, {
             "ok": True,
             "message": "✅ 个人每日任务配置已保存！下次手动运行或定时自动每日将按你的配置执行。",
             "account": updated.to_dict(),
+        }
+
+    async def delete_account(
+        self,
+        token: str,
+        payload: dict[str, Any],
+        *,
+        cookie_val: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        sess, err = self._require_ready_session(token, cookie_val, require_pin_verified=True)
+        if err is not None or sess is None:
+            return err or (404, {"ok": False, "expired": True, "message": "配置链接已失效，请返回 QQ 重新获取"})
+        gid = str(payload.get("game_id") or "").strip().lower()
+        selector = str(payload.get("account_tag") or payload.get("alias") or "").strip()
+        if not gid or not selector:
+            return 400, {"ok": False, "message": "缺少 game_id 或 account_tag"}
+        removed = self.bindings.unbind_account(gid, sess.user_id, selector)
+        if removed is None:
+            return 404, {"ok": False, "message": "未找到属于你的对应绑定账号"}
+        if self.auto_daily_sync is not None:
+            try:
+                await self.auto_daily_sync(gid, sess.user_id, removed, False, None)
+            except Exception as exc:
+                logger.warning(f"[CloudGameUID] 删除账号时清理自动每日订阅失败: {exc}")
+        return 200, {
+            "ok": True,
+            "message": f"已删除账号【{removed.alias}】",
+            "account_tag": removed.account_tag,
         }
 
     async def reset_account_config(
@@ -2607,10 +3354,11 @@ class UserTaskConfigWebController:
         gid = str(payload.get("game_id") or "").strip().lower()
         account_selector = str(payload.get("account_tag") or payload.get("alias") or "").strip()
         task_id = str(payload.get("task_id") or "").strip() or None
+        profile = str(payload.get("profile") or "").strip().lower() or None
         if not gid or not account_selector:
             return 400, {"ok": False, "message": "缺少 game_id 或 account_tag"}
 
-        updated = self.bindings.reset_task_profile(gid, sess.user_id, account_selector, task_id=task_id)
+        updated = self.bindings.reset_task_profile(gid, sess.user_id, account_selector, task_id=task_id, profile=profile)
         if updated is None:
             return 404, {"ok": False, "message": "未找到属于你的对应绑定账号"}
 
@@ -2635,9 +3383,8 @@ def register_cgm_user_routes(
 ) -> bool:
     """Mount user-facing one-time login and per-user task config routes under /api/cloudgameuid/u."""
     global _USER_ROUTES_REGISTERED
-    if _USER_ROUTES_REGISTERED and app is None:
-        return True
-
+    if _USER_ROUTES_REGISTERED:
+        return app is None
     target_app = app
     if target_app is None:
         try:
@@ -2659,28 +3406,85 @@ def register_cgm_user_routes(
         return request.cookies.get(CONFIG_CLAIM_COOKIE)
 
     async def _read_dict(request: Request) -> dict[str, Any]:
+        body_reader = getattr(request, "body", None)
+        if callable(body_reader):
+            try:
+                raw = await body_reader()
+            except Exception as exc:
+                logger.debug(f"[CloudGameUID] 读取请求体失败: {exc}")
+                return {}
+            if len(raw) > _MAX_REQUEST_BODY_BYTES:
+                logger.warning(f"[CloudGameUID] 请求体过大({len(raw)} 字节)，已拒绝解析")
+                return {_BODY_TOO_LARGE_KEY: True}
+            if not raw:
+                return {}
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError) as exc:
+                logger.debug(f"[CloudGameUID] 请求体不是合法 JSON: {exc}")
+                return {}
+            return data if isinstance(data, dict) else {}
         try:
             data = await request.json()
-            return data if isinstance(data, dict) else {}
-        except Exception:
+        except Exception as exc:
+            logger.debug(f"[CloudGameUID] 请求体 JSON 解析失败: {exc}")
             return {}
+        if not isinstance(data, dict):
+            return {}
+        try:
+            estimated = len(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+        except (TypeError, ValueError) as exc:
+            logger.debug(f"[CloudGameUID] 估算请求体体积失败: {exc}")
+            return {}
+        if estimated > _MAX_REQUEST_BODY_BYTES:
+            logger.warning(f"[CloudGameUID] 请求体过大({estimated} 字节)，已拒绝解析")
+            return {_BODY_TOO_LARGE_KEY: True}
+        return data
+
+    def _store_write_failed(exc: OSError, action: str) -> JSONResponse:
+        logger.error(f"[CloudGameUID] {action}失败：存储处于只读保护或写入异常: {exc!r}")
+        return JSONResponse(
+            {"ok": False, "message": _STORE_READONLY_MESSAGE},
+            status_code=503,
+            headers=_user_web_response_headers(),
+        )
 
     # ── Unified Login Routes ──
 
     @target_app.get(f"{prefix}/login/{{auth_token}}")
     async def _cgm_login_page(auth_token: str, request: Request) -> HTMLResponse:
-        status, html_text, _ = login_controller.get_page(auth_token, _login_cookie(request))
-        return HTMLResponse(html_text, status_code=status, headers={"Cache-Control": "no-store"})
+        status, html_text, _ = await asyncio.to_thread(
+            login_controller.get_page, auth_token, _login_cookie(request)
+        )
+        return HTMLResponse(html_text, status_code=status, headers=_user_web_response_headers())
 
     @target_app.post(f"{prefix}/api/login/{{auth_token}}/verify-pin")
     async def _cgm_login_verify_pin(auth_token: str, request: Request) -> JSONResponse:
+        ip = _client_ip(request)
+        retry_after = _PIN_IP_LIMITER.blocked_seconds(ip, login_controller.session_created_at(auth_token))
+        if retry_after > 0:
+            headers = _user_web_response_headers()
+            headers["Retry-After"] = str(math.ceil(retry_after))
+            return JSONResponse(
+                {"ok": False, "message": "密码验证过于频繁，请稍后再试。"},
+                status_code=429,
+                headers=headers,
+            )
         body = await _read_dict(request)
-        status, data, new_claim = login_controller.verify_pin(
-            auth_token,
-            str(body.get("pin") or ""),
-            _login_cookie(request),
-        )
-        resp = JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
+        try:
+            status, data, new_claim = await asyncio.to_thread(
+                login_controller.verify_pin,
+                auth_token,
+                str(body.get("pin") or ""),
+                _login_cookie(request),
+            )
+        except OSError as exc:
+            return _store_write_failed(exc, "登录密码校验")
+        if status == 200:
+            _PIN_IP_LIMITER.record_success(ip)
+        elif status in (401, 403) and not data.get("claim_conflict") and not data.get("expired"):
+            _PIN_IP_LIMITER.record_failure(ip)
+        resp = JSONResponse(data, status_code=status, headers=_user_web_response_headers())
         if new_claim:
             resp.set_cookie(
                 LOGIN_CLAIM_COOKIE,
@@ -2695,114 +3499,147 @@ def register_cgm_user_routes(
     @target_app.get(f"{prefix}/api/login/{{auth_token}}/status")
     async def _cgm_login_status(auth_token: str, request: Request, manual: str = "") -> JSONResponse:
         is_manual = str(manual or "").lower() in {"1", "true", "yes"}
-        status, data = await login_controller.get_status(
-            auth_token,
-            manual=is_manual,
-            cookie_val=_login_cookie(request),
-        )
-        return JSONResponse(data, status_code=status)
+        try:
+            status, data = await login_controller.get_status(
+                auth_token,
+                manual=is_manual,
+                cookie_val=_login_cookie(request),
+            )
+        except OSError as exc:
+            return _store_write_failed(exc, "查询登录状态")
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     @target_app.post(f"{prefix}/api/login/{{auth_token}}/open")
     async def _cgm_login_open(auth_token: str, request: Request) -> JSONResponse:
         body = await _read_dict(request)
-        status, data = await login_controller.login_open(
-            auth_token,
-            force=bool(body.get("force", False)),
-            cookie_val=_login_cookie(request),
-        )
-        return JSONResponse(data, status_code=status)
+        try:
+            status, data = await login_controller.login_open(
+                auth_token,
+                force=bool(body.get("force", False)),
+                cookie_val=_login_cookie(request),
+            )
+        except OSError as exc:
+            return _store_write_failed(exc, "发起登录")
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     @target_app.post(f"{prefix}/api/login/{{auth_token}}/phone")
     async def _cgm_login_phone(auth_token: str, request: Request) -> JSONResponse:
         body = await _read_dict(request)
-        status, data = await login_controller.login_phone(
-            auth_token,
-            str(body.get("phone") or ""),
-            agree=bool(body.get("agree", True)),
-            cookie_val=_login_cookie(request),
-        )
-        return JSONResponse(data, status_code=status)
+        try:
+            status, data = await login_controller.login_phone(
+                auth_token,
+                str(body.get("phone") or ""),
+                agree=bool(body.get("agree", True)),
+                cookie_val=_login_cookie(request),
+            )
+        except OSError as exc:
+            return _store_write_failed(exc, "提交手机号")
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     @target_app.post(f"{prefix}/api/login/{{auth_token}}/password")
     async def _cgm_login_password(auth_token: str, request: Request) -> JSONResponse:
         body = await _read_dict(request)
-        status, data = await login_controller.login_password(
-            auth_token,
-            str(body.get("password") or ""),
-            cookie_val=_login_cookie(request),
-        )
-        return JSONResponse(data, status_code=status)
+        try:
+            status, data = await login_controller.login_password(
+                auth_token,
+                str(body.get("password") or ""),
+                cookie_val=_login_cookie(request),
+            )
+        except OSError as exc:
+            return _store_write_failed(exc, "提交密码")
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     @target_app.post(f"{prefix}/api/login/{{auth_token}}/code/send")
     async def _cgm_login_code_send(auth_token: str, request: Request) -> JSONResponse:
-        status, data = await login_controller.login_code_send(auth_token, cookie_val=_login_cookie(request))
-        return JSONResponse(data, status_code=status)
+        try:
+            status, data = await login_controller.login_code_send(auth_token, cookie_val=_login_cookie(request))
+        except OSError as exc:
+            return _store_write_failed(exc, "发送验证码")
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     @target_app.post(f"{prefix}/api/login/{{auth_token}}/code/input")
     async def _cgm_login_code_input(auth_token: str, request: Request) -> JSONResponse:
         body = await _read_dict(request)
-        status, data = await login_controller.login_code_input(
-            auth_token,
-            str(body.get("code") or ""),
-            cookie_val=_login_cookie(request),
-        )
-        return JSONResponse(data, status_code=status)
+        try:
+            status, data = await login_controller.login_code_input(
+                auth_token,
+                str(body.get("code") or ""),
+                cookie_val=_login_cookie(request),
+            )
+        except OSError as exc:
+            return _store_write_failed(exc, "提交验证码")
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     @target_app.post(f"{prefix}/api/login/{{auth_token}}/submit")
     async def _cgm_login_submit(auth_token: str, request: Request) -> JSONResponse:
-        status, data = await login_controller.login_submit(auth_token, cookie_val=_login_cookie(request))
-        return JSONResponse(data, status_code=status)
+        try:
+            status, data = await login_controller.login_submit(auth_token, cookie_val=_login_cookie(request))
+        except OSError as exc:
+            return _store_write_failed(exc, "提交登录")
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     @target_app.post(f"{prefix}/api/login/{{auth_token}}/text")
     async def _cgm_login_text(auth_token: str, request: Request) -> JSONResponse:
         body = await _read_dict(request)
-        status, data = await login_controller.login_text(
-            auth_token,
-            str(body.get("text") or ""),
-            cookie_val=_login_cookie(request),
-        )
-        return JSONResponse(data, status_code=status)
+        try:
+            status, data = await login_controller.login_text(
+                auth_token,
+                str(body.get("text") or ""),
+                cookie_val=_login_cookie(request),
+            )
+        except OSError as exc:
+            return _store_write_failed(exc, "提交登录文本")
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     @target_app.post(f"{prefix}/api/login/{{auth_token}}/qrcode/start")
     async def _cgm_login_qr_start(auth_token: str, request: Request) -> JSONResponse:
         body = await _read_dict(request)
-        status, data = await login_controller.login_qrcode_start(
-            auth_token,
-            refresh=bool(body.get("refresh", False)),
-            cookie_val=_login_cookie(request),
-        )
-        return JSONResponse(data, status_code=status)
+        try:
+            status, data = await login_controller.login_qrcode_start(
+                auth_token,
+                refresh=bool(body.get("refresh", False)),
+                cookie_val=_login_cookie(request),
+            )
+        except OSError as exc:
+            return _store_write_failed(exc, "启动二维码登录")
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     @target_app.get(f"{prefix}/api/login/{{auth_token}}/qrcode/image")
     async def _cgm_login_qr_image(auth_token: str, request: Request) -> Response:
         status, data, media = await login_controller.login_qrcode_image(auth_token, cookie_val=_login_cookie(request))
-        return Response(content=data, status_code=status, media_type=media, headers={"Cache-Control": "no-store"})
+        return Response(content=data, status_code=status, media_type=media, headers=_user_web_response_headers())
 
     @target_app.get(f"{prefix}/api/login/{{auth_token}}/captcha")
     async def _cgm_login_captcha(auth_token: str, request: Request) -> JSONResponse:
-        status, data = await login_controller.login_captcha(auth_token, cookie_val=_login_cookie(request))
-        return JSONResponse(data, status_code=status)
+        try:
+            status, data = await login_controller.login_captcha(auth_token, cookie_val=_login_cookie(request))
+        except OSError as exc:
+            return _store_write_failed(exc, "获取人机验证")
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     @target_app.get(f"{prefix}/api/login/{{auth_token}}/captcha/image")
     async def _cgm_login_captcha_image(auth_token: str, request: Request) -> Response:
         status, data, media = await login_controller.login_captcha_image(auth_token, cookie_val=_login_cookie(request))
-        return Response(content=data, status_code=status, media_type=media, headers={"Cache-Control": "no-store"})
+        return Response(content=data, status_code=status, media_type=media, headers=_user_web_response_headers())
 
     @target_app.post(f"{prefix}/api/login/{{auth_token}}/captcha/interact")
     async def _cgm_login_captcha_interact(auth_token: str, request: Request) -> JSONResponse:
         body = await _read_dict(request)
         wait_after, valid_wait = _clamp_wait_after(body.get("wait_after", 1.5))
         if not valid_wait:
-            return JSONResponse({"ok": False, "message": "wait_after 参数无效"}, status_code=400)
+            return JSONResponse({"ok": False, "message": "wait_after 参数无效"}, status_code=400, headers=_user_web_response_headers())
         params = body.get("params") if isinstance(body.get("params"), dict) else {}
-        status, data = await login_controller.login_captcha_interact(
-            auth_token,
-            str(body.get("action") or ""),
-            params,
-            wait_after=wait_after,
-            cookie_val=_login_cookie(request),
-        )
-        return JSONResponse(data, status_code=status)
+        try:
+            status, data = await login_controller.login_captcha_interact(
+                auth_token,
+                str(body.get("action") or ""),
+                params,
+                wait_after=wait_after,
+                cookie_val=_login_cookie(request),
+            )
+        except OSError as exc:
+            return _store_write_failed(exc, "提交人机验证")
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     def _safe_area_code_id(raw: Any) -> int:
         try:
@@ -2819,7 +3656,7 @@ def register_cgm_user_routes(
             session_id=str(body.get("session_id") or ""),
             cookie_val=_login_cookie(request),
         )
-        return JSONResponse(data, status_code=status)
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     @target_app.post(f"{prefix}/api/login/{{auth_token}}/wanmei/sms/send")
     async def _cgm_login_wanmei_sms_send(auth_token: str, request: Request) -> JSONResponse:
@@ -2834,40 +3671,63 @@ def register_cgm_user_routes(
             app_id=str(body.get("app_id") or body.get("appId") or ""),
             cookie_val=_login_cookie(request),
         )
-        return JSONResponse(data, status_code=status)
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     @target_app.post(f"{prefix}/api/login/{{auth_token}}/wanmei/submit")
     async def _cgm_login_wanmei_submit(auth_token: str, request: Request) -> JSONResponse:
         body = await _read_dict(request)
-        status, data = await login_controller.login_wanmei_submit(
-            auth_token,
-            session_id=str(body.get("session_id") or ""),
-            phone=str(body.get("phone") or ""),
-            sms_code=str(body.get("sms_code") or body.get("smsCode") or body.get("code") or ""),
-            cap_ticket=str(body.get("cap_ticket") or body.get("capTicket") or ""),
-            sec_code=str(body.get("sec_code") or body.get("secCode") or ""),
-            area_code_id=_safe_area_code_id(body.get("area_code_id") or body.get("areaCodeId")),
-            app_id=str(body.get("app_id") or body.get("appId") or ""),
-            cookie_val=_login_cookie(request),
-        )
-        return JSONResponse(data, status_code=status)
+        try:
+            status, data = await login_controller.login_wanmei_submit(
+                auth_token,
+                session_id=str(body.get("session_id") or ""),
+                phone=str(body.get("phone") or ""),
+                sms_code=str(body.get("sms_code") or body.get("smsCode") or body.get("code") or ""),
+                cap_ticket=str(body.get("cap_ticket") or body.get("capTicket") or ""),
+                sec_code=str(body.get("sec_code") or body.get("secCode") or ""),
+                area_code_id=_safe_area_code_id(body.get("area_code_id") or body.get("areaCodeId")),
+                app_id=str(body.get("app_id") or body.get("appId") or ""),
+                cookie_val=_login_cookie(request),
+            )
+        except OSError as exc:
+            return _store_write_failed(exc, "提交完美登录")
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     # ── Per-User Task Config Routes ──
 
     @target_app.get(f"{prefix}/config/{{config_token}}")
     async def _cgm_user_config_page(config_token: str, request: Request) -> HTMLResponse:
-        status, html_text, _ = config_controller.get_page(config_token, _config_cookie(request))
-        return HTMLResponse(html_text, status_code=status, headers={"Cache-Control": "no-store"})
+        status, html_text, _ = await asyncio.to_thread(
+            config_controller.get_page, config_token, _config_cookie(request)
+        )
+        return HTMLResponse(html_text, status_code=status, headers=_user_web_response_headers())
 
     @target_app.post(f"{prefix}/api/config/{{config_token}}/verify-pin")
     async def _cgm_user_config_verify_pin(config_token: str, request: Request) -> JSONResponse:
+        ip = _client_ip(request)
+        retry_after = _PIN_IP_LIMITER.blocked_seconds(ip, config_controller.session_created_at(config_token))
+        if retry_after > 0:
+            headers = _user_web_response_headers()
+            headers["Retry-After"] = str(math.ceil(retry_after))
+            return JSONResponse(
+                {"ok": False, "message": "密码验证过于频繁，请稍后再试。"},
+                status_code=429,
+                headers=headers,
+            )
         body = await _read_dict(request)
-        status, data, new_claim = config_controller.verify_pin(
-            config_token,
-            str(body.get("pin") or ""),
-            _config_cookie(request),
-        )
-        resp = JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
+        try:
+            status, data, new_claim = await asyncio.to_thread(
+                config_controller.verify_pin,
+                config_token,
+                str(body.get("pin") or ""),
+                _config_cookie(request),
+            )
+        except OSError as exc:
+            return _store_write_failed(exc, "配置密码校验")
+        if status == 200:
+            _PIN_IP_LIMITER.record_success(ip)
+        elif status in (401, 403) and not data.get("claim_conflict") and not data.get("expired"):
+            _PIN_IP_LIMITER.record_failure(ip)
+        resp = JSONResponse(data, status_code=status, headers=_user_web_response_headers())
         if new_claim:
             resp.set_cookie(
                 CONFIG_CLAIM_COOKIE,
@@ -2882,7 +3742,7 @@ def register_cgm_user_routes(
     @target_app.get(f"{prefix}/api/config/{{config_token}}/state")
     async def _cgm_user_config_state(config_token: str, request: Request) -> JSONResponse:
         status, data = await config_controller.get_state(config_token, cookie_val=_config_cookie(request))
-        return JSONResponse(data, status_code=status)
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     @target_app.get(f"{prefix}/api/config/{{config_token}}/game/{{game_id}}/schema")
     async def _cgm_user_config_schema(
@@ -2898,28 +3758,118 @@ def register_cgm_user_routes(
             refresh=wants_refresh,
             cookie_val=_config_cookie(request),
         )
-        return JSONResponse(data, status_code=status)
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     @target_app.put(f"{prefix}/api/config/{{config_token}}/account")
     async def _cgm_user_config_save(config_token: str, request: Request) -> JSONResponse:
         body = await _read_dict(request)
-        status, data = await config_controller.save_account_config(
-            config_token,
-            body,
-            cookie_val=_config_cookie(request),
-        )
-        return JSONResponse(data, status_code=status)
+        try:
+            status, data = await config_controller.save_account_config(
+                config_token,
+                body,
+                cookie_val=_config_cookie(request),
+            )
+        except OSError as exc:
+            return _store_write_failed(exc, "保存账号配置")
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
 
     @target_app.post(f"{prefix}/api/config/{{config_token}}/account/reset")
     async def _cgm_user_config_reset(config_token: str, request: Request) -> JSONResponse:
         body = await _read_dict(request)
-        status, data = await config_controller.reset_account_config(
+        try:
+            status, data = await config_controller.reset_account_config(
+                config_token,
+                body,
+                cookie_val=_config_cookie(request),
+            )
+        except OSError as exc:
+            return _store_write_failed(exc, "重置账号配置")
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
+
+    @target_app.post(f"{prefix}/api/config/{{config_token}}/account/delete")
+    async def _cgm_user_config_delete(config_token: str, request: Request) -> JSONResponse:
+        body = await _read_dict(request)
+        try:
+            status, data = await config_controller.delete_account(
+                config_token,
+                body,
+                cookie_val=_config_cookie(request),
+            )
+        except OSError as exc:
+            return _store_write_failed(exc, "删除账号")
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
+
+    @target_app.post(f"{prefix}/api/config/{{config_token}}/login/start")
+    async def _cgm_user_config_login_start(config_token: str, request: Request) -> JSONResponse:
+        body = await _read_dict(request)
+        raw_force = body.get("wants_new_account", body.get("force_relogin", False))
+        if isinstance(raw_force, bool):
+            force_relogin = raw_force
+        else:
+            force_relogin = str(raw_force or "").strip().lower() in {"1", "true", "yes", "on"}
+        status, data, new_login_claim = await config_controller.start_inline_login(
             config_token,
-            body,
+            str(body.get("game_id") or ""),
+            str(body.get("alias") or ""),
+            force_relogin=force_relogin,
             cookie_val=_config_cookie(request),
         )
-        return JSONResponse(data, status_code=status)
+        resp = JSONResponse(data, status_code=status, headers=_user_web_response_headers())
+        if new_login_claim:
+            resp.set_cookie(
+                LOGIN_CLAIM_COOKIE,
+                new_login_claim,
+                path=f"{prefix}/",
+                httponly=True,
+                samesite="lax",
+                secure=_is_https_request(request),
+            )
+        return resp
 
-    if app is None:
-        _USER_ROUTES_REGISTERED = True
+    @target_app.get(f"{prefix}/api/config/{{config_token}}/login/poll")
+    async def _cgm_user_config_login_poll(config_token: str, request: Request, request_id: str = "") -> JSONResponse:
+        status, data, new_login_claim = config_controller.poll_inline_login(
+            config_token,
+            request_id,
+            cookie_val=_config_cookie(request),
+        )
+        resp = JSONResponse(data, status_code=status, headers=_user_web_response_headers())
+        if new_login_claim:
+            resp.set_cookie(
+                LOGIN_CLAIM_COOKIE,
+                new_login_claim,
+                path=f"{prefix}/",
+                httponly=True,
+                samesite="lax",
+                secure=_is_https_request(request),
+            )
+        return resp
+
+    @target_app.get(f"{prefix}/api/config/{{config_token}}/login/account")
+    async def _cgm_user_config_login_account(
+        config_token: str,
+        request: Request,
+        game_id: str = "",
+        account_tag: str = "",
+    ) -> JSONResponse:
+        status, data = config_controller.check_login_account(
+            config_token,
+            game_id,
+            account_tag,
+            cookie_val=_config_cookie(request),
+        )
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
+
+    @target_app.post(f"{prefix}/api/config/{{config_token}}/login/cancel")
+    async def _cgm_user_config_login_cancel(config_token: str, request: Request) -> JSONResponse:
+        body = await _read_dict(request)
+        status, data = await config_controller.cancel_inline_login(
+            config_token,
+            str(body.get("request_id") or ""),
+            str(body.get("login_token") or ""),
+            cookie_val=_config_cookie(request),
+        )
+        return JSONResponse(data, status_code=status, headers=_user_web_response_headers())
+
+    _USER_ROUTES_REGISTERED = True
     return True

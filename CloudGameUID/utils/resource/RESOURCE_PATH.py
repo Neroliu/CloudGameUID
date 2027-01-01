@@ -11,6 +11,8 @@ CGM_BINDINGS_PATH: Path = MAIN_PATH / "cgm_bindings.json"
 CGM_SCHEDULES_PATH: Path = MAIN_PATH / "cgm_game_schedules.json"
 CGM_SCHEMA_CACHE_PATH: Path = MAIN_PATH / "cgm_schema_cache.json"
 CGM_PINS_PATH: Path = MAIN_PATH / "cgm_user_pins.json"
+CGM_CHANNELS_PATH: Path = MAIN_PATH / "cgm_user_channels.json"
+CGM_PROFILE_USAGE_PATH: Path = MAIN_PATH / "cgm_profile_usage.json"
 OKWW_BINDINGS_PATH: Path = MAIN_PATH / "okww_bindings.json"
 SRA_BINDINGS_PATH: Path = MAIN_PATH / "sra_bindings.json"
 
@@ -25,7 +27,7 @@ def cleanup_temp_files() -> None:
     """Remove leftover temporary QR files inside TEMP_PATH."""
     if not TEMP_PATH.is_dir():
         return
-    for pattern in ("okww_login_*.gif", "cgm_login_*.gif"):
+    for pattern in ("okww_login_*.gif", "cgm_login_*.gif", "cgm_login_*.png"):
         for item in TEMP_PATH.glob(pattern):
             try:
                 item.unlink(missing_ok=True)

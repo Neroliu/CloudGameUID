@@ -1,13 +1,50 @@
 (function () {
   'use strict';
 
+  // 该页面运行在 gsuid_core WebConsole 的插件页容器中，由 GsHubPlugin SDK 提供
+  // i18n（locales/<locale>.json）、接口代理（sdk.api）与就绪信号（sdk.ready）。
   const API_BASE = '/api/cloudgameuid/admin';
-  const sdk = window.GsHubPlugin;
+  const sdk = window.GsHubPlugin || null;
+
+  function showSdkMissingNotice() {
+    const tip = document.createElement('p');
+    tip.style.padding = '24px';
+    tip.style.fontSize = '16px';
+    tip.textContent = '未检测到 GsHubPlugin SDK，请从 GsCore WebConsole 的「云游戏管理控制台」插件页打开本页面。';
+    if (document.body && typeof document.body.replaceChildren === 'function') {
+      document.body.replaceChildren(tip);
+    } else if (document.body) {
+      document.body.appendChild(tip);
+    }
+  }
+
+  if (!sdk) {
+    showSdkMissingNotice();
+    return;
+  }
+
+  function resolveLocale() {
+    let raw = '';
+    try {
+      raw = sdk.locale;
+      if (!raw && typeof sdk.getLocale === 'function') raw = sdk.getLocale();
+    } catch (_) {
+      raw = '';
+    }
+    const value = String(raw || '').trim();
+    return value || 'zh-CN';
+  }
+
+  let LOCALE = resolveLocale();
 
   function t(key, vars) {
-    if (sdk && typeof sdk.t === 'function') {
-      const out = sdk.t(key, vars);
-      if (out !== key) return out;
+    if (typeof sdk.t === 'function') {
+      try {
+        const out = sdk.t(key, vars);
+        if (out !== undefined && out !== null && out !== key) return String(out);
+      } catch (_) {
+        // SDK 翻译失败时回落到 key 本身，保证页面仍可渲染
+      }
     }
     return key;
   }
@@ -35,6 +72,15 @@
 
   function setAttr(el, name, value) {
     if (el && typeof el.setAttribute === 'function') el.setAttribute(name, value);
+  }
+
+  function isEnglishLocale() {
+    return String(LOCALE || '').toLowerCase().startsWith('en');
+  }
+
+  function gameDisplay(spec) {
+    const names = gameNames(spec);
+    return isEnglishLocale() ? names.en : names.zh;
   }
 
   function gameNames(spec) {
@@ -77,17 +123,53 @@
   let mgrSettingsLoaded = false;
   let mgrSettingsSaving = false;
   let queueData = null;
+  let queueElapsedTimer = null;
+  let pageAutoTimer = null;
+  let pageAutoBusy = false;
+  let overviewRenderSignature = '';
+  let queueRenderSignature = '';
+  let browserRenderSignature = '';
+  let accountsRenderSignature = '';
   let browserStatusData = null;
   let browserProfilesData = [];
+  let browserLoadError = '';
   let shotPool = 'task';
   let autoShotTimer = null;
-  let selectedLogChannel = 'manager';
+  let autoShotEnabled = false;
+  let autoShotIntervalSec = 3;
+  let selectedLogChannel = 'all';
   let logChannelsList = ['manager', 'browser', 'native', 'queue'];
+  let logJobsMeta = {};
   let logsAutoTimer = null;
   let gameAdvConfigSaving = false;
+  let selectedGameId = '';
+  let connDirty = false;
+  let activeTransportGameId = '';
+  let activeAdvGameId = '';
+  let advConfigDirty = false;
+  let schedFormDisabled = false;
+  let accSearchTimer = null;
+  let accountsSeq = 0;
+  let overviewSeq = 0;
+  let queueSeq = 0;
+  let browserSeq = 0;
+  let logsSeq = 0;
+  let queueElapsedCache = [];
+  const MAX_JOB_PANELS = 10;
+  const MAX_FINISHED_JOB_IDS = 100;
+  const MAX_GAME_UPDATE_CHECKS = 30;
+  const BASE_LOG_CHANNELS = ['manager', 'browser', 'native', 'queue'];
+  // C8：「全部」日志参与拉取的通道上限。每通道各发一次 /logs/recent 请求，
+  // 通道数过多时请求数线性增长、刷新开销过大，故设上限 24（基础 4 个 + 最多 20 个 game:*/job:*）。
+  const MAX_ALL_LOG_CHANNELS = 24;
+
+  function isPageHidden() {
+    return typeof document !== 'undefined' && Boolean(document.hidden);
+  }
 
   function applyI18n() {
     document.title = t('title');
+    if (document.documentElement) document.documentElement.lang = LOCALE;
     document.querySelectorAll('[data-i18n]').forEach((el) => {
       const k = el.getAttribute('data-i18n');
       const translated = t(k);
@@ -130,10 +212,18 @@
     if (!sdk || typeof sdk.api !== 'function') {
       throw new Error('GsHubPlugin SDK unavailable');
     }
-    return sdk.api(API_BASE + String(path || ''), opts);
+    const options = Object.assign({}, opts || {});
+    const method = String(options.method || 'GET').toUpperCase();
+    if (method !== 'GET') {
+      const headers = Object.assign({}, options.headers || {});
+      const hasContentType = Object.keys(headers).some((name) => name.toLowerCase() === 'content-type');
+      if (!hasContentType) headers['Content-Type'] = 'application/json';
+      options.headers = headers;
+    }
+    return sdk.api(API_BASE + String(path || ''), options);
   }
 
-  // AstrBot 的沙箱 iframe 没有 allow-modals，window.confirm 会被静默拦截，这里用页内对话框代替。
+  // 插件页可能运行在受限 iframe 里（window.confirm 易被静默拦截），这里统一用页内对话框代替。
   function confirmDialog(message) {
     return new Promise((resolve) => {
       const overlay = document.createElement('div');
@@ -182,6 +272,7 @@
     if (pollingJobs.size > 0) {
       if (!activeJobTimer) {
         activeJobTimer = setInterval(() => {
+          if (isPageHidden()) return;
           pollingJobs.forEach((jobId) => {
             void pollJobOnce(jobId);
           });
@@ -419,8 +510,19 @@
       restartBtn.disabled = !connected || isUpdating || mgrReconnecting;
     }
 
-    if (activeJob && activeJob.job_id && !mgrActiveJobId && !mgrReconnecting) {
-      startMgrUpdateJobPolling(activeJob.job_id, String(info.current_sha || ''));
+  }
+
+  // O12：状态变化 → 启动轮询收敛到数据刷新入口，render 函数不再有副作用
+  function syncManagerUpdatePolling() {
+    if (mgrActiveJobId || mgrReconnecting) return;
+    const st = overview && overview.manager_update && typeof overview.manager_update === 'object'
+      ? overview.manager_update
+      : null;
+    const activeJob = st && st.active_job && ['pending', 'running'].includes(st.active_job.status)
+      ? st.active_job
+      : null;
+    if (activeJob && activeJob.job_id) {
+      startMgrUpdateJobPolling(activeJob.job_id, String(st.current_sha || ''));
     }
   }
 
@@ -449,11 +551,22 @@
     return 'idle';
   }
 
+  function isConnFormFocused() {
+    if (typeof document === 'undefined') return false;
+    const ae = document.activeElement;
+    return Boolean(ae && ['serverUrlInput', 'publicUrlInput', 'accessTokenInput'].includes(ae.id));
+  }
+
   function renderConnection() {
     const conn = (overview && overview.connection) || {};
-    $('serverUrlInput').value = conn.server_url || '';
-    $('publicUrlInput').value = conn.public_url || '';
-    $('accessTokenInput').value = '';
+    // C1：刷新只更新展示区；连接表单有未保存修改或正在编辑时不回填，避免覆盖用户输入
+    if (!connDirty && !isConnFormFocused()) {
+      const serverEl = $('serverUrlInput');
+      const publicEl = $('publicUrlInput');
+      if (serverEl && serverEl.value !== (conn.server_url || '')) serverEl.value = conn.server_url || '';
+      if (publicEl && publicEl.value !== (conn.public_url || '')) publicEl.value = conn.public_url || '';
+    }
+    // 访问令牌只在初始化 / 保存成功时由调用方清空，刷新路径不得触碰
     $('accessTokenInput').placeholder = conn.has_access_token
       ? t('conn.tokenSetPlaceholder')
       : t('conn.tokenEmptyPlaceholder');
@@ -465,8 +578,9 @@
     } else {
       $('connMsg').textContent = '';
     }
-
-    $('migrateLegacyBtn').classList.toggle('hidden', !(overview && overview.has_legacy_okww_bindings));
+    if ($('migrateLegacyBtn')) {
+      $('migrateLegacyBtn').classList.toggle('hidden', !(overview && overview.has_legacy_okww_bindings));
+    }
     renderManagerUpdate();
   }
 
@@ -512,7 +626,7 @@
     const box = $('storeTransportBox');
     const sel = $('storeTransportSelect');
     const saveBtn = $('saveTransportBtn');
-    const dirtyBadge = $('storeTransportDirtyBadge');
+    const dirtyBadge = $('storeTransportDirtyHint');
     const warnEl = $('storeTransportWarn');
     const pillEl = $('storeGameTransportPill');
     if (!box || !sel) return;
@@ -531,9 +645,10 @@
     const selectedMode = sel.value === 'native' ? 'native' : 'browser';
 
     if (pillEl) {
+      // GsCore 版保留「浏览器模式 / 原生协议」常驻徽标（与既有测试与运维习惯一致）
       pillEl.classList.toggle('hidden', !installed);
       if (installed) {
-        pillEl.className = savedMode === 'native' ? 'pill info' : 'pill muted-pill';
+        pillEl.className = 'hero-transport';
         pillEl.textContent = savedMode === 'native'
           ? t('store.transportNativeShort')
           : t('store.transportBrowserShort');
@@ -571,7 +686,7 @@
   function renderStoreDropdown() {
     renderNativeSidecarBadge();
     const sel = $('storeGameSelect');
-    const prev = activeSchedGameId || sel.value;
+    const prev = selectedGameId || activeSchedGameId || sel.value;
     sel.replaceChildren();
     const entries = getSwitcherEntries();
 
@@ -580,6 +695,7 @@
       opt.value = '';
       opt.textContent = overview && overview.connected ? t('store.empty') : t('store.needConnect');
       sel.appendChild(opt);
+      selectedGameId = '';
       activeSchedGameId = '';
       $('storeGameMeta').classList.add('hidden');
       if ($('storeEmptyHint')) {
@@ -609,7 +725,8 @@
     } else if (entries[0].spec && entries[0].spec.id) {
       sel.value = entries[0].spec.id;
     }
-    onStoreGameSelected(true);
+    // 刷新路径不强制回填表单（C1）
+    onStoreGameSelected(false);
   }
 
   function getSwitcherEntries() {
@@ -630,6 +747,22 @@
       });
     });
     return entries;
+  }
+
+  // 复用的下拉框填充器：与商店下拉保持一致的游戏列表与顺序（页面内多个 <select> 共用）
+  function syncGameSelectOptions(selectId) {
+    const sel = $(selectId);
+    if (!sel) return;
+    const prev = sel.value;
+    const entries = getSwitcherEntries().filter((entry) => entry && entry.spec && entry.spec.id);
+    sel.replaceChildren();
+    entries.forEach((entry) => {
+      const opt = document.createElement('option');
+      opt.value = entry.spec.id;
+      opt.textContent = `${gameDisplay(entry.spec)} (${entry.spec.id})`;
+      sel.appendChild(opt);
+    });
+    if (prev && entries.some((entry) => entry.spec.id === prev)) sel.value = prev;
   }
 
   function gameGlyph(spec) {
@@ -662,10 +795,10 @@
       const hasLogo = Boolean(GAME_LOGOS_PRESENT[gid]);
 
       const card = document.createElement('div');
-      card.className = 'game-card art-' + gid + (gid === activeSchedGameId ? ' is-active' : '');
+      card.className = 'game-card art-' + gid + (gid === selectedGameId ? ' is-active' : '');
       card.tabIndex = 0;
       setAttr(card, 'role', 'tab');
-      setAttr(card, 'aria-selected', gid === activeSchedGameId ? 'true' : 'false');
+      setAttr(card, 'aria-selected', gid === selectedGameId ? 'true' : 'false');
       card.onclick = () => selectGame(gid);
       card.onkeydown = (ev) => {
         if (ev && (ev.key === 'Enter' || ev.key === ' ') && typeof ev.preventDefault === 'function') {
@@ -683,14 +816,14 @@
       power.title = running ? t('store.stop') : t('store.start');
       setAttr(power, 'role', 'switch');
       setAttr(power, 'aria-checked', running ? 'true' : 'false');
-      setAttr(power, 'aria-label', `${running ? t('store.stop') : t('store.start')} ${names.zh}`);
+      setAttr(power, 'aria-label', `${running ? t('store.stop') : t('store.start')} ${gameDisplay(spec)}`);
       power.onclick = (ev) => toggleGamePower(gid, running, ev);
       const track = createEl('span', 'game-switch-track');
       track.appendChild(createEl('span', 'game-switch-thumb'));
       power.appendChild(track);
 
       const text = createEl('div', 'game-card-text');
-      text.appendChild(createEl('strong', 'game-card-name', names.zh));
+      text.appendChild(createEl('strong', 'game-card-name', gameDisplay(spec)));
       text.appendChild(createEl('span', 'game-card-en', names.en));
       const meta = createEl('div', 'game-card-meta');
       meta.appendChild(createEl('span', 'game-card-code', trigger));
@@ -705,7 +838,7 @@
   }
 
   async function selectGame(gid) {
-    if (!gid || gid === activeSchedGameId) return;
+    if (!gid || gid === selectedGameId) return;
     if (schedDirty && activeSchedGameId) {
       if (!(await confirmDialog(t('sched.confirmDiscard')))) return;
     }
@@ -718,13 +851,13 @@
   function openGameInConsole(gid) {
     if (!gid) return;
     if (activePage !== 'console') setActivePage('console');
-    if (gid !== activeSchedGameId) selectGame(gid);
+    if (gid !== selectedGameId) selectGame(gid);
   }
 
   async function toggleGamePower(gid, running, ev) {
     if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
     if (!gid) return;
-    if (gid !== activeSchedGameId) {
+    if (gid !== selectedGameId) {
       if (schedDirty && activeSchedGameId) {
         if (!(await confirmDialog(t('sched.confirmDiscard')))) return;
       }
@@ -764,11 +897,31 @@
     $('uninstallGameBtn').disabled = !installed || busy;
   }
 
-  function populateGameAdvConfig(cat) {
+  function isAdvConfigFocused() {
+    if (typeof document === 'undefined') return false;
+    const ae = document.activeElement;
+    return Boolean(
+      ae &&
+        [
+          'gameCfgPortInput',
+          'gameCfgBrowserModeSelect',
+          'gameCfgRepoInput',
+          'gameCfgBranchInput',
+          'gameCfgAutoStartCheck',
+          'gameCfgAutoRestartCheck',
+          'gameCfgAutoWakeCheck',
+          'gameCfgExtraEnvInput',
+        ].includes(ae.id)
+    );
+  }
+
+  function populateGameAdvConfig(cat, forceFill) {
     const box = $('storeAdvConfigBox');
     if (!box) return;
     const inst = cat && cat.installed && cat.instance ? cat.instance : null;
     if (!inst) {
+      // C1：catalog 暂缺（如连接闪断）时只隐藏表单，不清 activeAdvGameId / advConfigDirty，
+      // 否则重连后会用服务端值覆盖尚未保存的草稿
       box.classList.add('hidden');
       return;
     }
@@ -777,6 +930,10 @@
       const sha = shortSha(inst.commit_sha || '');
       $('storeAdvConfigMeta').textContent = `:${inst.port || '-'} · ${inst.branch || 'main'}${sha ? ' · ' + sha : ''}`;
     }
+    const gid = String((cat.spec && cat.spec.id) || '');
+    const sameGame = activeAdvGameId === gid;
+    // C1：同一游戏刷新时，有未保存修改或正在编辑则跳过回填
+    if (!forceFill && sameGame && (advConfigDirty || isAdvConfigFocused())) return;
     if ($('gameCfgPortInput')) $('gameCfgPortInput').value = String(inst.port || '');
     if ($('gameCfgBrowserModeSelect')) $('gameCfgBrowserModeSelect').value = inst.browser_mode || 'cdp';
     if ($('gameCfgRepoInput')) $('gameCfgRepoInput').value = inst.repo_url || (cat.spec && cat.spec.default_repo_url) || '';
@@ -788,6 +945,8 @@
       const envObj = inst.extra_env && typeof inst.extra_env === 'object' ? inst.extra_env : {};
       $('gameCfgExtraEnvInput').value = Object.entries(envObj).map(([k, v]) => `${k}=${v}`).join('\n');
     }
+    activeAdvGameId = gid;
+    advConfigDirty = false;
     if ($('gameAdvConfigMsg')) $('gameAdvConfigMsg').textContent = '';
   }
 
@@ -810,7 +969,7 @@
   }
 
   function applyGameUpdateCheck(gid, key) {
-    if (gid !== activeSchedGameId) return;
+    if (gid !== selectedGameId) return;
     const entry = gameUpdateChecks.get(key);
     if (!entry || entry.status === 'loading') {
       setGameUpdateStatus(t('store.updateCheckLoading'), false);
@@ -843,6 +1002,11 @@
       applyGameUpdateCheck(gid, key);
       return;
     }
+    // C20：只保留最近 MAX_GAME_UPDATE_CHECKS 项，避免 Map 无限增长
+    if (gameUpdateChecks.size >= MAX_GAME_UPDATE_CHECKS) {
+      const oldest = gameUpdateChecks.keys().next().value;
+      if (oldest !== undefined) gameUpdateChecks.delete(oldest);
+    }
     gameUpdateChecks.set(key, { status: 'loading' });
     applyGameUpdateCheck(gid, key);
     api(`/games/${encodeURIComponent(gid)}/update/check`)
@@ -864,7 +1028,7 @@
         gameUpdateChecks.set(key, { status: 'unknown' });
       })
       .finally(() => {
-        if (activeSchedGameId === gid) applyGameUpdateCheck(gid, key);
+        if (selectedGameId === gid) applyGameUpdateCheck(gid, key);
       });
   }
 
@@ -872,11 +1036,11 @@
     const gid = $('storeGameSelect').value;
     const cat = getCatalogItem(gid);
     const entry = getSwitcherEntries().find((item) => item.spec && item.spec.id === gid) || null;
-    if (gid && entry) activeSchedGameId = gid;
+    const gameChanged = gid !== selectedGameId;
+    if (gid && entry) selectedGameId = gid;
     syncActiveJobsFromOverview();
     updateStoreButtons(cat);
     renderGameSwitcher();
-    renderOverviewTable();
 
     const heroCard = $('gameHeroCard');
     if (heroCard) {
@@ -896,6 +1060,10 @@
       setStoreTransportMsg('', '');
       updateTransportControls(null);
       setGameUpdateStatus('', false);
+      activeSchedGameId = '';
+      clearScheduleForm();
+      setSchedFormDisabled(true);
+      setSchedMsg('', '');
       return;
     }
     const spec = entry.spec;
@@ -906,7 +1074,7 @@
 
     $('storeGameMeta').classList.remove('hidden');
     if ($('storeEmptyHint')) $('storeEmptyHint').classList.add('hidden');
-    $('storeGameName').textContent = names.zh;
+    $('storeGameName').textContent = gameDisplay(spec);
     if ($('storeGameNameEn')) $('storeGameNameEn').textContent = names.en;
     const cover = $('storeGameCover');
     if (cover) {
@@ -915,13 +1083,13 @@
       if (!hasLogo) cover.appendChild(createEl('span', 'hero-cover-glyph', gameGlyph(spec)));
     }
     if ($('storeGameTriggerPill')) {
-      $('storeGameTriggerPill').className = 'pill muted-pill';
+      $('storeGameTriggerPill').className = 'hero-trigger mono-sub';
       $('storeGameTriggerPill').textContent = String((schedule && schedule.trigger) || gid);
     }
     const statePill = $('storeGameStatePill');
     if (statePill) {
       statePill.classList.remove('hidden');
-      statePill.className = 'pill ' + st.cls;
+      statePill.className = 'hero-state ' + st.cls;
       statePill.textContent = st.text;
     }
     const descEl = $('storeGameDesc');
@@ -934,11 +1102,16 @@
 
     const transportSel = $('storeTransportSelect');
     if (transportSel) {
-      transportSel.value = cat && cat.installed ? getGameTransportMode(cat) : 'browser';
+      const savedMode = cat && cat.installed ? getGameTransportMode(cat) : 'browser';
+      const curSel = transportSel.value === 'native' ? 'native' : 'browser';
+      const sameTransportGame = activeTransportGameId === gid;
+      // C1：同一游戏刷新且用户改过传输模式（未保存）时保留选择，不覆盖
+      if (!sameTransportGame || curSel === savedMode) transportSel.value = savedMode;
+      activeTransportGameId = gid;
     }
-    setStoreTransportMsg('', '');
+    if (gameChanged) setStoreTransportMsg('', '');
     updateTransportControls(cat);
-    populateGameAdvConfig(cat);
+    populateGameAdvConfig(cat, forceReload === true || gameChanged);
     ensureGameUpdateCheck(gid, cat, spec);
 
     const tagsEl = $('storeGameTags');
@@ -950,13 +1123,22 @@
       tagsEl.appendChild(span);
     });
 
-    loadScheduleForGame(gid, forceReload !== false);
+    loadScheduleForGame(gid, forceReload === true || gameChanged);
   }
+
+  const SCHED_FIELD_IDS = [
+    'schedEnabledCheck',
+    'schedTimeInput',
+    'schedTimeoutInput',
+    'schedQueueTimeoutInput',
+    'schedTriggerInput',
+    'schedDefaultTasksInput',
+  ];
 
   function setSchedDirty(dirty) {
     schedDirty = Boolean(dirty);
-    const badge = $('schedDirtyBadge');
-    if (badge) badge.classList.toggle('hidden', !schedDirty);
+    const hint = $('schedDirtyHint');
+    if (hint) hint.classList.toggle('hidden', !schedDirty);
     const btn = $('saveSchedBtn');
     if (btn) btn.classList.toggle('is-dirty', schedDirty);
   }
@@ -968,23 +1150,41 @@
     el.className = 'muted inline-msg' + (kind ? ' ' + kind : '');
   }
 
+  function setSchedFormDisabled(disabled) {
+    schedFormDisabled = Boolean(disabled);
+    SCHED_FIELD_IDS.forEach((id) => {
+      const el = $(id);
+      if (el) el.disabled = schedFormDisabled;
+    });
+    const btn = $('saveSchedBtn');
+    if (btn) btn.disabled = schedFormDisabled || schedSaving;
+  }
+
   function setSchedSaving(saving) {
     schedSaving = Boolean(saving);
     const label = saving ? t('sched.saving') : t('sched.save');
     const btn = $('saveSchedBtn');
     if (!btn) return;
-    btn.disabled = schedSaving;
+    btn.disabled = schedSaving || schedFormDisabled;
     btn.textContent = label;
   }
 
-  function loadScheduleForGame(nextGid, forceReload) {
-    if (!nextGid) return;
-    if (!forceReload && schedDirty && activeSchedGameId && nextGid !== activeSchedGameId) {
-      return;
-    }
-    activeSchedGameId = nextGid;
-    const sched = getScheduleItem(nextGid);
-    if (!sched) return;
+  function clearScheduleForm() {
+    if ($('schedEnabledCheck')) $('schedEnabledCheck').checked = false;
+    if ($('schedTimeInput')) $('schedTimeInput').value = '05:00';
+    if ($('schedTimeoutInput')) $('schedTimeoutInput').value = '30';
+    if ($('schedQueueTimeoutInput')) $('schedQueueTimeoutInput').value = '0';
+    if ($('schedTriggerInput')) $('schedTriggerInput').value = '';
+    if ($('schedDefaultTasksInput')) $('schedDefaultTasksInput').value = '';
+  }
+
+  function isScheduleFormFocused() {
+    if (typeof document === 'undefined') return false;
+    const ae = document.activeElement;
+    return Boolean(ae && SCHED_FIELD_IDS.includes(ae.id));
+  }
+
+  function fillScheduleForm(sched, nextGid) {
     $('schedEnabledCheck').checked = Boolean(sched.auto_daily_enabled);
     $('schedTimeInput').value = sched.auto_daily_time || '05:00';
     $('schedTimeoutInput').value = String(sched.task_timeout_minutes || 30);
@@ -993,7 +1193,29 @@
     }
     $('schedTriggerInput').value = sched.trigger || nextGid;
     $('schedDefaultTasksInput').value = Array.isArray(sched.default_tasks) ? sched.default_tasks.join(', ') : '';
-    setSchedDirty(false);
+  }
+
+  function loadScheduleForGame(nextGid, forceReload) {
+    if (!nextGid) return;
+    const sched = getScheduleItem(nextGid);
+    const sameGame = nextGid === activeSchedGameId;
+    // C1：刷新同一游戏时，有未保存修改或正在编辑则跳过回填
+    if (sameGame && !forceReload && (schedDirty || isScheduleFormFocused())) return;
+    if (!forceReload && schedDirty && !sameGame) return;
+    // C2：目标游戏没有调度项时先清空并禁用，绝不保留上一个游戏的值
+    if (!sched) {
+      activeSchedGameId = '';
+      clearScheduleForm();
+      setSchedFormDisabled(true);
+      if (forceReload) setSchedDirty(false);
+      setSchedMsg(t('sched.missing'), 'warn');
+      return;
+    }
+    activeSchedGameId = nextGid;
+    setSchedFormDisabled(false);
+    fillScheduleForm(sched, nextGid);
+    // setSchedDirty(false) 只由切换游戏 / 保存成功触发（C1）
+    if (forceReload) setSchedDirty(false);
     setSchedMsg('', '');
   }
 
@@ -1020,7 +1242,7 @@
       const item = createEl('div', 'fleet-item art-' + gid);
       item.tabIndex = 0;
       setAttr(item, 'role', 'button');
-      setAttr(item, 'aria-label', names.zh);
+      setAttr(item, 'aria-label', gameDisplay(spec));
       item.onclick = () => {
         openGameInConsole(gid);
       };
@@ -1035,7 +1257,7 @@
       const art = createEl('span', 'fleet-art art-' + gid + (hasLogo ? ' has-logo' : ''));
       if (!hasLogo) art.appendChild(createEl('span', 'fleet-art-glyph', gameGlyph(spec)));
       const nameBox = createEl('div', 'fleet-name');
-      nameBox.appendChild(createEl('strong', '', names.zh));
+      nameBox.appendChild(createEl('strong', '', gameDisplay(spec)));
       nameBox.appendChild(createEl('span', 'fleet-id', gid));
       const status = createEl('span', 'fleet-status');
       status.appendChild(createEl('span', 'status-dot ' + statusDotClass(st.cls)));
@@ -1190,16 +1412,10 @@
           aliasText.textContent = item.alias || '-';
           aliasLine.appendChild(aliasText);
           if (item.is_active) {
-            const defPill = document.createElement('span');
-            defPill.className = 'pill ok';
-            defPill.textContent = t('accounts.defaultBadge');
-            aliasLine.appendChild(defPill);
+            aliasLine.appendChild(createEl('span', 'cell-note ok', t('accounts.defaultBadge')));
           }
           if (item.session_valid === false) {
-            const invPill = document.createElement('span');
-            invPill.className = 'pill warn';
-            invPill.textContent = t('accounts.sessionInvalid');
-            aliasLine.appendChild(invPill);
+            aliasLine.appendChild(createEl('span', 'cell-note warn', t('accounts.sessionInvalid')));
           }
           const tagSub = document.createElement('span');
           tagSub.className = 'mono-sub';
@@ -1211,10 +1427,8 @@
           const tdDaily = document.createElement('td');
           const dailyStack = document.createElement('div');
           dailyStack.className = 'cell-stack';
-          const dailyPill = document.createElement('span');
-          dailyPill.className = 'pill ' + (item.auto_daily ? 'ok' : 'muted-pill');
-          dailyPill.textContent = item.auto_daily ? t('accounts.autoDailyOn') : t('accounts.autoDailyOff');
-          dailyStack.appendChild(dailyPill);
+          const dailyState = createEl('span', 'cell-note ' + (item.auto_daily ? 'ok' : 'muted'), item.auto_daily ? t('accounts.autoDailyOn') : t('accounts.autoDailyOff'));
+          dailyStack.appendChild(dailyState);
           if (item.auto_daily) {
             const subHint = document.createElement('span');
             subHint.className = 'muted';
@@ -1311,18 +1525,26 @@
     }
   }
 
-  async function refreshAccounts() {
+  async function refreshAccounts(options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const seq = ++accountsSeq;
     try {
       const qs = new URLSearchParams();
       if (accFilterGameId) qs.set('game_id', accFilterGameId);
       if (accOnlyAutoDaily) qs.set('only_auto_daily', 'true');
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
-      accountsData = await api(`/accounts${suffix}`);
+      const data = await api(`/accounts${suffix}`);
+      if (seq !== accountsSeq) return;
+      const sig = JSON.stringify(data);
+      if (opts.onlyIfChanged && sig === accountsRenderSignature) return;
+      accountsData = data;
+      accountsRenderSignature = sig;
       renderAccountGameFilterOptions();
       updateAccountFilterButtons();
       renderAccountsSection();
     } catch (err) {
-      showToast(err.message || 'Load accounts failed', true);
+      if (seq !== accountsSeq) return;
+      if (!opts.silent) showToast((err && err.message) || t('errors.loadAccounts'), true);
     }
   }
 
@@ -1341,7 +1563,6 @@
     try {
       await api('/accounts/auto-daily', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           game_id: item.game_id,
           user_id: item.user_id,
@@ -1353,9 +1574,10 @@
         `${item.game_label || item.game_id} · ${item.alias}: ${nextEnabled ? t('accounts.autoDailyOn') : t('accounts.autoDailyOff')}`,
         false
       );
+      accountsSeq += 1;
       await Promise.all([refreshAccounts(), refreshOverviewOnly()]);
     } catch (err) {
-      showToast(err.message || 'Update auto-daily failed', true);
+      showToast((err && err.message) || t('errors.updateAutoDaily'), true);
     } finally {
       accActionBusy = false;
       renderAccountsSection();
@@ -1375,7 +1597,6 @@
     try {
       await api('/accounts/remove', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           game_id: item.game_id,
           user_id: item.user_id,
@@ -1383,9 +1604,10 @@
         }),
       });
       showToast(`${item.game_label || item.game_id} · ${item.alias}: ${t('accounts.btnRemoveAccount')}`, false);
+      accountsSeq += 1;
       await Promise.all([refreshAccounts(), refreshOverviewOnly()]);
     } catch (err) {
-      showToast(err.message || 'Remove account failed', true);
+      showToast((err && err.message) || t('errors.removeAccount'), true);
     } finally {
       accActionBusy = false;
       renderAccountsSection();
@@ -1404,34 +1626,115 @@
     try {
       await api('/subscriptions/remove', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           game_id: sub.game_id,
           user_id: sub.user_id,
         }),
       });
       showToast(`${sub.game_label || sub.game_id} · ${sub.user_id}: ${t('accounts.btnRemoveSub')}`, false);
+      accountsSeq += 1;
       await Promise.all([refreshAccounts(), refreshOverviewOnly()]);
     } catch (err) {
-      showToast(err.message || 'Remove subscription failed', true);
+      showToast((err && err.message) || t('errors.removeSubscription'), true);
     } finally {
       accActionBusy = false;
       renderAccountsSection();
     }
   }
 
-  async function refreshOverviewOnly() {
+  // C6：只对渲染真正依赖的稳定字段签名，排除 CPU/RAM、时间戳、任务进度等动态字段
+  function overviewSignature(data) {
+    if (!data || typeof data !== 'object') return '';
+    const catalog = Array.isArray(data.catalog) ? data.catalog.map((item) => ({
+      id: (item.spec && item.spec.id) || '',
+      installed: Boolean(item.installed),
+      running: Boolean(item.process && item.process.running),
+      active: item.active_job ? `${item.active_job.job_id || ''}:${item.active_job.status || ''}:${item.active_job.action || ''}` : '',
+      transport: (item.instance && item.instance.transport_mode) || '',
+      port: (item.instance && item.instance.port) || '',
+      branch: (item.instance && item.instance.branch) || '',
+      commit: (item.instance && item.instance.commit_sha) || '',
+    })) : [];
+    const queue = queueParts(data.queue || {});
+    const mu = data.manager_update && typeof data.manager_update === 'object' ? data.manager_update : null;
+    const ns = data.native_status && typeof data.native_status === 'object' ? data.native_status : null;
+    const sys = data.system_info && typeof data.system_info === 'object' ? data.system_info : null;
+    return JSON.stringify({
+      connected: Boolean(data.connected),
+      error: data.error || '',
+      manager_version: data.manager_version || '',
+      connection: {
+        server_url: (data.connection && data.connection.server_url) || '',
+        public_url: (data.connection && data.connection.public_url) || '',
+        has_access_token: Boolean(data.connection && data.connection.has_access_token),
+      },
+      catalog,
+      schedules: Array.isArray(data.schedules) ? data.schedules : [],
+      binding_stats: data.binding_stats || {},
+      queue: {
+        current: queue.current ? `${queue.current.task_id}:${queue.current.status}` : '',
+        waiting: queue.waiting.length,
+        loginCurrent: queue.loginCurrent ? `${queue.loginCurrent.task_id}:${queue.loginCurrent.status}` : '',
+        loginWaiting: queue.loginWaiting.length,
+      },
+      manager_update: mu ? {
+        update_available: Boolean(mu.update_available),
+        remote_sha: mu.remote_sha || '',
+        current_sha: mu.current_sha || '',
+        current_version: mu.current_version || '',
+        active: mu.active_job ? `${mu.active_job.job_id}:${mu.active_job.status}` : '',
+        rollback_available: Boolean(mu.rollback_available),
+        last_error: mu.last_error || '',
+      } : null,
+      native_status: ns ? {
+        available: Boolean(ns.available),
+        running: Boolean(ns.running),
+        active_lease_count: Number(ns.active_lease_count || 0),
+      } : null,
+      system_info: sys ? {
+        running_in_docker: Boolean(sys.running_in_docker),
+        data_dir: sys.data_dir || '',
+        tools: sys.tools || {},
+      } : null,
+    });
+  }
+
+  function renderOverviewDynamic() {
+    const data = overview || {};
+    const connected = Boolean(data.connected);
+    const sys = data.system_info && typeof data.system_info === 'object' ? data.system_info : null;
+    const strip = $('ovToolsStrip');
+    if (!strip || strip.classList.contains('hidden') || !connected || !sys) return;
+    const res = sys.resources || {};
+    const envText = `${sys.running_in_docker ? 'Docker' : 'Host'} · CPU ${res.cpu_percent ?? 0}% · RAM ${res.memory_percent ?? 0}%`;
+    if ($('ovEnvSummary')) $('ovEnvSummary').textContent = envText;
+  }
+
+  async function refreshOverviewOnly(options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const seq = ++overviewSeq;
     try {
-      overview = await api('/overview');
+      const data = await api('/overview');
+      if (seq !== overviewSeq) return;
+      const sig = overviewSignature(data);
+      overview = data;
+      if (opts.onlyIfChanged && sig === overviewRenderSignature) {
+        renderOverviewDynamic();
+        void maybeAutoCheckManagerUpdate();
+        return;
+      }
+      overviewRenderSignature = sig;
       renderConnection();
       renderStoreDropdown();
       renderOverviewTable();
       renderAccountGameFilterOptions();
       renderOverviewPage();
       renderManagerUpdateBanner();
+      syncManagerUpdatePolling();
       void maybeAutoCheckManagerUpdate();
     } catch (err) {
-      showToast(err.message || 'Load failed', true);
+      if (seq !== overviewSeq) return;
+      if (!opts.silent) showToast((err && err.message) || t('errors.loadOverview'), true);
     }
   }
 
@@ -1440,26 +1743,65 @@
     if (activePage === 'queue') await loadQueue();
     if (activePage === 'browser') await loadBrowserPage();
     if (activePage === 'logs') await loadLogsPage();
-    if (activePage === 'system') await loadManagerSettings();
+    if (activePage === 'system') {
+      renderProbeGameOptions();
+      await loadManagerSettings();
+    }
   }
 
   const PAGE_NAMES = ['home', 'console', 'accounts', 'queue', 'browser', 'logs', 'system'];
 
   function stopAuxTimers() {
     if (autoShotTimer) {
-      clearInterval(autoShotTimer);
+      clearTimeout(autoShotTimer);
       autoShotTimer = null;
     }
     if (logsAutoTimer) {
       clearInterval(logsAutoTimer);
       logsAutoTimer = null;
     }
+    if (queueElapsedTimer) {
+      clearInterval(queueElapsedTimer);
+      queueElapsedTimer = null;
+    }
+  }
+
+  async function autoRefreshActivePage() {
+    if (pageAutoBusy) return;
+    if (isPageHidden()) return;
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    if (ae && ae.tagName && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName)) return;
+    pageAutoBusy = true;
+    const opts = { onlyIfChanged: true, silent: true };
+    try {
+      if (activePage === 'home') {
+        await refreshOverviewOnly(opts);
+      } else if (activePage === 'queue') {
+        await loadQueue(opts);
+      } else if (activePage === 'browser') {
+        await loadBrowserPage(opts);
+      } else if (activePage === 'accounts' && !accActionBusy) {
+        await refreshAccounts(opts);
+      }
+    } catch (_) {
+      // 自动刷新失败不打断页面
+    } finally {
+      pageAutoBusy = false;
+    }
+  }
+
+  function startPageAutoTimer() {
+    if (pageAutoTimer) clearInterval(pageAutoTimer);
+    pageAutoTimer = setInterval(() => {
+      void autoRefreshActivePage();
+    }, 5000);
   }
 
   function setActivePage(page) {
     const next = PAGE_NAMES.includes(page) ? page : 'home';
     if (activePage !== next) stopAuxTimers();
     activePage = next;
+    if (document.body) document.body.classList.toggle('logs-page-active', next === 'logs');
     const titleEl = $('pageTitle');
     const descEl = $('pageDesc');
     if (titleEl) {
@@ -1481,7 +1823,10 @@
     if (next === 'system') {
       if (!settingsLoaded) loadSettings();
       if (!mgrSettingsLoaded) loadManagerSettings();
-      syncGameSelectOptions('probeGameSelect');
+      renderProbeGameOptions();
+    }
+    if (next === 'accounts') {
+      refreshAccounts();
     }
     if (next === 'queue') {
       syncGameSelectOptions('qSubmitGameSelect');
@@ -1489,13 +1834,37 @@
     }
     if (next === 'browser') {
       loadBrowserPage();
-      if ($('autoShotCheck') && $('autoShotCheck').checked) startAutoShotTimer();
+      if (autoShotEnabled) startAutoShotTimer();
     }
     if (next === 'logs') {
       loadLogsPage();
       if ($('logsAutoRefreshCheck') && $('logsAutoRefreshCheck').checked) startLogsAutoTimer();
     }
     if (typeof window.scrollTo === 'function') window.scrollTo(0, 0);
+  }
+
+  function setSubnav(containerSelector, attr, panelAttr, tab, values) {
+    const next = values.includes(tab) ? tab : values[0];
+    document.querySelectorAll(`${containerSelector} .subnav-item`).forEach((btn) => {
+      const on = btn.getAttribute(attr) === next;
+      btn.classList.toggle('is-active', on);
+      if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    document.querySelectorAll(`[${panelAttr}]`).forEach((panel) => {
+      panel.classList.toggle('hidden', panel.getAttribute(panelAttr) !== next);
+    });
+  }
+
+  function setSystemTab(tab) {
+    const next = ['connection', 'manager', 'plugin', 'tools'].includes(tab) ? tab : 'connection';
+    setSubnav('#systemSubnav', 'data-system-tab', 'data-system-panel', next, ['connection', 'manager', 'plugin', 'tools']);
+    if (next === 'tools') {
+      renderProbeGameOptions();
+      if (!probeAutoRan) {
+        probeAutoRan = true;
+        runGatewayProbes();
+      }
+    }
   }
 
   function setSettingsMsg(msg, kind) {
@@ -1507,6 +1876,7 @@
 
   function applySettingsData(data) {
     if (!data || typeof data !== 'object') return;
+    const has = (key) => Object.prototype.hasOwnProperty.call(data, key);
     const setValue = (id, value) => {
       const el = $(id);
       if (el) el.value = value === undefined || value === null ? '' : String(value);
@@ -1515,14 +1885,14 @@
       const el = $(id);
       if (el) el.checked = Boolean(value);
     };
-    setValue('setCgTrigger', data.CGTrigger);
-    setValue('setLoginTtl', data.CGMLoginTTL);
-    setChecked('setLoginQr', data.CGMLoginQR);
-    setChecked('setGroupConfirm', data.CGMGroupLoginRequireConfirm);
-    setValue('setConfigTtl', data.CGMConfigTTL);
-    setValue('setHelpTheme', data.CGHelpTheme || '红黑');
-    setValue('setPollInterval', data.CGMPollInterval);
-    setValue('setRequestTimeout', data.CGMRequestTimeout);
+    if (has('CGTrigger')) setValue('setCgTrigger', data.CGTrigger);
+    if (has('CGMLoginTTL')) setValue('setLoginTtl', data.CGMLoginTTL);
+    if (has('CGMLoginQR')) setChecked('setLoginQr', data.CGMLoginQR);
+    if (has('CGMGroupLoginRequireConfirm')) setChecked('setGroupConfirm', data.CGMGroupLoginRequireConfirm);
+    if (has('CGMConfigTTL')) setValue('setConfigTtl', data.CGMConfigTTL);
+    if (has('CGHelpTheme')) setValue('setHelpTheme', data.CGHelpTheme || '红黑');
+    if (has('CGMPollInterval')) setValue('setPollInterval', data.CGMPollInterval);
+    if (has('CGMRequestTimeout')) setValue('setRequestTimeout', data.CGMRequestTimeout);
   }
 
   async function loadSettings() {
@@ -1568,7 +1938,6 @@
     try {
       const data = await api('/settings', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
       if (data && typeof data === 'object') applySettingsData(data);
@@ -1590,10 +1959,16 @@
     if (existing) return existing;
 
     const panel = createEl('div', 'job-panel');
-    const head = createEl('div', 'meta-title-row');
-    const titleEl = createEl('strong', 'job-title', '任务执行中...');
+    const head = createEl('div', 'meta-title-row job-head');
+    head.setAttribute('role', 'button');
+    head.setAttribute('tabindex', '0');
+    head.setAttribute('aria-expanded', 'true');
+    const chevron = createEl('span', 'job-chevron', '▾');
+    const titleEl = createEl('strong', 'job-title', t('job.running'));
+    const headMain = createEl('div', 'job-head-main');
+    headMain.append(chevron, titleEl);
     const progressTextEl = createEl('span', 'muted job-progress-text', '0%');
-    head.appendChild(titleEl);
+    head.appendChild(headMain);
     head.appendChild(progressTextEl);
     const track = createEl('div', 'progress-track');
     const progressBarEl = createEl('div', 'progress-bar');
@@ -1614,8 +1989,48 @@
       list.classList.remove('hidden');
     }
 
-    const refs = { panel, titleEl, progressTextEl, progressBarEl, logEl, inFlight: false };
+    const refs = {
+      panel,
+      head,
+      titleEl,
+      progressTextEl,
+      progressBarEl,
+      logEl,
+      inFlight: false,
+      manualToggled: false,
+    };
+    const togglePanel = () => {
+      refs.manualToggled = true;
+      const collapsed = panel.classList.toggle('is-collapsed');
+      head.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    };
+    head.onclick = togglePanel;
+    head.onkeydown = (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        togglePanel();
+      }
+    };
     jobPanels.set(jobId, refs);
+    // C20：限制保留的 job panel 数量，超出时移除最旧的已完成面板
+    while (jobPanels.size > MAX_JOB_PANELS) {
+      let evictKey = '';
+      for (const [key, value] of jobPanels) {
+        if (key !== jobId && !pollingJobs.has(key)) {
+          evictKey = key;
+          break;
+        }
+      }
+      if (!evictKey) break;
+      const evict = jobPanels.get(evictKey);
+      if (evict && evict.panel && typeof evict.panel.remove === 'function') evict.panel.remove();
+      jobPanels.delete(evictKey);
+    }
+    while (finishedJobIds.size > MAX_FINISHED_JOB_IDS) {
+      const oldest = finishedJobIds.values().next().value;
+      if (oldest === undefined) break;
+      finishedJobIds.delete(oldest);
+    }
     return refs;
   }
 
@@ -1644,6 +2059,10 @@
       if (typeof refs.logEl.scrollHeight === 'number') refs.logEl.scrollTop = refs.logEl.scrollHeight;
 
       if (!['pending', 'running'].includes(job.status)) {
+        if (!refs.manualToggled) {
+          refs.panel.classList.add('is-collapsed');
+          refs.head.setAttribute('aria-expanded', 'false');
+        }
         finishedJobIds.add(jobId);
         pollingJobs.delete(jobId);
         syncJobTimer();
@@ -1769,7 +2188,10 @@
     mgrActiveJobId = String(jobId || '');
     renderManagerUpdate();
     pollMgrUpdateJobOnce(jobId, preUpdateSha);
-    mgrUpdateJobTimer = setInterval(() => pollMgrUpdateJobOnce(jobId, preUpdateSha), 2000);
+    mgrUpdateJobTimer = setInterval(() => {
+      if (isPageHidden()) return;
+      void pollMgrUpdateJobOnce(jobId, preUpdateSha);
+    }, 2000);
   }
 
   async function runGameAction(action, gidOverride) {
@@ -1794,7 +2216,6 @@
         }
         data = await api(`/games/${encodeURIComponent(gid)}/${action}`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         });
       }
@@ -1806,7 +2227,7 @@
         await refreshOverview();
       }
     } catch (err) {
-      showToast(err.message || 'Action failed', true);
+      showToast((err && err.message) || t('errors.actionFailed'), true);
     }
   }
 
@@ -1929,11 +2350,138 @@
             ['chromedriver', Boolean(tools.chromedriver)],
             ['dotnet', Boolean(tools.dotnet)],
           ].forEach(([label, ok]) => {
-            badges.appendChild(createEl('span', `pill ${ok ? 'ok' : 'muted-pill'}`, `${label} ${ok ? '✓' : '×'}`));
+            badges.appendChild(createEl('span', `tool-chip ${ok ? 'ok' : 'missing'}`, `${label} ${ok ? '✓' : '×'}`));
           });
         }
       }
     }
+
+  }
+
+  function queueStatusLabel(status) {
+    const s = String(status || '').toLowerCase();
+    const map = {
+      queued: 'queue.statusQueued',
+      waiting: 'queue.statusQueued',
+      running: 'queue.statusRunning',
+      preparing: 'queue.statusPreparing',
+      waiting_scan: 'queue.statusWaitingScan',
+      completed: 'queue.statusCompleted',
+      failed: 'queue.statusFailed',
+      timeout: 'queue.statusTimeout',
+      cancelled: 'queue.statusCancelled',
+      canceled: 'queue.statusCancelled',
+    };
+    return map[s] ? t(map[s]) : (status || '-');
+  }
+
+  function queueGameLabel(gid, row) {
+    const key = String(gid || '').toLowerCase();
+    const item = getCatalogItem(key);
+    if (item && item.spec) return gameDisplay(item.spec);
+    const sched = ((overview && overview.schedules) || []).find((s) => s && s.game_id === key);
+    if (sched && sched.display_name) return String(sched.display_name).split(' (')[0];
+    return String((row && (row.game_label || row.game_id)) || key || '-');
+  }
+
+  function formatElapsedClock(startedAt) {
+    const start = Date.parse(String(startedAt || ''));
+    if (!Number.isFinite(start)) return '';
+    const total = Math.max(0, Math.floor((Date.now() - start) / 1000));
+    const pad = (n) => String(n).padStart(2, '0');
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    return `${pad(h)}:${pad(m)}:${pad(s)}`;
+  }
+
+  function updateQueueElapsedTexts() {
+    if (isPageHidden()) return;
+    if (!queueElapsedCache.length) {
+      queueElapsedCache = Array.from(document.querySelectorAll('[data-queue-started-at]'));
+    }
+    queueElapsedCache = queueElapsedCache.filter((el) => el && el.isConnected !== false);
+    queueElapsedCache.forEach((el) => {
+      const text = formatElapsedClock(el.getAttribute('data-queue-started-at'));
+      if (text) el.textContent = text;
+    });
+  }
+
+  function syncQueueElapsedTimer(active) {
+    if (active && !queueElapsedTimer) {
+      queueElapsedTimer = setInterval(updateQueueElapsedTexts, 1000);
+    } else if (!active && queueElapsedTimer) {
+      clearInterval(queueElapsedTimer);
+      queueElapsedTimer = null;
+    }
+  }
+
+  function buildQueueTaskCard(item, opts) {
+    const row = item && typeof item === 'object' ? item : {};
+    const gid = String(row.game_id || '').toLowerCase();
+    const gameName = queueGameLabel(gid, row);
+    const requester = row.requester && typeof row.requester === 'object' ? row.requester : {};
+    const alias = String(requester.alias || row.account_tag || '');
+    const uid = String(requester.user_id || '');
+    const card = createEl('div', 'queue-task-card' + (opts && opts.current ? ' is-current' : ''));
+    const top = createEl('div', 'queue-task-top');
+    const main = createEl('div', 'queue-task-main');
+    const hasLogo = Boolean(GAME_LOGOS_PRESENT[gid]);
+    const logo = createEl('span', `queue-game-logo art-${gid}${hasLogo ? ' has-logo' : ''}`);
+    if (!hasLogo) {
+      logo.appendChild(createEl('span', 'profile-game-logo-glyph', gameName.slice(0, 1)));
+    }
+    const info = createEl('div', 'queue-task-info');
+    const title = createEl('div', 'queue-task-title');
+    title.append(
+      createEl('span', 'queue-task-game', gameName),
+      createEl('span', 'queue-kind-text', queueKindLabel(row.kind))
+    );
+    info.appendChild(title);
+    const sub = createEl('div', 'queue-task-sub');
+    if (row.task_id !== undefined && row.task_id !== null) {
+      sub.appendChild(createEl('span', 'queue-task-id', `#${row.task_id}`));
+    }
+    if (alias) sub.appendChild(createEl('span', '', alias));
+    if (uid) sub.appendChild(createEl('span', 'mono-sub', `QQ ${uid}`));
+    info.appendChild(sub);
+    main.append(logo, info);
+
+    const side = createEl('div', 'queue-task-side');
+    const status = String(row.status || '').toLowerCase();
+    if (status) {
+      const cls = status === 'running'
+        ? 'ok'
+        : riskStatusClass(status);
+      side.appendChild(createEl('span', `queue-status-text ${cls}`, queueStatusLabel(status)));
+    }
+    if (opts && typeof opts.onCancel === 'function') {
+      const btn = createEl('button', 'btn btn-sm danger queue-cancel-btn', t('queue.cancel'));
+      btn.type = 'button';
+      btn.onclick = opts.onCancel;
+      side.appendChild(btn);
+    }
+    top.append(main, side);
+    card.appendChild(top);
+
+    return card;
+  }
+
+  function riskStatusClass(status) {
+    if (status === 'completed') return 'ok';
+    if (status === 'failed' || status === 'timeout') return 'err';
+    return 'muted-pill';
+  }
+
+  function renderQueueElapsed(elId, item) {
+    const el = $(elId);
+    if (!el) return;
+    el.replaceChildren();
+    if (!item || !item.started_at) return;
+    const startedAt = String(item.started_at);
+    const value = createEl('span', 'queue-elapsed-value', formatElapsedClock(startedAt));
+    value.setAttribute('data-queue-started-at', startedAt);
+    el.append(createEl('span', 'queue-elapsed-label', t('queue.elapsedLabel')), value);
   }
 
   function renderQueueCurrent(elId, item, emptyKey) {
@@ -1941,47 +2489,52 @@
     if (!el) return;
     el.replaceChildren();
     if (!item) {
-      el.appendChild(createEl('span', 'muted', t(emptyKey)));
+      el.appendChild(createEl('div', 'queue-empty muted', t(emptyKey)));
       return;
     }
-    el.appendChild(createEl('span', 'queue-item-text', queueItemText(item)));
+    el.appendChild(
+      buildQueueTaskCard(item, {
+        current: true,
+        onCancel: () => queueAction('cancel_task', { task_id: item && item.task_id }),
+      })
+    );
   }
 
-  function renderQueueWaiting(hostId, items) {
+  function renderQueueWaiting(hostId, items, countId) {
     const host = $(hostId);
     if (!host) return;
     host.replaceChildren();
+    const countEl = countId ? $(countId) : null;
+    if (countEl) {
+      countEl.textContent = items && items.length ? t('queue.waitingCount', { count: items.length }) : '';
+    }
     if (!items || !items.length) {
-      host.appendChild(createEl('p', 'muted', t('queue.emptyWaiting')));
+      host.appendChild(createEl('div', 'queue-empty muted', t('queue.emptyWaiting')));
       return;
     }
-    const list = createEl('ul', 'queue-list');
     items.forEach((item) => {
-      const li = createEl('li', 'queue-list-item');
-      li.appendChild(createEl('span', 'queue-item-text', queueItemText(item)));
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'btn btn-sm danger';
-      btn.textContent = t('queue.cancel');
-      btn.onclick = () => queueAction('cancel_task', { task_id: item && item.task_id });
-      li.appendChild(btn);
-      list.appendChild(li);
+      const card = buildQueueTaskCard(item, {
+        current: false,
+        onCancel: () => queueAction('cancel_task', { task_id: item && item.task_id }),
+      });
+      host.appendChild(card);
     });
-    host.appendChild(list);
   }
 
   function renderQueuePage() {
+    queueElapsedCache = [];
     const snap = queueData || (overview && overview.queue) || {};
     const parts = queueParts(snap);
-    renderQueueCurrent('queueTaskCurrent', parts.current, 'queue.empty');
-    renderQueueWaiting('queueTaskWaiting', parts.waiting);
-    renderQueueCurrent('queueLoginCurrent', parts.loginCurrent, 'queue.empty');
-    renderQueueWaiting('queueLoginWaiting', parts.loginWaiting);
-
-    const completeBtn = $('queueCompleteLoginBtn');
-    if (completeBtn) {
-      completeBtn.classList.toggle('hidden', !parts.loginCurrent);
-    }
+    const completeLoginBtn = $('queueCompleteLoginBtn');
+    if (completeLoginBtn) completeLoginBtn.classList.toggle('hidden', !parts.loginCurrent);
+    syncGameSelectOptions('qSubmitGameSelect');
+    renderQueueElapsed('queueTaskElapsed', parts.current);
+    renderQueueElapsed('queueLoginElapsed', parts.loginCurrent);
+    renderQueueCurrent('queueTaskCurrent', parts.current, 'queue.emptyCurrent');
+    renderQueueWaiting('queueTaskWaiting', parts.waiting, 'queueTaskWaitingCount');
+    renderQueueCurrent('queueLoginCurrent', parts.loginCurrent, 'queue.emptyLogin');
+    renderQueueWaiting('queueLoginWaiting', parts.loginWaiting, 'queueLoginWaitingCount');
+    syncQueueElapsedTimer(Boolean(parts.current || parts.loginCurrent));
 
     const histBody = $('queueHistoryBody');
     if (histBody) {
@@ -1996,11 +2549,19 @@
       } else {
         history.forEach((h) => {
           const tr = document.createElement('tr');
+          const gid = String(h.game_id || '').toLowerCase();
           const td1 = document.createElement('td');
-          td1.append(
-            createEl('div', '', `${h.game_id || '-'}`),
-            createEl('div', 'mono-sub', h.task_id || '-')
+          const main = createEl('div', 'queue-history-game');
+          const hasLogo = Boolean(GAME_LOGOS_PRESENT[gid]);
+          const logo = createEl('span', `queue-game-logo art-${gid}${hasLogo ? ' has-logo' : ''}`);
+          if (!hasLogo) logo.appendChild(createEl('span', 'profile-game-logo-glyph', queueGameLabel(gid, h).slice(0, 1)));
+          const names = createEl('div');
+          names.append(
+            createEl('div', '', queueGameLabel(gid, h)),
+            createEl('div', 'mono-sub', h.task_id !== undefined ? `#${h.task_id}` : '-')
           );
+          main.append(logo, names);
+          td1.appendChild(main);
           const td2 = document.createElement('td');
           td2.append(
             createEl('div', '', queueKindLabel(h.kind)),
@@ -2008,8 +2569,7 @@
           );
           const td3 = document.createElement('td');
           const st = String(h.status || '-');
-          const cls = st === 'completed' ? 'ok' : (st === 'failed' || st === 'timeout' ? 'err' : 'muted-pill');
-          td3.appendChild(createEl('span', `pill ${cls}`, st));
+          td3.appendChild(createEl('span', `queue-status-text ${riskStatusClass(st.toLowerCase())}`, queueStatusLabel(st)));
           const td4 = document.createElement('td');
           td4.append(
             createEl('div', 'mono-sub', formatIsoTime(h.finished_at || h.created_at) || '-'),
@@ -2029,43 +2589,144 @@
     return `${(n / (1024 * 1024)).toFixed(2)} MB`;
   }
 
-  function syncGameSelectOptions(selectId) {
-    const sel = $(selectId);
-    if (!sel) return;
-    const prev = sel.value;
-    const entries = getSwitcherEntries().filter((e) => e && e.spec && e.spec.id);
-    sel.replaceChildren();
-    entries.forEach((e) => {
-      const opt = document.createElement('option');
-      opt.value = e.spec.id;
-      opt.textContent = `${gameNames(e.spec).zh} (${e.spec.id})`;
-      sel.appendChild(opt);
-    });
-    if (prev && entries.some((e) => e.spec.id === prev)) sel.value = prev;
-  }
-
   // ── BrowserHub & NativeStreamHub Page ──
 
+  const RESOURCE_ICON_SHAPES = {
+    task: [
+      { tag: 'rect', attrs: { x: '3', y: '5', width: '18', height: '12', rx: '3' } },
+      { tag: 'path', attrs: { d: 'M8 21h8M12 17v4' } },
+    ],
+    login: [
+      { tag: 'circle', attrs: { cx: '12', cy: '8', r: '3.2' } },
+      { tag: 'path', attrs: { d: 'M5 20a7 7 0 0 1 14 0' } },
+    ],
+  };
+
+  const RESOURCE_ICON_ATTRS = {
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.8',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+  };
+
+  function createSvgElement(tag) {
+    if (typeof document.createElementNS === 'function') {
+      return document.createElementNS('http://www.w3.org/2000/svg', tag);
+    }
+    return document.createElement(tag);
+  }
+
+  function resourceIcon(kind) {
+    const wrap = document.createElement('span');
+    wrap.className = 'resource-icon';
+    setAttr(wrap, 'aria-hidden', 'true');
+    const shapes = RESOURCE_ICON_SHAPES[kind] || [];
+    if (!shapes.length) return wrap;
+    const svg = createSvgElement('svg');
+    Object.keys(RESOURCE_ICON_ATTRS).forEach((name) => setAttr(svg, name, RESOURCE_ICON_ATTRS[name]));
+    shapes.forEach((shape) => {
+      const el = createSvgElement(shape.tag);
+      Object.keys(shape.attrs).forEach((name) => setAttr(el, name, shape.attrs[name]));
+      svg.appendChild(el);
+    });
+    wrap.appendChild(svg);
+    return wrap;
+  }
+
+  function createResourceState(on, label) {
+    const state = createEl('span', `resource-state${on ? ' is-on' : ''}`);
+    state.append(createEl('span', 'resource-state-dot', ''), createEl('span', '', label));
+    return state;
+  }
+
+  function gameDisplayName(gameId) {
+    const item = getCatalogItem(gameId);
+    if (item && item.spec) return gameDisplay(item.spec);
+    return String(gameId || '-');
+  }
+
+  function resolveProfileAlias(gameId, accountTag) {
+    const gid = String(gameId || '').toLowerCase();
+    const tag = String(accountTag || '').trim();
+    if (!gid || !tag) return '';
+    if (Array.isArray(browserProfilesData)) {
+      const hit = browserProfilesData.find(
+        (pf) => String(pf.game_id || '').toLowerCase() === gid && String(pf.account_tag || '') === tag
+      );
+      if (hit && hit.alias) return String(hit.alias);
+    }
+    return '';
+  }
+
+  function formatPoolUsage(d) {
+    const lease = d.lease && typeof d.lease === 'object' ? d.lease : null;
+    if (lease) {
+      const gid = String(lease.game_id || '');
+      const tag = String(lease.account_tag || '');
+      const alias = resolveProfileAlias(gid, tag) || tag;
+      const name = `${gameDisplayName(gid)} · ${alias}`;
+      const purposeKey = String(lease.purpose || '').toLowerCase();
+      const purpose = purposeKey === 'task'
+        ? t('browser.purposeTask')
+        : (purposeKey === 'login' ? t('browser.purposeLogin') : purposeKey);
+      return t('browser.inUseBy', { name: purpose ? `${name}（${purpose}）` : name });
+    }
+    if (d.active_game_id) {
+      const gid = String(d.active_game_id || '');
+      const tag = String(d.active_account_tag || '');
+      const alias = resolveProfileAlias(gid, tag) || tag;
+      return t('browser.inUseBy', { name: `${gameDisplayName(gid)} · ${alias}` });
+    }
+    return t('browser.leaseIdle');
+  }
+
   function renderBrowserPage() {
+    const errBanner = $('browserErrorBanner');
+    if (errBanner) {
+      const msg = browserLoadError || '';
+      errBanner.textContent = msg;
+      errBanner.classList.toggle('hidden', !msg);
+    }
+    const st = browserStatusData || (overview && overview.browser_status) || {};
+    const hasCachedBrowser = Boolean(browserStatusData || (overview && overview.browser_status));
+    const poolMap = (st.pools && typeof st.pools === 'object') ? st.pools : {};
+    const ns = (overview && overview.native_status) || {};
+    const runningText = (on) => (on ? t('status.running') : t('status.stopped'));
+    const nativeOn = Boolean(ns.running);
+    const nativeIndicator = $('nativeStatusIndicator');
+    if (nativeIndicator) nativeIndicator.className = `resource-state${nativeOn ? ' is-on' : ''}`;
+    const nativeStatusText = $('nativeStatusText');
+    if (nativeStatusText) {
+      nativeStatusText.textContent = nativeOn
+        ? t('status.running')
+        : (ns.available ? t('status.stopped') : t('browser.unavailable'));
+    }
+
     const poolsGrid = $('browserPoolsGrid');
     if (poolsGrid) {
       poolsGrid.replaceChildren();
-      const st = browserStatusData || (overview && overview.browser_status) || {};
+      if (!hasCachedBrowser && browserLoadError) {
+        poolsGrid.appendChild(createEl('p', 'profile-empty muted', browserLoadError));
+      } else {
       const pools = [
-        { key: 'task', title: '任务浏览器池 (Task Pool)', data: (st.pools && st.pools.task) || st || {} },
-        { key: 'login', title: '登录浏览器池 (Login Pool)', data: (st.pools && st.pools.login) || {} },
+        { key: 'task', title: t('browser.taskPoolTitle'), desc: t('browser.taskPoolDesc'), data: poolMap.task || st || {} },
+        { key: 'login', title: t('browser.loginPoolTitle'), desc: t('browser.loginPoolDesc'), data: poolMap.login || {} },
       ];
       pools.forEach((p) => {
         const d = p.data || {};
         const running = Boolean(d.running);
-        const card = createEl('div', 'pool-card');
-        const head = createEl('div', 'pool-card-head');
-        const titleWrap = createEl('div', 'cell-inline');
-        titleWrap.append(
+        const card = createEl('article', 'resource-compact');
+        const head = createEl('div', 'resource-compact-head');
+        const titleLine = createEl('div', 'resource-title-line');
+        titleLine.append(
+          resourceIcon(p.key),
           createEl('h3', '', p.title),
-          createEl('span', `pill ${running ? 'ok' : 'muted-pill'}`, running ? t('status.running') : t('status.stopped'))
+          createResourceState(running, runningText(running))
         );
-        const btns = createEl('div', 'cell-actions');
+        const headActions = createEl('div', 'resource-head-actions');
+        const btns = createEl('div', 'head-actions resource-actions');
         if (!running) {
           const bStart = createEl('button', 'btn btn-sm primary', t('store.start'));
           bStart.type = 'button';
@@ -2086,28 +2747,29 @@
             btns.appendChild(bForce);
           }
         }
-        head.append(titleWrap, btns);
+        headActions.appendChild(btns);
+        head.append(titleLine, headActions);
 
-        const kv = createEl('div', 'pool-kv-list');
-        const addKv = (k, v) => {
-          const row = createEl('div', 'pool-kv-row');
-          row.append(createEl('span', 'k', k), createEl('span', 'v', v));
-          kv.appendChild(row);
+        const metrics = createEl('div', 'compact-info-list');
+        const addMetric = (labelKey, value, mono) => {
+          const box = createEl('div', 'compact-info-row');
+          const val = createEl('span', mono ? 'compact-info-value mono-val' : 'compact-info-value', value);
+          box.append(createEl('span', 'compact-info-label', t(labelKey)), val);
+          metrics.appendChild(box);
         };
-        addKv('CDP 端点', d.cdp_url || '-');
-        addKv('内核版本', d.browser_version || '-');
-        addKv('PID / 进程 / 内存', `${d.pid ?? '-'} / ${d.process_count ?? 0} / ${d.memory_mb ?? 0} MB`);
-        addKv('当前 Profile', d.active_game_id ? `${d.active_game_id}/${d.active_account_tag || 'default'}` : '-');
-        addKv('独占租约', d.lease ? `${d.lease.game_id}/${d.lease.account_tag} (${d.lease.purpose})` : '空闲');
-        card.append(head, kv);
+        addMetric('browser.usageStatus', formatPoolUsage(d), false);
+        addMetric('browser.processMemory', `${d.pid ?? '-'} / ${d.process_count ?? 0} / ${(d.memory_mb ?? 0)} MB`, true);
+        addMetric('browser.endpoint', d.cdp_url || '-', true);
+        addMetric('browser.componentVersion', d.browser_version || '-', true);
+        card.append(head, metrics);
         poolsGrid.appendChild(card);
       });
+      }
     }
 
     // NativeStreamHub card
     const nativeGrid = $('nativeStatusGrid');
     const nativeBtns = $('nativeControlBtns');
-    const ns = (overview && overview.native_status) || {};
     if (nativeBtns) {
       nativeBtns.replaceChildren();
       if (!ns.running) {
@@ -2134,59 +2796,121 @@
     }
     if (nativeGrid) {
       nativeGrid.replaceChildren();
+      const info = createEl('div', 'compact-info-list');
       const addNkv = (label, val) => {
-        const box = createEl('div', 'mgr-kv');
-        box.append(createEl('span', 'mgr-kv-label', label), createEl('span', 'mono-val', val));
-        nativeGrid.appendChild(box);
+        const box = createEl('div', 'compact-info-row');
+        box.append(createEl('span', 'compact-info-label', label), createEl('span', 'compact-info-value mono-val', val));
+        info.appendChild(box);
       };
-      addNkv('二进制 / 运行状态', `${ns.available ? '可用' : '未就绪'} · ${ns.running ? '运行中' : '已休眠'}`);
-      addNkv('侧车端点', ns.url || '-');
-      addNkv('PID / 内存', `${ns.pid ?? '-'} / ${ns.memory_mb ?? 0} MB`);
-      addNkv('活跃租约数', String(ns.active_lease_count ?? 0));
+      const leaseCount = Number(ns.active_lease_count || 0);
+      addNkv(
+        t('browser.usageStatus'),
+        leaseCount > 0 ? t('browser.sessionCount', { count: leaseCount }) : t('browser.leaseIdle')
+      );
+      addNkv(t('browser.pidMemory'), `${ns.pid ?? '-'} / ${ns.memory_mb ?? 0} MB`);
+      addNkv(t('browser.endpoint'), ns.url || '-');
+      addNkv(t('browser.componentVersion'), 'cgm-webrtc');
+      nativeGrid.append(info);
     }
 
-    // Profiles table
+    // Profiles list
     const pBody = $('browserProfilesBody');
+    const prevProfileScroll = pBody ? pBody.scrollTop : 0;
+    const profilesCount = $('browserProfilesCount');
+    if (profilesCount) {
+      profilesCount.textContent = t('browser.profilesCount', { count: browserProfilesData.length });
+    }
     if (pBody) {
       pBody.replaceChildren();
       if (!browserProfilesData.length) {
-        const tr = document.createElement('tr');
-        const td = createEl('td', 'empty-cell', t('browser.profilesEmpty'));
-        td.colSpan = 5;
-        tr.appendChild(td);
-        pBody.appendChild(tr);
+        pBody.appendChild(createEl('p', 'profile-empty muted', t('browser.profilesEmpty')));
       } else {
         browserProfilesData.forEach((pf) => {
-          const tr = document.createElement('tr');
-          const td1 = createEl('td', '', pf.game_id || '-');
-          const td2 = createEl('td', 'mono-sub', pf.account_tag || '-');
-          const td3 = createEl('td', 'mono-sub', formatBytes(pf.size_bytes || 0));
-          const td4 = createEl('td', 'mono-sub', formatIsoTime(pf.modified_at || '') || '-');
-          const td5 = document.createElement('td');
-          const delBtn = createEl('button', 'btn btn-sm danger', t('browser.deleteProfile'));
+          const row = createEl('div', 'profile-card');
+          const main = createEl('div', 'profile-main');
+          const gid = String(pf.game_id || '').toLowerCase();
+          const cat = getCatalogItem(gid);
+          const gameLabel = cat && cat.spec ? gameDisplay(cat.spec) : String(pf.game_id || '-');
+          const hasLogo = Boolean(GAME_LOGOS_PRESENT[gid]);
+          const logo = createEl('span', `profile-game-logo art-${gid}${hasLogo ? ' has-logo' : ''}`);
+          if (!hasLogo) {
+            logo.appendChild(createEl('span', 'profile-game-logo-glyph', cat && cat.spec ? gameGlyph(cat.spec) : gid.slice(0, 1).toUpperCase()));
+          }
+          const info = createEl('div', 'profile-info');
+          const alias = String(pf.alias || '').trim();
+          const userId = String(pf.user_id || '').trim();
+          const titleRow = createEl('div', 'profile-title-row');
+          titleRow.append(
+            createEl('span', `profile-alias${alias ? '' : ' is-missing'}`, alias || t('browser.profileAliasMissing')),
+            createEl('span', 'profile-game', gameLabel)
+          );
+          info.append(titleRow);
+          const idRow = createEl('div', 'profile-id-row');
+          if (userId) idRow.append(createEl('span', 'profile-user', t('browser.profileUser', { id: userId })));
+          const tagEl = createEl('span', 'profile-tag mono-sub', pf.display_tag || pf.account_tag || '-');
+          if (typeof tagEl.setAttribute === 'function') tagEl.setAttribute('title', t('browser.accountTagHint'));
+          idRow.appendChild(tagEl);
+          info.appendChild(idRow);
+          const meta = createEl('div', 'profile-meta');
+          const sizeText = pf.size_bytes != null
+            ? formatBytes(pf.size_bytes || 0)
+            : (pf.size_mb != null ? `${Number(pf.size_mb).toFixed(2)} MB` : '-');
+          meta.append(createEl('span', '', sizeText));
+          const usedText = formatIsoTime(pf.last_used_at || '');
+          if (usedText) {
+            meta.appendChild(createEl('span', '', `${t('browser.profileLastUsed')} ${usedText}`));
+          }
+          if (pf.active) meta.appendChild(createEl('span', 'profile-active-tag', t('browser.profileActive')));
+          info.appendChild(meta);
+          main.append(logo, info);
+          const delBtn = createEl('button', 'profile-delete-btn', t('browser.deleteProfile'));
           delBtn.type = 'button';
           delBtn.onclick = () => onDeleteBrowserProfile(pf.game_id, pf.account_tag);
-          td5.appendChild(delBtn);
-          tr.append(td1, td2, td3, td4, td5);
-          pBody.appendChild(tr);
+          row.append(main, delBtn);
+          pBody.appendChild(row);
         });
       }
+      if (pBody) pBody.scrollTop = Math.min(prevProfileScroll, pBody.scrollHeight);
     }
   }
 
-  async function loadBrowserPage() {
+  async function loadBrowserPage(options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const seq = ++browserSeq;
     try {
-      const [bst, nst, profs] = await Promise.all([
-        api('/browser/status').catch(() => null),
-        api('/native/status').catch(() => null),
-        api('/browser/profiles').catch(() => []),
+      const results = await Promise.allSettled([
+        api('/browser/status'),
+        api('/native/status'),
+        api('/browser/profiles'),
       ]);
+      if (seq !== browserSeq) return;
+      const [rBst, rNst, rProfs] = results;
+      const bst = rBst.status === 'fulfilled' ? rBst.value : null;
+      const nst = rNst.status === 'fulfilled' ? rNst.value : null;
+      const profs = rProfs.status === 'fulfilled' ? rProfs.value : null;
+      const failures = results.filter((r) => r.status === 'rejected');
+      if (failures.length) {
+        const reason = failures[0].reason;
+        browserLoadError = `${t('errors.loadBrowser')}: ${(reason && reason.message) || reason}`;
+        if (!opts.silent) showToast(browserLoadError, true);
+      } else {
+        browserLoadError = '';
+      }
+      const nextBst = bst || browserStatusData;
+      const nextNst = nst || (overview && overview.native_status) || null;
+      const nextProfs = Array.isArray(profs) ? profs : browserProfilesData;
+      const sig = JSON.stringify([nextBst, nextNst, nextProfs]);
+      if (opts.onlyIfChanged && sig === browserRenderSignature) return;
       if (bst) browserStatusData = bst;
       if (nst && overview) overview.native_status = nst;
       if (Array.isArray(profs)) browserProfilesData = profs;
+      browserRenderSignature = sig;
       renderBrowserPage();
     } catch (err) {
-      showToast((err && err.message) || 'Load browser status failed', true);
+      if (seq !== browserSeq) return;
+      browserLoadError = `${t('errors.loadBrowser')}: ${(err && err.message) || err}`;
+      if (!opts.silent) showToast(browserLoadError, true);
+      renderBrowserPage();
     }
   }
 
@@ -2194,13 +2918,14 @@
     try {
       await api('/browser/action', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action, pool, force: Boolean(force) }),
       });
-      showToast(`BrowserHub ${action} (${pool}) OK`, false);
+      const poolName = pool === 'login' ? t('browser.poolLogin') : t('browser.poolTask');
+      const actionName = { start: t('store.start'), stop: t('store.stop'), restart: t('store.restart') }[action] || action;
+      showToast(t('browser.actionDone', { pool: poolName, action: actionName }), false);
       await loadBrowserPage();
     } catch (err) {
-      showToast((err && err.message) || 'Browser action failed', true);
+      showToast((err && err.message) || t('errors.browserAction'), true);
     }
   }
 
@@ -2208,90 +2933,379 @@
     try {
       await api('/native/action', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action, force: Boolean(force) }),
       });
-      showToast(`NativeStreamHub ${action} OK`, false);
+      showToast(t('browser.nativeActionDone', { action }), false);
       await loadBrowserPage();
     } catch (err) {
-      showToast((err && err.message) || 'Native action failed', true);
+      showToast((err && err.message) || t('errors.nativeAction'), true);
     }
   }
 
   async function captureBrowserShot() {
     const img = $('browserShotImg');
     const ph = $('browserShotPlaceholder');
+    const box = $('browserShotBox');
+    const showShotPlaceholder = (text) => {
+      if (img) {
+        img.classList.add('hidden');
+        if (typeof img.removeAttribute === 'function') img.removeAttribute('src');
+      }
+      if (box) box.classList.remove('has-image');
+      if (ph) {
+        ph.textContent = text || t('browser.shotFailed');
+        ph.classList.remove('hidden');
+      }
+    };
     try {
       const res = await api(`/browser/screenshot?pool=${encodeURIComponent(shotPool)}`);
-      if (res && res.data_url && img) {
-        img.src = res.data_url;
-        img.classList.remove('hidden');
-        if (ph) ph.classList.add('hidden');
+      const src = res && res.data_url ? String(res.data_url) : '';
+      if (!src) {
+        showShotPlaceholder(t('browser.shotFailed'));
+        return;
+      }
+      if (img) {
+        img.onload = () => {
+          img.classList.remove('hidden');
+          if (ph) ph.classList.add('hidden');
+          if (box) box.classList.add('has-image');
+        };
+        img.onerror = () => showShotPlaceholder(t('browser.shotLoadFailed'));
+        img.src = src;
+      }
+      const viewerImg = $('shotViewerImg');
+      const viewerOverlay = $('shotViewerOverlay');
+      if (viewerImg && viewerOverlay && !viewerOverlay.classList.contains('hidden')) {
+        viewerImg.src = src;
       }
     } catch (err) {
-      if (img) img.classList.add('hidden');
-      if (ph) {
-        ph.textContent = (err && err.message) || '截屏失败（浏览器可能未运行）';
-        ph.classList.remove('hidden');
+      showShotPlaceholder((err && err.message) || t('browser.shotFailed'));
+    }
+  }
+
+  let autoShotRun = 0;
+
+  function scheduleNextShot(runId) {
+    if (!autoShotEnabled || runId !== autoShotRun || activePage !== 'browser') return;
+    autoShotTimer = setTimeout(async () => {
+      autoShotTimer = null;
+      if (!autoShotEnabled || runId !== autoShotRun || activePage !== 'browser') return;
+      if (isPageHidden()) {
+        scheduleNextShot(runId);
+        return;
+      }
+      await captureBrowserShot();
+      scheduleNextShot(runId);
+    }, Math.max(1000, autoShotIntervalSec * 1000));
+  }
+
+  function startAutoShotTimer() {
+    if (autoShotTimer) clearTimeout(autoShotTimer);
+    autoShotTimer = null;
+    const runId = ++autoShotRun;
+    (async () => {
+      await captureBrowserShot();
+      if (!autoShotEnabled || runId !== autoShotRun) return;
+      scheduleNextShot(runId);
+    })();
+  }
+
+  function openShotViewer() {
+    const img = $('browserShotImg');
+    const overlay = $('shotViewerOverlay');
+    const viewerImg = $('shotViewerImg');
+    if (!overlay || !viewerImg) return;
+    const src = img && typeof img.getAttribute === 'function' ? img.getAttribute('src') : '';
+    if (!src) return;
+    viewerImg.src = src;
+    const label = $('shotViewerLabel');
+    if (label) {
+      const poolName = shotPool === 'login' ? t('browser.poolLogin') : t('browser.poolTask');
+      label.textContent = `${t('browser.shotTitle')} · ${poolName}`;
+    }
+    overlay.classList.remove('hidden');
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.classList.add('shot-viewer-open');
+    }
+    if (
+      typeof overlay.requestFullscreen === 'function' &&
+      typeof document !== 'undefined' &&
+      !document.fullscreenElement
+    ) {
+      try {
+        const req = overlay.requestFullscreen();
+        if (req && typeof req.catch === 'function') req.catch(() => {});
+      } catch (err) {
+        // 浏览器或宿主 iframe 不允许全屏时退回铺满视口的查看器
       }
     }
   }
 
-  function startAutoShotTimer() {
-    if (autoShotTimer) clearInterval(autoShotTimer);
-    captureBrowserShot();
-    autoShotTimer = setInterval(captureBrowserShot, 3000);
+  function closeShotViewer() {
+    const overlay = $('shotViewerOverlay');
+    if (!overlay || overlay.classList.contains('hidden')) return;
+    overlay.classList.add('hidden');
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.classList.remove('shot-viewer-open');
+    }
+    if (
+      typeof document !== 'undefined' &&
+      document.fullscreenElement &&
+      typeof document.exitFullscreen === 'function'
+    ) {
+      try {
+        const exit = document.exitFullscreen();
+        if (exit && typeof exit.catch === 'function') exit.catch(() => {});
+      } catch (err) {
+        // ignore
+      }
+    }
+  }
+
+  async function openShotFullscreen() {
+    const img = $('browserShotImg');
+    const hasSrc = img && typeof img.getAttribute === 'function' && img.getAttribute('src');
+    if (!hasSrc) await captureBrowserShot();
+    const loaded = img && !img.classList.contains('hidden') && img.getAttribute('src');
+    if (loaded) openShotViewer();
+  }
+
+  function setAutoShotEnabled(enabled) {
+    autoShotEnabled = Boolean(enabled);
+    const control = $('autoShotControl');
+    if (control) control.classList.toggle('is-active', autoShotEnabled);
+    const btn = $('autoShotToggleBtn');
+    if (btn && typeof btn.setAttribute === 'function') {
+      btn.setAttribute('aria-pressed', autoShotEnabled ? 'true' : 'false');
+    }
+    if (autoShotEnabled) {
+      startAutoShotTimer();
+    } else if (autoShotTimer) {
+      clearTimeout(autoShotTimer);
+      autoShotTimer = null;
+    }
   }
 
   async function onDeleteBrowserProfile(gameId, accountTag) {
     if (!(await confirmDialog(t('browser.confirmDeleteProfile', { game: gameId, account: accountTag })))) return;
     try {
-      await api(`/browser/profiles/${encodeURIComponent(gameId)}/${encodeURIComponent(accountTag)}`, { method: 'DELETE' });
-      showToast(`已删除 Profile: ${gameId}/${accountTag}`, false);
+      await api(`/browser/profiles/${encodeURIComponent(gameId)}/${encodeURIComponent(accountTag)}`, {
+        method: 'DELETE',
+      });
+      showToast(t('browser.profileDeleted', { game: gameId, account: accountTag }), false);
       await loadBrowserPage();
     } catch (err) {
-      showToast((err && err.message) || 'Delete profile failed', true);
+      showToast((err && err.message) || t('errors.deleteProfile'), true);
     }
   }
 
   // ── Logs Center Page ──
 
+  async function loadLogJobsMeta() {
+    try {
+      const jobs = await api('/jobs?limit=100');
+      const map = {};
+      (Array.isArray(jobs) ? jobs : []).forEach((job) => {
+        if (job && job.job_id) {
+          map[String(job.job_id)] = {
+            game_id: String(job.game_id || ''),
+            action: String(job.action || ''),
+          };
+        }
+      });
+      logJobsMeta = map;
+    } catch (_) {
+      logJobsMeta = {};
+    }
+  }
+
+  function logJobLabel(ch) {
+    const key = String(ch || '');
+    const jobId = key.startsWith('job:') ? key.slice(4) : '';
+    const meta = logJobsMeta[jobId] || {};
+    const actionMap = {
+      install: t('logs.jobInstall'),
+      reinstall: t('logs.jobReinstall'),
+      update: t('logs.jobUpdate'),
+      self_update: t('logs.jobUpdate'),
+      uninstall: t('logs.jobUninstall'),
+    };
+    const actionLabel = actionMap[meta.action] || meta.action || t('logs.channelJobs');
+    const gid = String(meta.game_id || '').toLowerCase();
+    let gameLabel = '';
+    if (gid === 'cloudgame-manager') {
+      gameLabel = 'CloudGameManager';
+    } else if (gid) {
+      const item = getCatalogItem(gid);
+      gameLabel = item && item.spec ? gameDisplay(item.spec) : gid;
+    }
+    return gameLabel ? `${actionLabel} · ${gameLabel}` : actionLabel;
+  }
+
+  function logChannelLabel(ch) {
+    const key = String(ch || '');
+    if (key === 'all') return t('logs.channelAll');
+    if (key === 'jobs') return t('logs.channelJobs');
+    if (key.startsWith('game:')) {
+      const gid = key.slice(5).toLowerCase();
+      const item = getCatalogItem(gid);
+      const name = item && item.spec ? gameDisplay(item.spec) : gid;
+      return t('logs.channelGame', { game: name });
+    }
+    const labelKeyMap = { manager: 'logs.channelManager', browser: 'logs.channelBrowser', native: 'logs.channelNative', queue: 'logs.channelQueue' };
+    return labelKeyMap[key] ? t(labelKeyMap[key]) : key;
+  }
+
+  // C8：「全部」= 所有通道（基础 4 个 + 全部 game:* / job:*）；
+  // 通道数超过 MAX_ALL_LOG_CHANNELS 时按「基础通道优先 + 其余补足」截断，避免请求过多。
+  // logChannelsList 为空或只有默认基础通道时回落 BASE_LOG_CHANNELS。
+  function getAllLogChannels() {
+    const list = Array.isArray(logChannelsList)
+      ? logChannelsList.filter((ch) => typeof ch === 'string' && ch)
+      : [];
+    const hasExtra = list.some((ch) => !BASE_LOG_CHANNELS.includes(ch));
+    if (!list.length || !hasExtra) return BASE_LOG_CHANNELS.slice();
+    const base = BASE_LOG_CHANNELS.filter((ch) => list.includes(ch));
+    const extra = list.filter((ch) => !BASE_LOG_CHANNELS.includes(ch));
+    return [...base, ...extra].slice(0, MAX_ALL_LOG_CHANNELS);
+  }
+
+  function getLogChannelTabs() {
+    const fixed = ['manager', 'browser', 'native', 'queue'].filter((ch) => logChannelsList.includes(ch));
+    const games = logChannelsList.filter((ch) => String(ch).startsWith('game:'));
+    const hasJobs = logChannelsList.some((ch) => String(ch).startsWith('job:'));
+    const jobs = hasJobs ? ['jobs'] : [];
+    return ['all', ...(fixed.length ? fixed : ['manager', 'browser', 'native', 'queue']), ...games, ...jobs];
+  }
+
   function renderLogChannelTabs() {
     const host = $('logChannelTabs');
     if (!host) return;
     host.replaceChildren();
-    const labelMap = { manager: 'Manager 主日志', browser: '共享浏览器', native: '原生侧车', queue: '任务队列' };
-    logChannelsList.forEach((ch) => {
-      const btn = createEl('button', 'channel-tab' + (ch === selectedLogChannel ? ' is-active' : ''), labelMap[ch] || ch);
+    const channels = getLogChannelTabs();
+    channels.forEach((ch) => {
+      const label = logChannelLabel(ch);
+      const btn = createEl('button', 'channel-tab' + (ch === selectedLogChannel ? ' is-active' : ''), label);
       btn.type = 'button';
       btn.onclick = () => {
         selectedLogChannel = ch;
         renderLogChannelTabs();
-        loadRecentLogs();
+        loadRecentLogs({ forceBottom: true });
       };
       host.appendChild(btn);
     });
   }
 
-  async function loadRecentLogs() {
+  function formatLogTime(ts) {
+    if (!ts) return '';
+    const date = new Date(String(ts));
+    if (Number.isNaN(date.getTime())) return String(ts);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  }
+
+  function formatLogLine(entry, channelKey) {
+    const timeText = formatLogTime(entry.ts);
+    const ts = timeText ? `[${timeText}] ` : '';
+    const level = `[${entry.level || 'INFO'}] `;
+    const key = String(channelKey || '');
+    let categoryKey = key;
+    if (key.startsWith('game:')) categoryKey = key.slice(5);
+    else if (key.startsWith('job:')) categoryKey = logJobLabel(key);
+    const category = categoryKey ? `[${categoryKey}] ` : '';
+    return `${ts}${level}${category}${entry.message || ''}`;
+  }
+
+  async function loadRecentLogs(options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const forceBottom = Boolean(opts.forceBottom);
     const box = $('logsTerminalBox');
     if (!box) return;
+    const seq = ++logsSeq;
+    const wasAtBottom = box.scrollHeight - box.scrollTop - box.clientHeight <= 8;
+    const prevScrollTop = box.scrollTop;
+    const autoScroll = !($('logsAutoScrollCheck') && !$('logsAutoScrollCheck').checked);
     const level = ($('logsLevelSelect') && $('logsLevelSelect').value) || '';
     const keyword = ($('logsKeywordInput') && $('logsKeywordInput').value.trim()) || '';
-    const limit = ($('logsLimitInput') && Number($('logsLimitInput').value)) || 200;
-    const qs = new URLSearchParams({ channel: selectedLogChannel, limit: String(limit) });
-    if (level) qs.set('level', level);
-    if (keyword) qs.set('keyword', keyword);
+    const rawLimit = ($('logsLimitInput') && Number($('logsLimitInput').value)) || 500;
+    const limit = Math.max(1, Math.min(2000, Math.floor(rawLimit)));
     try {
-      const entries = await api(`/logs/recent?${qs.toString()}`);
-      const list = Array.isArray(entries) ? entries : [];
-      box.textContent = list.length
-        ? list.map((e) => `${e.ts ? e.ts + ' ' : ''}[${e.level || 'INFO'}] ${e.message || ''}`).join('\n')
-        : '当前通道暂无匹配日志';
-      box.scrollTop = box.scrollHeight;
+      let channels = null;
+      if (selectedLogChannel === 'all') {
+        // C8：全部包含所有通道（基础 4 个 + game:* + job:*，超出 MAX_ALL_LOG_CHANNELS 时截断），
+        // 每通道只拉 limit/channels.length 条，避免对每个通道各拉 limit 条。
+        channels = getAllLogChannels();
+      } else if (selectedLogChannel === 'jobs') {
+        channels = logChannelsList.filter((ch) => String(ch).startsWith('job:'));
+        if (!channels.length) {
+          box.textContent = t('logs.emptyChannel');
+          return;
+        }
+      }
+      let lines = '';
+      if (channels) {
+        const perChannelLimit = Math.max(1, Math.ceil(limit / channels.length));
+        const settled = await Promise.allSettled(
+          channels.map(async (ch) => {
+            const qs = new URLSearchParams({ channel: ch, limit: String(perChannelLimit) });
+            if (level) qs.set('level', level);
+            if (keyword) qs.set('keyword', keyword);
+            const entries = await api(`/logs/recent?${qs.toString()}`);
+            return (Array.isArray(entries) ? entries : []).map((entry) => ({ entry, ch }));
+          })
+        );
+        if (seq !== logsSeq) return;
+        const rows = [];
+        let firstErr = null;
+        for (const result of settled) {
+          if (result.status === 'fulfilled') rows.push(...result.value);
+          else if (!firstErr) firstErr = result.reason;
+        }
+        if (!rows.length && firstErr) throw firstErr;
+        rows.sort((a, b) => String(a.entry.ts || '').localeCompare(String(b.entry.ts || '')));
+        // 合并后截断到 limit（C8）
+        const list = rows.slice(-limit);
+        lines = list.length
+          ? list.map(({ entry, ch }) => formatLogLine(entry, ch)).join('\n')
+          : t('logs.empty');
+      } else {
+        const qs = new URLSearchParams({ channel: selectedLogChannel, limit: String(limit) });
+        if (level) qs.set('level', level);
+        if (keyword) qs.set('keyword', keyword);
+        const entries = await api(`/logs/recent?${qs.toString()}`);
+        if (seq !== logsSeq) return;
+        const list = (Array.isArray(entries) ? entries : []).slice(-limit);
+        lines = list.length
+          ? list.map((entry) => formatLogLine(entry, selectedLogChannel)).join('\n')
+          : t('logs.emptyChannel');
+      }
+      if (seq !== logsSeq) return;
+      box.textContent = lines;
+      if (forceBottom || (autoScroll && wasAtBottom)) {
+        box.scrollTop = box.scrollHeight;
+      } else {
+        box.scrollTop = Math.min(prevScrollTop, box.scrollHeight);
+      }
     } catch (err) {
-      box.textContent = `加载日志失败: ${(err && err.message) || err}`;
+      if (seq !== logsSeq) return;
+      box.textContent = `${t('logs.loadFailed')}: ${(err && err.message) || err}`;
     }
+  }
+
+  async function loadLogsPage() {
+    const [chs] = await Promise.all([
+      api('/logs/channels').catch(() => null),
+      loadLogJobsMeta(),
+    ]);
+    try {
+      if (Array.isArray(chs) && chs.length) {
+        logChannelsList = chs;
+        const available = getLogChannelTabs();
+        if (!available.includes(selectedLogChannel)) selectedLogChannel = 'all';
+      }
+    } catch (_) {}
+    renderLogChannelTabs();
+    await Promise.all([loadRecentLogs(), loadLogFiles()]);
   }
 
   async function loadLogFiles() {
@@ -2323,7 +3337,7 @@
         tbody.appendChild(tr);
       });
     } catch (err) {
-      showToast((err && err.message) || 'Load log files failed', true);
+      showToast((err && err.message) || t('logs.loadFailed'), true);
     }
   }
 
@@ -2342,25 +3356,25 @@
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
-      showToast((err && err.message) || 'Download log failed', true);
+      showToast((err && err.message) || t('logs.loadFailed'), true);
     }
   }
 
-  async function loadLogsPage() {
-    try {
-      const chs = await api('/logs/channels').catch(() => null);
-      if (Array.isArray(chs) && chs.length) {
-        logChannelsList = chs;
-        if (!logChannelsList.includes(selectedLogChannel)) selectedLogChannel = logChannelsList[0];
-      }
-    } catch (_) {}
-    renderLogChannelTabs();
-    await Promise.all([loadRecentLogs(), loadLogFiles()]);
+  function getLogsAutoInterval() {
+    const el = $('logsAutoIntervalInput');
+    let sec = el ? Number(el.value) : 5;
+    if (!Number.isFinite(sec) || sec < 2) sec = 5;
+    sec = Math.max(2, Math.min(3600, Math.floor(sec)));
+    if (el && String(el.value) !== String(sec)) el.value = String(sec);
+    return sec;
   }
 
   function startLogsAutoTimer() {
     if (logsAutoTimer) clearInterval(logsAutoTimer);
-    logsAutoTimer = setInterval(loadRecentLogs, 3000);
+    logsAutoTimer = setInterval(() => {
+      if (isPageHidden() || activePage !== 'logs') return;
+      void loadRecentLogs();
+    }, getLogsAutoInterval() * 1000);
   }
 
   // ── CloudGameManager Global Settings ──
@@ -2441,7 +3455,6 @@
     try {
       const saved = await api('/manager/settings', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
       if (saved && typeof saved === 'object') applyMgrSettingsData(saved);
@@ -2449,7 +3462,7 @@
       if ($('mgrSettingsMsg')) $('mgrSettingsMsg').textContent = okMsg;
       showToast(okMsg, false);
     } catch (err) {
-      const errMsg = (err && err.message) || 'Save manager settings failed';
+      const errMsg = (err && err.message) || t('errors.saveMgrSettings');
       if ($('mgrSettingsMsg')) $('mgrSettingsMsg').textContent = errMsg;
       showToast(errMsg, true);
     } finally {
@@ -2457,13 +3470,21 @@
     }
   }
 
-  async function loadQueue() {
+  async function loadQueue(options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const seq = ++queueSeq;
     try {
       const snap = await api('/queue');
-      queueData = snap && typeof snap === 'object' ? snap : {};
+      if (seq !== queueSeq) return;
+      const data = snap && typeof snap === 'object' ? snap : {};
+      const sig = JSON.stringify(data);
+      if (opts.onlyIfChanged && sig === queueRenderSignature) return;
+      queueData = data;
+      queueRenderSignature = sig;
       renderQueuePage();
     } catch (err) {
-      showToast((err && err.message) || t('queue.loadFailed'), true);
+      if (seq !== queueSeq) return;
+      if (!opts.silent) showToast((err && err.message) || t('queue.loadFailed'), true);
     }
   }
 
@@ -2471,10 +3492,13 @@
     try {
       const data = await api('/queue/action', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(Object.assign({ action }, payload || {})),
       });
-      if (data && typeof data === 'object') queueData = data;
+      queueSeq += 1;
+      if (data && typeof data === 'object') {
+        queueData = data;
+        queueRenderSignature = JSON.stringify(data);
+      }
       renderQueuePage();
       showToast(t('queue.actionDone'), false);
       await refreshOverviewOnly();
@@ -2483,10 +3507,194 @@
     }
   }
 
+  // ── Gateway batch probe ──
+
+  let probeRows = new Map();
+  let probeGameIds = [];
+  let probeAutoRan = false;
+
+  function probeGameLabel(gid) {
+    const item = getCatalogItem(gid);
+    if (item && item.spec) return gameDisplay(item.spec);
+    return gid;
+  }
+
+  function renderProbeGameOptions() {
+    const list = $('probeResultsList');
+    if (!list) return;
+    const entries = getSwitcherEntries().filter((entry) => entry && entry.spec && entry.spec.id);
+    const ids = entries.map((entry) => entry.spec.id);
+    if (!ids.length) {
+      probeRows = new Map();
+      probeGameIds = [];
+      list.replaceChildren(createEl('div', 'probe-empty muted', t('probe.noGames')));
+      return;
+    }
+    const same = ids.length === probeGameIds.length && ids.every((gid, i) => gid === probeGameIds[i]);
+    if (same && probeRows.size) return;
+    probeGameIds = ids;
+    probeRows = new Map();
+    list.replaceChildren();
+    ids.forEach((gid) => {
+      const entry = createProbeRow(gid);
+      setProbeState(entry, 'idle', t('probe.statusUntested'));
+      entry.detail.textContent = t('probe.detailClickTest');
+      entry.row.onclick = (ev) => {
+        if (ev && ev.target && typeof ev.target.closest === 'function' && ev.target.closest('details')) return;
+        runGatewayProbes([gid]);
+      };
+      entry.main.onkeydown = (ev) => {
+        if (ev && (ev.key === 'Enter' || ev.key === ' ')) {
+          ev.preventDefault();
+          runGatewayProbes([gid]);
+        }
+      };
+      probeRows.set(gid, entry);
+      list.appendChild(entry.row);
+    });
+    const summary = $('probeSummary');
+    if (summary) summary.classList.add('hidden');
+  }
+
+  function createProbeRow(gid) {
+    const row = createEl('article', 'probe-result-row is-idle');
+    const main = createEl('div', 'probe-result-main');
+    main.setAttribute('role', 'button');
+    main.setAttribute('tabindex', '0');
+    const title = createEl('span', 'probe-result-title', probeGameLabel(gid));
+    const trigger = createEl('span', 'probe-result-trigger mono-sub', gid);
+    const state = createEl('span', 'probe-state is-idle');
+    const stateText = createEl('span', '', t('probe.statusUntested'));
+    state.append(createEl('span', 'probe-state-dot', ''), stateText);
+    const meta = createEl('span', 'probe-result-meta', '');
+    main.append(title, trigger, state, meta);
+    const detail = createEl('div', 'probe-result-detail', '');
+    row.append(main, detail);
+    return { row, main, state, stateText, meta, detail, resultKind: 'idle', running: false };
+  }
+
+  function setProbeState(entry, kind, label) {
+    entry.row.className = `probe-result-row is-${kind}`;
+    entry.state.className = `probe-state is-${kind}`;
+    entry.stateText.textContent = label;
+    entry.resultKind = kind;
+  }
+
+  function updateProbeSummary(path) {
+    const summary = $('probeSummary');
+    if (!summary) return;
+    if (!probeRows.size) {
+      summary.classList.add('hidden');
+      return;
+    }
+    const counts = { ok: 0, notRunning: 0, notInstalled: 0, err: 0, idle: 0, testing: 0 };
+    probeRows.forEach((entry) => {
+      const kind = entry.resultKind || 'idle';
+      if (counts[kind] !== undefined) counts[kind] += 1;
+      else counts.err += 1;
+    });
+    if (!counts.ok && !counts.notRunning && !counts.notInstalled && !counts.err && !counts.testing) {
+      summary.classList.add('hidden');
+      return;
+    }
+    summary.classList.remove('hidden');
+    const parts = [t('probe.summaryPassed', { ok: counts.ok, total: probeRows.size })];
+    if (counts.testing) parts.push(t('probe.summaryTesting', { count: counts.testing }));
+    if (counts.notRunning) parts.push(t('probe.summaryNotRunning', { count: counts.notRunning }));
+    if (counts.notInstalled) parts.push(t('probe.summaryNotInstalled', { count: counts.notInstalled }));
+    if (counts.err) parts.push(t('probe.summaryFailed', { count: counts.err }));
+    if (counts.idle) parts.push(t('probe.summaryUntested', { count: counts.idle }));
+    const pathInput = $('probePathInput');
+    const currentPath = path || ((pathInput && pathInput.value) || '/api/health').trim() || '/api/health';
+    parts.push(t('probe.summaryPath', { path: currentPath }));
+    summary.textContent = parts.join(' · ');
+  }
+
+  function updateProbeButton() {
+    const btn = $('runProbeBtn');
+    if (!btn) return;
+    let running = false;
+    probeRows.forEach((entry) => {
+      if (entry.running) running = true;
+    });
+    btn.disabled = running;
+  }
+
+  async function runGatewayProbes(gids) {
+    const pathInput = $('probePathInput');
+    const path = ((pathInput && pathInput.value) || '/api/health').trim() || '/api/health';
+    const requested = Array.isArray(gids) && gids.length ? gids : probeGameIds;
+    const targets = requested.filter((gid) => probeRows.has(gid) && !probeRows.get(gid).running);
+    if (!targets.length) return;
+    targets.forEach((gid) => {
+      const entry = probeRows.get(gid);
+      entry.running = true;
+      entry.meta.textContent = '';
+      entry.detail.textContent = t('probe.waiting');
+      setProbeState(entry, 'testing', t('probe.statusTesting'));
+    });
+    updateProbeButton();
+    updateProbeSummary(path);
+    await Promise.all(
+      targets.map(async (gid) => {
+        const started = Date.now();
+        const entry = probeRows.get(gid);
+        try {
+          const res = await api('/gateway/probe', {
+            method: 'POST',
+            body: JSON.stringify({ game_id: gid, path }),
+          });
+          const elapsed = Date.now() - started;
+          entry.meta.textContent = `${t('probe.duration')} ${elapsed} ms`;
+          if (!res || res.ok !== false) {
+            setProbeState(entry, 'ok', t('probe.statusOk'));
+            const details = createEl('details', 'probe-response');
+            details.appendChild(createEl('summary', '', t('probe.viewResponse')));
+            details.appendChild(
+              createEl(
+                'pre',
+                '',
+                JSON.stringify(res && res.response !== undefined ? res.response : res, null, 2)
+              )
+            );
+            entry.detail.replaceChildren(details);
+          } else {
+            const code = String(res.code || '');
+            if (code === 'GAME_NOT_RUNNING') {
+              setProbeState(entry, 'warn', t('probe.statusNotRunning'));
+              entry.detail.textContent = t('probe.detailNotRunning');
+            } else if (code === 'GAME_NOT_INSTALLED') {
+              setProbeState(entry, 'muted', t('probe.statusNotInstalled'));
+              entry.detail.textContent = t('probe.detailNotInstalled');
+            } else if (code === 'GAME_NOT_SUPPORTED') {
+              setProbeState(entry, 'err', t('probe.statusNotSupported'));
+              entry.detail.textContent = t('probe.detailNotSupported');
+            } else {
+              setProbeState(entry, 'err', t('probe.statusErr'));
+              entry.detail.textContent = res.error || t('probe.statusErr');
+            }
+          }
+        } catch (err) {
+          const elapsed = Date.now() - started;
+          entry.meta.textContent = `${t('probe.duration')} ${elapsed} ms`;
+          setProbeState(entry, 'err', t('probe.statusErr'));
+          entry.detail.textContent = (err && err.message) || String(err);
+        } finally {
+          entry.running = false;
+        }
+      })
+    );
+    updateProbeButton();
+    updateProbeSummary(path);
+  }
+
   function bindEvents() {
     $('reloadAllBtn').onclick = refreshOverview;
     document.querySelectorAll('.nav-item').forEach((btn) => {
       btn.onclick = () => setActivePage(btn.getAttribute('data-page'));
+    });
+    document.querySelectorAll('#systemSubnav .subnav-item').forEach((btn) => {
+      btn.onclick = () => setSystemTab(btn.getAttribute('data-system-tab'));
     });
     if ($('ovGoQueueBtn')) $('ovGoQueueBtn').onclick = () => setActivePage('queue');
     if ($('refreshQueueBtn')) $('refreshQueueBtn').onclick = loadQueue;
@@ -2500,6 +3708,31 @@
     if ($('queueClearLoginBtn')) {
       $('queueClearLoginBtn').onclick = async () => {
         if (await confirmDialog(t('queue.confirmClear'))) queueAction('clear_waiting', { pool: 'login' });
+      };
+    }
+    if ($('queueCompleteLoginBtn')) {
+      $('queueCompleteLoginBtn').onclick = () => {
+        const snap = queueData || (overview && overview.queue) || {};
+        const loginCur = queueParts(snap).loginCurrent;
+        if (loginCur && loginCur.task_id) queueAction('complete_session', { task_id: loginCur.task_id });
+      };
+    }
+    if ($('qSubmitBtn')) {
+      $('qSubmitBtn').onclick = () => {
+        const gid = ($('qSubmitGameSelect') && $('qSubmitGameSelect').value) || '';
+        if (!gid) {
+          showToast(t('store.needConnect'), true);
+          return;
+        }
+        const kind = ($('qSubmitKindSelect') && $('qSubmitKindSelect').value) || 'run_tasks';
+        const accountTag = (($('qSubmitAccountInput') && $('qSubmitAccountInput').value) || 'default').trim() || 'default';
+        const tasksText = (($('qSubmitTasksInput') && $('qSubmitTasksInput').value) || '').trim();
+        const priority = parseInt(($('qSubmitPriorityInput') && $('qSubmitPriorityInput').value) || '0', 10) || 0;
+        const timeoutSec = parseInt(($('qSubmitTimeoutInput') && $('qSubmitTimeoutInput').value) || '1800', 10) || 1800;
+        const payload = {};
+        if (kind === 'run_tasks') payload.tasks = tasksText.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
+        else if (kind === 'single_task') payload.task = tasksText || 'DailyTask';
+        queueAction('submit_task', { game_id: gid, kind, account_tag: accountTag, payload, priority, timeout_sec: timeoutSec });
       };
     }
     if ($('saveSettingsBtn')) $('saveSettingsBtn').onclick = saveSettings;
@@ -2528,15 +3761,42 @@
         if (tok) body.access_token = tok;
         await api('/connection', {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         });
+        // C1：只有保存成功才清空令牌并清 dirty
+        if ($('accessTokenInput')) $('accessTokenInput').value = '';
+        connDirty = false;
         showToast(t('conn.saved'), false);
         await refreshOverview();
       } catch (err) {
-        showToast(err.message || 'Save failed', true);
+        showToast((err && err.message) || t('errors.saveConn'), true);
       }
     };
+
+    ['serverUrlInput', 'publicUrlInput', 'accessTokenInput'].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      const markConnDirty = () => { connDirty = true; };
+      el.addEventListener('input', markConnDirty);
+      el.addEventListener('change', markConnDirty);
+    });
+
+    [
+      'gameCfgPortInput',
+      'gameCfgBrowserModeSelect',
+      'gameCfgRepoInput',
+      'gameCfgBranchInput',
+      'gameCfgAutoStartCheck',
+      'gameCfgAutoRestartCheck',
+      'gameCfgAutoWakeCheck',
+      'gameCfgExtraEnvInput',
+    ].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      const markAdvDirty = () => { advConfigDirty = true; };
+      el.addEventListener('input', markAdvDirty);
+      el.addEventListener('change', markAdvDirty);
+    });
 
     $('testConnBtn').onclick = async () => {
       try {
@@ -2548,15 +3808,18 @@
       }
     };
 
-    $('migrateLegacyBtn').onclick = async () => {
-      try {
-        const res = await api('/migrate-legacy-okww', { method: 'POST' });
-        showToast(t('conn.migrated', { imported: res.imported || 0, skipped: res.skipped || 0 }), false);
-        await refreshOverview();
-      } catch (err) {
-        showToast(err.message || 'Migrate failed', true);
-      }
-    };
+    if ($('migrateLegacyBtn')) {
+      $('migrateLegacyBtn').onclick = async () => {
+        try {
+          const res = await api('/migrate-legacy-okww', { method: 'POST' });
+          const ok = res && typeof res === 'object' ? res : {};
+          showToast(t('conn.migrated', { imported: ok.imported || 0, skipped: ok.skipped || 0 }), false);
+          await refreshOverview();
+        } catch (err) {
+          showToast((err && err.message) || t('conn.testFail'), true);
+        }
+      };
+    }
 
     if ($('checkMgrUpdateBtn')) {
       $('checkMgrUpdateBtn').onclick = async () => {
@@ -2567,6 +3830,7 @@
         try {
           const data = await api('/manager/update/check', { method: 'POST' });
           if (overview) overview.manager_update = data;
+          syncManagerUpdatePolling();
           const msg = data && data.update_available
             ? t('mgrUpdate.checkFound', { sha: shortSha(data.remote_sha) || 'latest' })
             : t('mgrUpdate.checkLatest');
@@ -2585,6 +3849,7 @@
 
     if ($('mgrUpdateBannerGoBtn')) {
       $('mgrUpdateBannerGoBtn').onclick = () => {
+        setSystemTab('connection');
         setActivePage('system');
         const box = $('mgrUpdateBox');
         if (box && typeof box.scrollIntoView === 'function') box.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -2612,7 +3877,6 @@
         try {
           const data = await api('/manager/update/apply', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ restart: true, force: false, update_webui: true }),
           });
           if (data && data.job_id) {
@@ -2666,15 +3930,15 @@
         try {
           await api(`/games/${encodeURIComponent(gid)}/config`, {
             method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
           });
+          advConfigDirty = false;
           const msg = t('store.advConfigSaved', { game: gid });
           if ($('gameAdvConfigMsg')) $('gameAdvConfigMsg').textContent = msg;
           showToast(msg, false);
           await refreshOverviewOnly();
         } catch (err) {
-          const msg = (err && err.message) || 'Save instance config failed';
+          const msg = (err && err.message) || t('errors.saveAdvConfig');
           if ($('gameAdvConfigMsg')) $('gameAdvConfigMsg').textContent = msg;
           showToast(msg, true);
         } finally {
@@ -2683,30 +3947,6 @@
       };
     }
 
-    if ($('queueCompleteLoginBtn')) {
-      $('queueCompleteLoginBtn').onclick = () => {
-        const snap = queueData || (overview && overview.queue) || {};
-        const loginCur = queueParts(snap).loginCurrent;
-        if (loginCur && loginCur.task_id) queueAction('complete_session', { task_id: loginCur.task_id });
-      };
-    }
-    if ($('qSubmitBtn')) {
-      $('qSubmitBtn').onclick = () => {
-        const gid = ($('qSubmitGameSelect') && $('qSubmitGameSelect').value) || '';
-        const kind = ($('qSubmitKindSelect') && $('qSubmitKindSelect').value) || 'run_tasks';
-        const account_tag = (($('qSubmitAccountInput') && $('qSubmitAccountInput').value) || 'default').trim() || 'default';
-        const tasksText = (($('qSubmitTasksInput') && $('qSubmitTasksInput').value) || '').trim();
-        const priority = parseInt(($('qSubmitPriorityInput') && $('qSubmitPriorityInput').value) || '0', 10) || 0;
-        const timeout_sec = parseInt(($('qSubmitTimeoutInput') && $('qSubmitTimeoutInput').value) || '1800', 10) || 1800;
-        const payload = {};
-        if (kind === 'run_tasks') payload.tasks = tasksText.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
-        else if (kind === 'single_task') payload.task = tasksText || 'DailyTask';
-        queueAction('submit_task', { game_id: gid, kind, account_tag, payload, priority, timeout_sec });
-      };
-    }
-
-    if ($('refreshBrowserBtn')) $('refreshBrowserBtn').onclick = loadBrowserPage;
-    if ($('refreshProfilesBtn')) $('refreshProfilesBtn').onclick = loadBrowserPage;
     if ($('stopAllBrowserBtn')) {
       $('stopAllBrowserBtn').onclick = () => runBrowserAction('stop', 'all', false);
     }
@@ -2715,7 +3955,7 @@
         shotPool = 'task';
         $('shotPoolTaskBtn').classList.add('is-active');
         if ($('shotPoolLoginBtn')) $('shotPoolLoginBtn').classList.remove('is-active');
-        if ($('autoShotCheck') && $('autoShotCheck').checked) captureBrowserShot();
+        if (autoShotEnabled) captureBrowserShot();
       };
     }
     if ($('shotPoolLoginBtn')) {
@@ -2723,38 +3963,102 @@
         shotPool = 'login';
         $('shotPoolLoginBtn').classList.add('is-active');
         if ($('shotPoolTaskBtn')) $('shotPoolTaskBtn').classList.remove('is-active');
-        if ($('autoShotCheck') && $('autoShotCheck').checked) captureBrowserShot();
+        if (autoShotEnabled) captureBrowserShot();
       };
     }
-    if ($('captureShotBtn')) $('captureShotBtn').onclick = captureBrowserShot;
-    if ($('autoShotCheck')) {
-      $('autoShotCheck').onchange = () => {
-        if ($('autoShotCheck').checked) startAutoShotTimer();
-        else if (autoShotTimer) { clearInterval(autoShotTimer); autoShotTimer = null; }
+    if ($('captureShotBtn')) $('captureShotBtn').onclick = () => captureBrowserShot();
+    if ($('autoShotToggleBtn')) {
+      $('autoShotToggleBtn').onclick = () => setAutoShotEnabled(!autoShotEnabled);
+    }
+    if ($('autoShotIntervalInput')) {
+      const intervalInput = $('autoShotIntervalInput');
+      intervalInput.onfocus = () => {
+        if (typeof intervalInput.select === 'function') intervalInput.select();
       };
+      intervalInput.onchange = () => {
+        const parsed = parseFloat(String(intervalInput.value || ''));
+        const clamped = Number.isFinite(parsed) ? Math.max(1, Math.min(3600, parsed)) : 3;
+        autoShotIntervalSec = Math.round(clamped * 10) / 10;
+        intervalInput.value = String(autoShotIntervalSec);
+        if (autoShotEnabled) startAutoShotTimer();
+      };
+      intervalInput.onkeydown = (ev) => {
+        if (ev && ev.key === 'Enter') {
+          if (typeof ev.preventDefault === 'function') ev.preventDefault();
+          if (typeof intervalInput.blur === 'function') intervalInput.blur();
+        }
+      };
+    }
+    if ($('browserShotBox')) {
+      $('browserShotBox').onclick = () => captureBrowserShot();
+      $('browserShotBox').onkeydown = (ev) => {
+        if (ev && (ev.key === 'Enter' || ev.key === ' ')) {
+          if (typeof ev.preventDefault === 'function') ev.preventDefault();
+          captureBrowserShot();
+        }
+      };
+    }
+    if ($('shotFullscreenBtn')) {
+      $('shotFullscreenBtn').onclick = (ev) => {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        openShotFullscreen();
+      };
+    }
+    if ($('shotViewerCloseBtn')) $('shotViewerCloseBtn').onclick = closeShotViewer;
+    if ($('shotViewerImg')) {
+      $('shotViewerImg').onclick = (ev) => {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        captureBrowserShot();
+      };
+    }
+    if ($('shotViewerOverlay')) {
+      $('shotViewerOverlay').onclick = (ev) => {
+        if (ev && ev.target === $('shotViewerOverlay')) closeShotViewer();
+      };
+    }
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('keydown', (ev) => {
+        if (ev && ev.key === 'Escape') closeShotViewer();
+      });
+      document.addEventListener('fullscreenchange', () => {
+        if (!document.fullscreenElement) closeShotViewer();
+      });
     }
 
-    if ($('logsRefreshBtn')) $('logsRefreshBtn').onclick = loadRecentLogs;
+    if ($('logsRefreshBtn')) $('logsRefreshBtn').onclick = () => loadRecentLogs();
     if ($('logsFilesRefreshBtn')) $('logsFilesRefreshBtn').onclick = loadLogFiles;
-    if ($('logsLevelSelect')) $('logsLevelSelect').onchange = loadRecentLogs;
-    if ($('logsKeywordInput')) $('logsKeywordInput').onchange = loadRecentLogs;
-    if ($('logsLimitInput')) $('logsLimitInput').onchange = loadRecentLogs;
-    if ($('logsAutoRefreshCheck')) {
-      $('logsAutoRefreshCheck').onchange = () => {
-        if ($('logsAutoRefreshCheck').checked) startLogsAutoTimer();
-        else if (logsAutoTimer) { clearInterval(logsAutoTimer); logsAutoTimer = null; }
-      };
-    }
     if ($('logsCleanupBtn')) {
       $('logsCleanupBtn').onclick = async () => {
         if (!(await confirmDialog(t('logs.confirmCleanup')))) return;
         try {
-          const res = await api('/logs/cleanup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-          showToast(`清理完成：删除 ${(res && res.deleted_files) || 0} 个旧文件`, false);
+          const res = await api('/logs/cleanup', { method: 'POST', body: '{}' });
+          showToast(t('logs.cleanupDone', { count: (res && res.deleted_count) || 0 }), false);
           await loadLogFiles();
         } catch (err) {
-          showToast((err && err.message) || 'Cleanup failed', true);
+          showToast((err && err.message) || t('logs.loadFailed'), true);
         }
+      };
+    }
+    if ($('logsAutoScrollCheck')) {
+      $('logsAutoScrollCheck').onchange = () => {
+        if (!$('logsAutoScrollCheck').checked) return;
+        const box = $('logsTerminalBox');
+        if (box) box.scrollTop = box.scrollHeight;
+      };
+    }
+    if ($('logsAutoIntervalInput')) {
+      $('logsAutoIntervalInput').onchange = () => {
+        getLogsAutoInterval();
+        if ($('logsAutoRefreshCheck') && $('logsAutoRefreshCheck').checked) startLogsAutoTimer();
+      };
+    }
+    if ($('logsLevelSelect')) $('logsLevelSelect').onchange = () => loadRecentLogs({ forceBottom: true });
+    if ($('logsKeywordInput')) $('logsKeywordInput').onchange = () => loadRecentLogs({ forceBottom: true });
+    if ($('logsLimitInput')) $('logsLimitInput').onchange = () => loadRecentLogs({ forceBottom: true });
+    if ($('logsAutoRefreshCheck')) {
+      $('logsAutoRefreshCheck').onchange = () => {
+        if ($('logsAutoRefreshCheck').checked) startLogsAutoTimer();
+        else if (logsAutoTimer) { clearInterval(logsAutoTimer); logsAutoTimer = null; }
       };
     }
 
@@ -2765,13 +4069,12 @@
         try {
           await api('/manager/update/rollback', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ restart: true, force: false }),
           });
           showToast(t('mgrUpdate.rollbackStarted'), false);
           startMgrReconnectPolling(preSha, false);
         } catch (err) {
-          showToast((err && err.message) || 'Rollback failed', true);
+          showToast((err && err.message) || t('errors.rollback'), true);
         }
       };
     }
@@ -2782,38 +4085,18 @@
         try {
           await api('/manager/restart', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ force: false }),
           });
           showToast(t('mgrUpdate.restartStarted'), false);
           startMgrReconnectPolling(preSha, false);
         } catch (err) {
-          showToast((err && err.message) || 'Restart failed', true);
+          showToast((err && err.message) || t('errors.restart'), true);
         }
       };
     }
     if ($('reloadMgrSettingsBtn')) $('reloadMgrSettingsBtn').onclick = loadManagerSettings;
     if ($('saveMgrSettingsBtn')) $('saveMgrSettingsBtn').onclick = saveManagerSettings;
-    if ($('runProbeBtn')) {
-      $('runProbeBtn').onclick = async () => {
-        const gid = ($('probeGameSelect') && $('probeGameSelect').value) || '';
-        const path = (($('probePathInput') && $('probePathInput').value) || '/api/health').trim();
-        const out = $('probeResultBox');
-        if (!gid || !out) return;
-        out.classList.remove('hidden');
-        out.textContent = '探测中...';
-        try {
-          const res = await api('/gateway/probe', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ game_id: gid, path }),
-          });
-          out.textContent = JSON.stringify(res && res.response !== undefined ? res.response : res, null, 2);
-        } catch (err) {
-          out.textContent = `探测失败: ${(err && err.message) || err}`;
-        }
-      };
-    }
+    if ($('runProbeBtn')) $('runProbeBtn').onclick = runGatewayProbes;
 
     if ($('storeTransportSelect')) {
       $('storeTransportSelect').onchange = () => {
@@ -2838,7 +4121,6 @@
         try {
           const data = await api(`/games/${encodeURIComponent(gid)}/config`, {
             method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ transport_mode: nextMode }),
           });
           const baseMsg = (data && data.manager_message)
@@ -2862,8 +4144,15 @@
 
     async function saveSchedule() {
       if (schedSaving) return;
-      const gid = activeSchedGameId || $('storeGameSelect').value;
+      const gid = activeSchedGameId || selectedGameId || $('storeGameSelect').value;
       if (!gid) return;
+      // C2：提交前校验目标游戏确实有调度项，避免把旧表单值写到新游戏
+      if (schedFormDisabled || !getScheduleItem(gid)) {
+        const errText = t('sched.missing');
+        setSchedMsg(errText, 'err');
+        showToast(errText, true);
+        return;
+      }
 
       const rawTime = $('schedTimeInput').value.trim();
       const rawTimeout = $('schedTimeoutInput').value.trim();
@@ -2912,7 +4201,6 @@
       try {
         await api(`/schedules/${encodeURIComponent(gid)}`, {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             auto_daily_enabled: $('schedEnabledCheck').checked,
             auto_daily_time: rawTime,
@@ -2928,7 +4216,7 @@
         await refreshOverview();
         setSchedMsg(okText, 'ok');
       } catch (err) {
-        const errText = err.message || 'Save schedule failed';
+        const errText = (err && err.message) || t('errors.saveSchedule');
         setSchedMsg(errText, 'err');
         showToast(errText, true);
       } finally {
@@ -2938,9 +4226,6 @@
 
     $('saveSchedBtn').onclick = saveSchedule;
 
-    if ($('refreshAccountsBtn')) {
-      $('refreshAccountsBtn').onclick = refreshAccounts;
-    }
     if ($('accGameFilter')) {
       $('accGameFilter').onchange = () => {
         accFilterGameId = $('accGameFilter').value || '';
@@ -2965,23 +4250,54 @@
     }
     if ($('accSearchInput')) {
       $('accSearchInput').addEventListener('input', () => {
-        accSearchText = $('accSearchInput').value || '';
-        renderAccountsSection();
+        // C25：账号搜索防抖，避免每敲一个字符全表重渲染
+        if (accSearchTimer) clearTimeout(accSearchTimer);
+        accSearchTimer = setTimeout(() => {
+          accSearchTimer = null;
+          accSearchText = ($('accSearchInput') && $('accSearchInput').value) || '';
+          renderAccountsSection();
+        }, 180);
       });
     }
   }
 
-  const readyPromise = sdk && sdk.ready ? sdk.ready : Promise.resolve();
+  const readyPromise = sdk && sdk.ready ? Promise.resolve(sdk.ready) : Promise.resolve();
   readyPromise.then(() => {
+    LOCALE = resolveLocale();
     applyI18n();
     bindEvents();
     setActivePage('home');
+    startPageAutoTimer();
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (isPageHidden()) return;
+        if (activePage === 'logs' && $('logsAutoRefreshCheck') && $('logsAutoRefreshCheck').checked) {
+          void loadRecentLogs();
+        }
+        if (activePage === 'browser' && autoShotEnabled && !autoShotTimer) startAutoShotTimer();
+        if (activePage === 'home') void refreshOverviewOnly({ onlyIfChanged: true, silent: true });
+        else void autoRefreshActivePage();
+      });
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('beforeunload', () => {
+        stopJobPolling();
+        stopMgrUpdateJobPolling();
+        stopMgrReconnectPolling();
+        stopAuxTimers();
+        if (pageAutoTimer) { clearInterval(pageAutoTimer); pageAutoTimer = null; }
+        if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+        if (accSearchTimer) { clearTimeout(accSearchTimer); accSearchTimer = null; }
+      });
+    }
     refreshOverview();
   }).catch((err) => {
-    const notice = document.createElement('p');
-    notice.style.padding = '24px';
-    notice.style.fontSize = '16px';
-    notice.textContent = '视图初始化失败：' + String((err && err.message) || err);
-    document.body.replaceChildren(notice);
+    if (typeof document !== 'undefined' && document.body) {
+      const p = document.createElement('p');
+      p.style.padding = '24px';
+      p.style.fontSize = '16px';
+      p.textContent = '视图初始化失败：' + String((err && err.message) || err);
+      document.body.replaceChildren(p);
+    }
   });
 })();

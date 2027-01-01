@@ -18,38 +18,42 @@
           <span data-i18n="sidebar.subtitle">管理控制台</span>
         </span>
         <button id="reloadAllBtn" class="btn secondary btn-with-icon sidebar-refresh-btn" type="button" title="刷新状态" aria-label="刷新状态" data-i18n-title="btn.refresh" data-i18n-aria-label="btn.refresh">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
         </button>
       </div>
       <nav class="side-nav" role="tablist" aria-label="云游戏控制台页面">
+        <div class="nav-group-label" data-i18n="nav.groupOverview">概览</div>
         <button id="navHomeBtn" class="nav-item is-active" type="button" role="tab" aria-selected="true" data-page="home">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10.5 12 4l8 6.5"/><path d="M6.5 9.5V19a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V9.5"/><path d="M10 20v-5h4v5"/></svg>
-          <span data-i18n="nav.home">首页</span>
+          <span data-i18n="nav.home">运行概览</span>
         </button>
+        <div class="nav-group-label" data-i18n="nav.groupOperate">游戏</div>
         <button id="navConsoleBtn" class="nav-item" type="button" role="tab" aria-selected="false" data-page="console">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8h12a4 4 0 0 1 4 4v1a4 4 0 0 1-7.2 2.4L14 14h-4l-.8 1.4A4 4 0 0 1 2 13v-1a4 4 0 0 1 4-4Z"/><path d="M8 10v4M6 12h4M16 11h.01M18.5 13h.01"/></svg>
           <span data-i18n="nav.console">游戏控制台</span>
         </button>
         <button id="navAccountsBtn" class="nav-item" type="button" role="tab" aria-selected="false" data-page="accounts">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19a5.5 5.5 0 0 1 11 0"/><path d="M16 6.5a3 3 0 0 1 0 5.8M17.5 14.5a4.5 4.5 0 0 1 3 4.5"/></svg>
-          <span data-i18n="nav.accounts">账号与自动每日</span>
+          <span data-i18n="nav.accounts">账号管理</span>
         </button>
         <button id="navQueueBtn" class="nav-item" type="button" role="tab" aria-selected="false" data-page="queue">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>
           <span data-i18n="nav.queue">全局队列</span>
         </button>
+        <div class="nav-group-label" data-i18n="nav.groupResources">浏览器与日志</div>
         <button id="navBrowserBtn" class="nav-item" type="button" role="tab" aria-selected="false" data-page="browser">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
-          <span data-i18n="nav.browser">浏览器与原生流</span>
+          <span data-i18n="nav.browser">浏览器与画面传输</span>
         </button>
         <button id="navLogsBtn" class="nav-item" type="button" role="tab" aria-selected="false" data-page="logs">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h6"/></svg>
           <span data-i18n="nav.logs">日志中心</span>
         </button>
         <div class="nav-divider" role="presentation"></div>
+        <div class="nav-group-label" data-i18n="nav.groupSystem">系统</div>
         <button id="navSystemBtn" class="nav-item" type="button" role="tab" aria-selected="false" data-page="system">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg>
-          <span data-i18n="nav.system">系统与设置</span>
+          <span data-i18n="nav.system">系统设置</span>
         </button>
       </nav>
     </aside>
@@ -57,7 +61,7 @@
     <main class="main">
       <header class="page-head" id="globalPageHead">
         <div class="page-head-copy">
-          <h1 id="pageTitle" data-i18n="page.home.title">首页</h1>
+          <h1 id="pageTitle" data-i18n="page.home.title">运行概览</h1>
           <p id="pageDesc" class="muted" data-i18n="page.home.desc">运行概览与全部游戏调度一览</p>
         </div>
       </header>
@@ -82,7 +86,7 @@
               <h2 id="ovTitle" data-i18n="overview.title">运行概览</h2>
               <p class="muted" data-i18n="overview.desc">CloudGameManager 连接、游戏与队列状态一览</p>
             </div>
-            <span class="live-badge"><span class="live-dot" aria-hidden="true"></span><span data-i18n="overview.live">状态快照</span></span>
+            <span class="muted small" data-i18n="overview.live">状态快照</span>
           </div>
           <div class="stat-grid">
             <div class="stat-card stat-card-conn">
@@ -137,7 +141,7 @@
           <div id="ovToolsStrip" class="tools-strip hidden">
             <div class="tools-strip-left">
               <span class="tools-strip-label" data-i18n="overview.runtimeEnv">运行环境与工具链</span>
-              <span id="ovEnvSummary" class="pill muted-pill">-</span>
+              <span id="ovEnvSummary" class="muted mono-sub">-</span>
               <div id="ovToolsBadges" class="tools-badges"></div>
             </div>
             <span id="ovDataDir" class="mono-sub"></span>
@@ -175,12 +179,12 @@
                     <h2 id="storeGameName">-</h2>
                     <span id="storeGameNameEn" class="hero-en">-</span>
                   </div>
-                  <span id="storeGameStatePill" class="pill hidden">-</span>
+                  <span id="storeGameStatePill" class="hero-state hidden">-</span>
                 </div>
                 <p id="storeGameDesc" class="muted hero-desc"></p>
                 <div class="hero-badges">
-                  <span id="storeGameTriggerPill" class="pill muted-pill hidden">-</span>
-                  <span id="storeGameTransportPill" class="pill info hidden">-</span>
+                  <span id="storeGameTriggerPill" class="hero-trigger mono-sub hidden">-</span>
+                  <span id="storeGameTransportPill" class="hero-transport hidden">-</span>
                   <div id="storeGameTags" class="tags"></div>
                 </div>
               </div>
@@ -207,7 +211,7 @@
               <div class="transport-head">
                 <div>
                   <h3 class="section-title" data-i18n="table.transport">传输模式</h3>
-                  <p id="storeTransportHint" class="muted transport-hint" data-i18n="store.transportHint">安装或切换为原生协议模式后，云游戏推流将优先走 cgm-webrtc 侧车；若游戏正在运行且无活动任务，保存后将自动重启生效。</p>
+                  <p id="storeTransportHint" class="muted transport-hint" data-i18n="store.transportHint">安装或切换为直连画面模式后，将优先通过直连画面传输来推送画面；若游戏正在运行且无活动任务，保存后会自动重启生效。</p>
                 </div>
                 <span id="nativeSidecarBadge" class="pill muted-pill hidden">-</span>
               </div>
@@ -215,12 +219,12 @@
                 <div class="field transport-field">
                   <label for="storeTransportSelect" data-i18n="store.transportLabel">云游戏传输模式</label>
                   <select id="storeTransportSelect">
-                    <option value="browser" data-i18n="store.transportBrowser">浏览器模式 (browser)</option>
-                    <option value="native" data-i18n="store.transportNative">原生协议模式 (native · 低内存)</option>
+                    <option value="browser" data-i18n="store.transportBrowser">浏览器模式</option>
+                    <option value="native" data-i18n="store.transportNative">直连画面模式（低内存）</option>
                   </select>
                 </div>
                 <div class="transport-actions">
-                  <span id="storeTransportDirtyBadge" class="pill warn hidden" data-i18n="store.transportUnsaved">待保存</span>
+                  <span id="storeTransportDirtyHint" class="muted inline-msg hidden" data-i18n="store.transportUnsaved">待保存</span>
                   <button id="saveTransportBtn" class="btn primary hidden" type="button" data-i18n="store.saveTransport">保存传输模式</button>
                 </div>
               </div>
@@ -241,8 +245,8 @@
                   <div class="field">
                     <label for="gameCfgBrowserModeSelect" data-i18n="store.cfgBrowserMode">浏览器接入模式</label>
                     <select id="gameCfgBrowserModeSelect">
-                      <option value="cdp">共享 Chromium CDP (cdp)</option>
-                      <option value="exclusive">独立浏览器进程 (exclusive)</option>
+                      <option value="cdp">共享浏览器 (cdp)</option>
+                      <option value="exclusive">独立浏览器 (exclusive)</option>
                     </select>
                   </div>
                   <div class="field">
@@ -290,7 +294,7 @@
               <span class="muted small" data-i18n="sched.hotTip">保存后定时任务立即热更新生效</span>
             </div>
             <div class="head-actions">
-              <span id="schedDirtyBadge" class="pill warn hidden" data-i18n="sched.unsaved">有未保存修改</span>
+              <span id="schedDirtyHint" class="muted inline-msg hidden" data-i18n="sched.unsaved">有未保存修改</span>
               <span id="schedMsg" class="muted inline-msg"></span>
               <button id="saveSchedBtn" class="btn primary" type="button" data-i18n="sched.save">保存该游戏配置</button>
             </div>
@@ -319,7 +323,7 @@
               <input id="schedQueueTimeoutInput" type="number" min="0" max="180" value="0" />
             </div>
             <div class="field">
-              <label for="schedTriggerInput" data-i18n="sched.trigger">快捷指令触发词（修改后需重载插件）</label>
+              <label for="schedTriggerInput" data-i18n="sched.trigger">快捷指令触发词（修改后即时生效）</label>
               <input id="schedTriggerInput" type="text" placeholder="okww" />
             </div>
             <div class="field sched-tasks-field">
@@ -338,12 +342,9 @@
               <span class="muted small" data-i18n="accounts.desc">查看所有已绑定云游戏账号与自动每日状态，支持一键关闭自动每日、移除账号或清理孤立订阅</span>
             </div>
             <div class="head-actions">
-              <div class="summary-pills">
-                <span id="accTotalPill" class="pill muted-pill">-</span>
-                <span id="accAutoDailyPill" class="pill ok">-</span>
-                <span id="accSubPill" class="pill muted-pill">-</span>
-              </div>
-              <button id="refreshAccountsBtn" class="btn secondary" type="button" data-i18n="accounts.refresh">刷新列表</button>
+              <p class="muted accounts-summary">
+                <span id="accTotalPill">-</span> · <span id="accAutoDailyPill">-</span> · <span id="accSubPill">-</span>
+              </p>
             </div>
           </div>
 
@@ -392,7 +393,7 @@
                 <strong data-i18n="accounts.orphanTitle">孤立自动每日订阅</strong>
                 <p class="muted" data-i18n="accounts.orphanDesc">以下订阅记录在数据库中仍存在，但对应的游戏用户当前没有开启自动每日的绑定账号，建议清理。</p>
               </div>
-              <span id="orphanCountPill" class="pill warn">0</span>
+              <span id="orphanCountPill" class="muted">0</span>
             </div>
             <div class="table-wrap">
               <table>
@@ -412,188 +413,219 @@
       </section>
 
       <section class="page-section hidden" id="pageQueue" data-page="queue">
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h2 data-i18n="queue.title">全局共享队列</h2>
-              <span class="muted small" data-i18n="queue.desc">查看 CloudGameManager 共享队列的当前任务、等待队列与登录队列</span>
-            </div>
-            <button id="refreshQueueBtn" class="btn secondary" type="button" data-i18n="queue.refresh">刷新队列</button>
-          </div>
-
-          <div class="queue-block">
-            <div class="queue-block-head">
-              <h3 data-i18n="queue.taskQueue">任务队列</h3>
-              <div class="head-actions">
-                <button id="queueStopTaskBtn" class="btn secondary btn-sm" type="button" data-i18n="queue.stopCurrent">停止当前任务</button>
-                <button id="queueClearTaskBtn" class="btn secondary btn-sm" type="button" data-i18n="queue.clearWaiting">清空等待队列</button>
+        <div class="queue-grid">
+          <section class="card queue-panel">
+            <div class="card-head">
+              <div>
+                <h2 data-i18n="queue.taskQueue">任务队列</h2>
+                <span class="muted small" data-i18n="queue.taskDesc">当前执行中的任务与等待队列</span>
               </div>
+              <div class="head-actions">
+                <button id="refreshQueueBtn" class="btn secondary btn-sm" type="button" data-i18n="queue.refresh">刷新队列</button>
+                <button id="queueStopTaskBtn" class="btn secondary btn-sm" type="button" title="停止当前正在执行的任务" data-i18n-title="queue.stopCurrentHint" data-i18n="queue.stopCurrent">停止当前任务</button>
+                <button id="queueClearTaskBtn" class="btn secondary btn-sm" type="button" title="清空所有尚未开始的任务" data-i18n-title="queue.clearTaskHint" data-i18n="queue.clearWaiting">清空任务队列</button>
+              </div>
+            </div>
+            <div class="queue-section-head">
+              <div class="queue-section-label" data-i18n="queue.current">正在执行</div>
+              <span id="queueTaskElapsed" class="queue-elapsed"></span>
             </div>
             <div id="queueTaskCurrent" class="queue-current"></div>
-            <div id="queueTaskWaiting"></div>
-          </div>
+            <div class="queue-waiting-head">
+              <h3 data-i18n="queue.waitingTitle">等待队列</h3>
+              <span id="queueTaskWaitingCount" class="queue-count"></span>
+            </div>
+            <div id="queueTaskWaiting" class="queue-waiting-list"></div>
+          </section>
 
-          <div class="queue-block">
-            <div class="queue-block-head">
-              <h3 data-i18n="queue.loginQueue">登录队列</h3>
-              <div class="head-actions">
-                <button id="queueCompleteLoginBtn" class="btn secondary btn-sm hidden" type="button" data-i18n="queue.completeLogin">完成当前登录</button>
-                <button id="queueStopLoginBtn" class="btn secondary btn-sm" type="button" data-i18n="queue.stopLogin">停止当前登录</button>
-                <button id="queueClearLoginBtn" class="btn secondary btn-sm" type="button" data-i18n="queue.clearLogin">清空登录等待</button>
+          <section class="card queue-panel">
+            <div class="card-head">
+              <div>
+                <h2 data-i18n="queue.loginQueue">登录队列</h2>
+                <span class="muted small" data-i18n="queue.loginDesc">当前登录会话与等待中的登录请求</span>
               </div>
+              <div class="head-actions">
+                <button id="queueCompleteLoginBtn" class="btn secondary btn-sm hidden" type="button" title="完成当前登录会话" data-i18n-title="queue.completeLoginHint" data-i18n="queue.completeLogin">完成当前登录</button>
+                <button id="queueStopLoginBtn" class="btn secondary btn-sm" type="button" title="停止当前正在进行的登录" data-i18n-title="queue.stopLoginHint" data-i18n="queue.stopLogin">停止当前登录</button>
+                <button id="queueClearLoginBtn" class="btn secondary btn-sm" type="button" title="清空所有等待中的登录请求" data-i18n-title="queue.clearLoginHint" data-i18n="queue.clearLogin">清空登录队列</button>
+              </div>
+            </div>
+            <div class="queue-section-head">
+              <div class="queue-section-label" data-i18n="queue.loginCurrent">正在登录</div>
+              <span id="queueLoginElapsed" class="queue-elapsed"></span>
             </div>
             <div id="queueLoginCurrent" class="queue-current"></div>
-            <div id="queueLoginWaiting"></div>
+            <div class="queue-waiting-head">
+              <h3 data-i18n="queue.waitingTitle">等待队列</h3>
+              <span id="queueLoginWaitingCount" class="queue-count"></span>
+            </div>
+            <div id="queueLoginWaiting" class="queue-waiting-list"></div>
+          </section>
+        </div>
+
+        <section class="card queue-history-card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="queue.historyTitle">最近队列历史</h2>
+              <span class="muted small" data-i18n="queue.historyDesc">最近的执行结果与失败信息</span>
+            </div>
           </div>
+          <div class="table-wrap queue-history-table">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="queue.colTask">任务 ID / 游戏</th>
+                  <th data-i18n="queue.colAccount">账号 / 类型</th>
+                  <th data-i18n="queue.colStatus">状态</th>
+                  <th data-i18n="queue.colTime">完成时间 / 错误</th>
+                </tr>
+              </thead>
+              <tbody id="queueHistoryBody"></tbody>
+            </table>
+          </div>
+        </section>
 
-          <details class="adv-config-box" id="queueEnqueueBox" style="margin-top:16px;">
-            <summary class="adv-config-summary">
-              <span data-i18n="queue.enqueueTitle">手动提交队列任务（测试/临时调度）</span>
-            </summary>
-            <div class="adv-config-body">
-              <div class="grid-3">
-                <div class="field">
-                  <label for="qSubmitGameSelect" data-i18n="queue.submitGame">目标游戏</label>
-                  <select id="qSubmitGameSelect"></select>
+        <details class="adv-config-box" id="queueEnqueueBox">
+          <summary class="adv-config-summary">
+            <span data-i18n="queue.enqueueTitle">手动提交队列任务（测试/临时调度）</span>
+          </summary>
+          <div class="adv-config-body">
+            <div class="settings-grid">
+              <div class="field">
+                <label for="qSubmitGameSelect" data-i18n="queue.submitGame">目标游戏</label>
+                <select id="qSubmitGameSelect"></select>
+              </div>
+              <div class="field">
+                <label for="qSubmitKindSelect" data-i18n="queue.submitKind">任务类型</label>
+                <select id="qSubmitKindSelect">
+                  <option value="run_tasks">多任务 / 日常 (run_tasks)</option>
+                  <option value="single_task">单任务 (single_task)</option>
+                  <option value="login_session">独占登录会话 (login_session)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="qSubmitAccountInput" data-i18n="queue.submitAccount">账号标识 (account_tag)</label>
+                <input id="qSubmitAccountInput" type="text" value="default" placeholder="default" />
+              </div>
+              <div class="field">
+                <label for="qSubmitTasksInput" data-i18n="queue.submitTasks">任务名（逗号分隔）</label>
+                <input id="qSubmitTasksInput" type="text" value="DailyTask" placeholder="DailyTask" />
+              </div>
+              <div class="field">
+                <label for="qSubmitPriorityInput" data-i18n="queue.submitPriority">优先级</label>
+                <input id="qSubmitPriorityInput" type="number" value="0" />
+              </div>
+              <div class="field">
+                <label for="qSubmitTimeoutInput" data-i18n="queue.submitTimeout">超时时间（秒）</label>
+                <input id="qSubmitTimeoutInput" type="number" min="60" max="14400" value="1800" />
+              </div>
+            </div>
+            <div class="actions-row">
+              <button id="qSubmitBtn" class="btn primary btn-sm" type="button" data-i18n="queue.submitBtn">提交入队</button>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <section class="page-section hidden" id="pageBrowser" data-page="browser">
+        <div id="browserErrorBanner" class="banner err hidden"></div>
+        <div class="browser-top-grid">
+          <section class="card preview-card browser-hero">
+            <div class="card-head">
+              <div>
+                <h2 data-i18n="browser.shotTitle">共享浏览器实时截屏</h2>
+                <span class="muted small" data-i18n="browser.shotDesc">获取当前共享浏览器的实时画面</span>
+              </div>
+              <div class="head-actions">
+                <div class="seg-group seg-compact" role="group">
+                  <button id="shotPoolTaskBtn" class="btn seg-btn is-active" type="button" data-i18n="browser.poolTask">任务浏览器</button>
+                  <button id="shotPoolLoginBtn" class="btn seg-btn" type="button" data-i18n="browser.poolLogin">登录浏览器</button>
                 </div>
-                <div class="field">
-                  <label for="qSubmitKindSelect" data-i18n="queue.submitKind">任务类型</label>
-                  <select id="qSubmitKindSelect">
-                    <option value="run_tasks">多任务 / 日常 (run_tasks)</option>
-                    <option value="single_task">单任务 (single_task)</option>
-                    <option value="login_session">独占登录会话 (login_session)</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="qSubmitAccountInput" data-i18n="queue.submitAccount">账号标识 (account_tag)</label>
-                  <input id="qSubmitAccountInput" type="text" value="default" placeholder="default" />
-                </div>
-                <div class="field">
-                  <label for="qSubmitTasksInput" data-i18n="queue.submitTasks">任务名（逗号分隔）</label>
-                  <input id="qSubmitTasksInput" type="text" value="DailyTask" placeholder="DailyTask" />
-                </div>
-                <div class="field">
-                  <label for="qSubmitPriorityInput" data-i18n="queue.submitPriority">优先级</label>
-                  <input id="qSubmitPriorityInput" type="number" value="0" />
-                </div>
-                <div class="field">
-                  <label for="qSubmitTimeoutInput" data-i18n="queue.submitTimeout">超时时间（秒）</label>
-                  <input id="qSubmitTimeoutInput" type="number" min="60" max="14400" value="1800" />
+                <button id="captureShotBtn" class="btn secondary btn-sm" type="button" data-i18n="browser.captureShot">抓取画面</button>
+                <div id="autoShotControl" class="auto-shot-control">
+                  <button id="autoShotToggleBtn" class="auto-shot-toggle" type="button" aria-pressed="false" data-i18n="browser.autoShot">自动刷新</button>
+                  <span class="auto-shot-interval">(<input id="autoShotIntervalInput" class="auto-shot-interval-input" type="number" min="1" max="3600" step="0.5" value="3" aria-label="刷新间隔（秒）" data-i18n-aria-label="browser.autoShotInterval" /><span data-i18n="browser.autoShotUnit">s</span>)</span>
                 </div>
               </div>
-              <div class="actions-row">
-                <button id="qSubmitBtn" class="btn primary btn-sm" type="button" data-i18n="queue.submitBtn">提交入队</button>
-              </div>
             </div>
-          </details>
+            <div id="browserShotBox" class="shot-preview-box" role="button" tabindex="0" aria-label="刷新截图" data-i18n-aria-label="browser.shotRefresh">
+              <span id="browserShotPlaceholder" class="muted" data-i18n="browser.shotPlaceholder">点击窗口刷新当前共享浏览器截图</span>
+              <img id="browserShotImg" class="shot-preview-img hidden" alt="Browser screenshot" />
+              <button id="shotFullscreenBtn" class="shot-fullscreen-btn" type="button" aria-label="全屏查看" title="全屏查看" data-i18n-aria-label="browser.shotFullscreen" data-i18n-title="browser.shotFullscreen">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg>
+              </button>
+            </div>
+          </section>
 
-          <div class="queue-block">
-            <div class="queue-block-head">
-              <h3 data-i18n="queue.historyTitle">最近队列历史</h3>
+          <aside class="browser-identities-col">
+            <section class="card identities-card">
+              <div class="identities-head">
+                <div>
+                  <div class="profiles-title-row">
+                    <h2 data-i18n="browser.profilesTitle">浏览器身份</h2>
+                    <span id="browserProfilesCount" class="profiles-count">0</span>
+                  </div>
+                  <span class="muted small profiles-desc" data-i18n="browser.profilesDesc">浏览器登录时保存的账号登录状态，删除后对应账号需要重新登录</span>
+                </div>
+              </div>
+              <div id="browserProfilesBody" class="profile-list"></div>
+            </section>
+          </aside>
+        </div>
+
+        <section class="card resources-section">
+          <div class="resources-head">
+            <div>
+              <h2 data-i18n="browser.resourcesTitle">运行资源</h2>
             </div>
-            <div class="table-wrap" style="margin-top:10px;">
-              <table>
-                <thead>
-                  <tr>
-                    <th data-i18n="queue.colTask">任务 ID / 游戏</th>
-                    <th data-i18n="queue.colAccount">账号 / 类型</th>
-                    <th data-i18n="queue.colStatus">状态</th>
-                    <th data-i18n="queue.colTime">完成时间 / 错误</th>
-                  </tr>
-                </thead>
-                <tbody id="queueHistoryBody"></tbody>
-              </table>
+            <div class="head-actions">
+              <button id="stopAllBrowserBtn" class="btn danger btn-sm" type="button" title="停止全部浏览器" data-i18n-title="browser.stopAll" data-i18n="browser.stopAllShort">停止全部</button>
             </div>
+          </div>
+          <div class="resource-grid-wide">
+            <div id="browserPoolsGrid" class="resource-grid-slot"></div>
+            <article class="resource-compact native-compact">
+              <div class="resource-compact-head">
+                <div class="resource-title-line">
+                  <span class="resource-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v4M12 17v4M3 12h4M17 12h4"/><circle cx="12" cy="12" r="5"/></svg>
+                  </span>
+                  <h3 data-i18n="browser.nativeTitle">直连画面传输</h3>
+                  <span id="nativeStatusIndicator" class="resource-state"><span class="resource-state-dot"></span><span id="nativeStatusText">-</span></span>
+                </div>
+                <div class="resource-head-actions">
+                  <div class="head-actions resource-actions" id="nativeControlBtns"></div>
+                </div>
+              </div>
+              <div id="nativeStatusGrid"></div>
+            </article>
+          </div>
+        </section>
+
+        <div id="shotViewerOverlay" class="shot-viewer-overlay hidden" role="dialog" aria-modal="true" aria-label="浏览器实时画面" data-i18n-aria-label="browser.shotTitle">
+          <div class="shot-viewer-panel">
+            <div class="shot-viewer-head">
+              <span id="shotViewerLabel" class="shot-viewer-title"></span>
+              <button id="shotViewerCloseBtn" class="btn secondary btn-sm" type="button" aria-label="关闭" data-i18n-aria-label="browser.shotViewerClose">关闭</button>
+            </div>
+            <img id="shotViewerImg" class="shot-viewer-img" alt="Browser screenshot" title="点击刷新截图" data-i18n-title="browser.shotRefresh" />
           </div>
         </div>
       </section>
 
-      <section class="page-section hidden" id="pageBrowser" data-page="browser">
-        <section class="card">
-          <div class="card-head">
-            <div>
-              <h2 data-i18n="browser.hubTitle">双共享无头浏览器中心（BrowserHub）</h2>
-              <span class="muted small" data-i18n="browser.hubDesc">任务池（默认 :9222）与登录池（默认 :9223）独立并行，空闲自动回收内存</span>
-            </div>
-            <div class="head-actions">
-              <button id="refreshBrowserBtn" class="btn secondary btn-sm" type="button" data-i18n="browser.refresh">刷新状态</button>
-              <button id="stopAllBrowserBtn" class="btn danger btn-sm" type="button" data-i18n="browser.stopAll">停止全部浏览器</button>
-            </div>
-          </div>
-          <div id="browserPoolsGrid" class="browser-pools-grid"></div>
-        </section>
-
-        <section class="card">
-          <div class="card-head">
-            <div>
-              <h2 data-i18n="browser.nativeTitle">原生协议流媒体中心（NativeStreamHub / cgm-webrtc）</h2>
-              <span class="muted small" data-i18n="browser.nativeDesc">低内存原生 WebRTC/H.264/Opus 侧车，支持按需拉起与空闲回收</span>
-            </div>
-            <div class="head-actions" id="nativeControlBtns"></div>
-          </div>
-          <div id="nativeStatusGrid" class="mgr-update-grid"></div>
-        </section>
-
-        <section class="card">
-          <div class="card-head">
-            <div>
-              <h2 data-i18n="browser.shotTitle">共享浏览器实时截屏</h2>
-              <span class="muted small" data-i18n="browser.shotDesc">通过 CloudGameManager CDP 抓取当前共享浏览器画面（仅管理员可见）</span>
-            </div>
-            <div class="head-actions">
-              <div class="seg-group seg-compact" role="group">
-                <button id="shotPoolTaskBtn" class="btn seg-btn is-active" type="button" data-i18n="browser.poolTask">任务池</button>
-                <button id="shotPoolLoginBtn" class="btn seg-btn" type="button" data-i18n="browser.poolLogin">登录池</button>
-              </div>
-              <button id="captureShotBtn" class="btn primary btn-sm" type="button" data-i18n="browser.captureShot">抓取画面</button>
-              <label class="inline-check">
-                <input id="autoShotCheck" type="checkbox" />
-                <span data-i18n="browser.autoShot">自动刷新 (3s)</span>
-              </label>
-            </div>
-          </div>
-          <div id="browserShotBox" class="shot-preview-box">
-            <span id="browserShotPlaceholder" class="muted" data-i18n="browser.shotPlaceholder">点击「抓取画面」查看当前共享浏览器截图</span>
-            <img id="browserShotImg" class="shot-preview-img hidden" alt="Browser screenshot" />
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="card-head">
-            <div>
-              <h2 data-i18n="browser.profilesTitle">持久化浏览器 Profile 管理</h2>
-              <span class="muted small" data-i18n="browser.profilesDesc">按 (游戏, 账号) 隔离保存的 Chromium 登录态目录，可安全清理不再使用的账号缓存</span>
-            </div>
-            <button id="refreshProfilesBtn" class="btn secondary btn-sm" type="button" data-i18n="browser.refreshProfiles">刷新列表</button>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th data-i18n="browser.colGame">游戏</th>
-                  <th data-i18n="browser.colAccount">账号标识</th>
-                  <th data-i18n="browser.colSize">占用空间</th>
-                  <th data-i18n="browser.colMtime">最后修改</th>
-                  <th data-i18n="browser.colActions">操作</th>
-                </tr>
-              </thead>
-              <tbody id="browserProfilesBody"></tbody>
-            </table>
-          </div>
-        </section>
-      </section>
-
       <section class="page-section hidden" id="pageLogs" data-page="logs">
-        <section class="card">
+        <section class="card logs-card">
           <div class="card-head">
-            <div>
-              <h2 data-i18n="logs.streamTitle">多通道实时日志查看</h2>
-              <span class="muted small" data-i18n="logs.streamDesc">查看 Manager、BrowserHub、原生侧车、任务队列及各游戏子进程实时日志（已脱敏）</span>
-            </div>
+            <h2 data-i18n="logs.streamTitle">实时日志</h2>
             <div class="head-actions">
               <label class="inline-check">
-                <input id="logsAutoRefreshCheck" type="checkbox" />
-                <span data-i18n="logs.autoRefresh">自动刷新 (3s)</span>
+                <input id="logsAutoRefreshCheck" type="checkbox" checked />
+                <span data-i18n="logs.autoRefresh">自动刷新</span>
+              </label>
+              <span class="inline-interval">(<input id="logsAutoIntervalInput" class="inline-interval-input" type="number" min="2" max="3600" step="1" value="5" aria-label="刷新间隔（秒）" data-i18n-aria-label="logs.autoRefreshInterval" /><span data-i18n="logs.autoRefreshUnit">s</span>)</span>
+              <label class="inline-check">
+                <input id="logsAutoScrollCheck" type="checkbox" checked />
+                <span data-i18n="logs.autoScroll">自动滚动</span>
               </label>
               <button id="logsRefreshBtn" class="btn secondary btn-sm" type="button" data-i18n="logs.refresh">刷新日志</button>
             </div>
@@ -615,13 +647,13 @@
             </div>
             <div class="field">
               <label for="logsLimitInput" data-i18n="logs.limitFilter">显示条数</label>
-              <input id="logsLimitInput" type="number" min="50" max="1000" value="200" />
+              <input id="logsLimitInput" type="number" min="50" max="2000" value="500" />
             </div>
           </div>
           <pre id="logsTerminalBox" class="log-box log-box-tall">暂无日志</pre>
         </section>
 
-        <section class="card">
+        <section class="card" id="logFilesCard">
           <div class="card-head">
             <div>
               <h2 data-i18n="logs.filesTitle">磁盘落盘日志文件</h2>
@@ -649,6 +681,13 @@
       </section>
 
       <section class="page-section hidden" id="pageSystem" data-page="system">
+        <div class="subnav" id="systemSubnav" role="tablist" aria-label="系统设置分组">
+          <button class="subnav-item is-active" type="button" role="tab" aria-selected="true" data-system-tab="connection" data-i18n="system.tabConnection">连接与更新</button>
+          <button class="subnav-item" type="button" role="tab" aria-selected="false" data-system-tab="manager" data-i18n="system.tabManager">CloudGameManager 设置</button>
+          <button class="subnav-item" type="button" role="tab" aria-selected="false" data-system-tab="plugin" data-i18n="system.tabPlugin">插件设置</button>
+          <button class="subnav-item" type="button" role="tab" aria-selected="false" data-system-tab="tools" data-i18n="system.tabTools">高级工具</button>
+        </div>
+        <div class="settings-panel" data-system-panel="connection">
         <section class="card">
           <div class="card-head">
             <h2 data-i18n="conn.title">CloudGameManager 连接配置</h2>
@@ -729,11 +768,14 @@
           </div>
         </div>
 
+        </div>
+
+        <div class="settings-panel hidden" data-system-panel="manager">
         <section class="card" id="mgrSettingsCard">
           <div class="card-head">
             <div>
               <h2 data-i18n="mgrSettings.title">CloudGameManager 全局系统设置</h2>
-              <span class="muted small" data-i18n="mgrSettings.desc">配置安装镜像加速、代理、共享无头浏览器、原生侧车、日志保留天数与自更新策略</span>
+              <span class="muted small" data-i18n="mgrSettings.desc">配置安装镜像加速、代理、共享浏览器、直连画面传输、日志保留天数与自更新策略</span>
             </div>
             <div class="head-actions">
               <button id="reloadMgrSettingsBtn" class="btn secondary btn-sm" type="button" data-i18n="mgrSettings.reload">重新读取</button>
@@ -764,15 +806,15 @@
           <h3 class="settings-group-title" data-i18n="mgrSettings.groupBrowser">共享浏览器与队列 / 日志策略</h3>
           <div class="settings-grid">
             <div class="field">
-              <label for="msBrowserPathInput" data-i18n="mgrSettings.browserPath">Chromium 可执行文件路径</label>
+              <label for="msBrowserPathInput" data-i18n="mgrSettings.browserPath">浏览器可执行文件路径</label>
               <input id="msBrowserPathInput" type="text" placeholder="/usr/local/bin/chromium-container" />
             </div>
             <div class="field">
-              <label for="msTaskCdpPortInput" data-i18n="mgrSettings.taskCdpPort">任务浏览器 CDP 端口</label>
+              <label for="msTaskCdpPortInput" data-i18n="mgrSettings.taskCdpPort">任务浏览器端口</label>
               <input id="msTaskCdpPortInput" type="number" min="1024" max="65535" />
             </div>
             <div class="field">
-              <label for="msLoginCdpPortInput" data-i18n="mgrSettings.loginCdpPort">登录浏览器 CDP 端口</label>
+              <label for="msLoginCdpPortInput" data-i18n="mgrSettings.loginCdpPort">登录浏览器端口</label>
               <input id="msLoginCdpPortInput" type="number" min="1024" max="65535" />
             </div>
             <div class="field">
@@ -792,11 +834,11 @@
               <input id="msLogRetentionInput" type="number" min="0" />
             </div>
             <div class="field">
-              <label for="msNativePortInput" data-i18n="mgrSettings.nativePort">原生侧车端口 (cgm-webrtc)</label>
+              <label for="msNativePortInput" data-i18n="mgrSettings.nativePort">直连画面传输端口 (cgm-webrtc)</label>
               <input id="msNativePortInput" type="number" min="1024" max="65535" />
             </div>
             <div class="field">
-              <label for="msNativeIdleInput" data-i18n="mgrSettings.nativeIdle">原生侧车空闲关闭(分钟，0=常驻)</label>
+              <label for="msNativeIdleInput" data-i18n="mgrSettings.nativeIdle">直连画面传输空闲关闭(分钟，0=常驻)</label>
               <input id="msNativeIdleInput" type="number" min="0" />
             </div>
             <div class="field">
@@ -806,7 +848,7 @@
             <div class="field">
               <label class="toggle-box">
                 <input id="msBrowserHeadlessCheck" type="checkbox" />
-                <span data-i18n="mgrSettings.headless">无头模式 (Headless)</span>
+                <span data-i18n="mgrSettings.headless">后台静默运行（不显示窗口）</span>
               </label>
             </div>
             <div class="field">
@@ -859,32 +901,37 @@
           </div>
         </section>
 
+        </div>
+
+        <div class="settings-panel hidden" data-system-panel="tools">
         <section class="card" id="gatewayProbeCard">
           <div class="card-head">
             <div>
               <h2 data-i18n="probe.title">网关转发连通性测试</h2>
-              <span class="muted small" data-i18n="probe.desc">通过 CloudGameManager 统一网关探测指定子游戏后端接口（GET）</span>
+              <span class="muted small" data-i18n="probe.desc">通过 CloudGameManager 统一网关批量探测子游戏后端接口（GET）</span>
+            </div>
+            <div class="head-actions">
+              <button id="runProbeBtn" class="btn primary" type="button" data-i18n="probe.run">开始测试</button>
             </div>
           </div>
-          <div class="probe-row">
-            <div class="field probe-game">
-              <label for="probeGameSelect" data-i18n="probe.game">目标游戏</label>
-              <select id="probeGameSelect"></select>
-            </div>
+          <div class="probe-config">
             <div class="field probe-path">
               <label for="probePathInput" data-i18n="probe.path">子服务路径</label>
               <input id="probePathInput" type="text" value="/api/health" placeholder="/api/health" />
             </div>
-            <button id="runProbeBtn" class="btn primary" type="button" data-i18n="probe.run">测试转发</button>
           </div>
-          <pre id="probeResultBox" class="log-box hidden" style="margin-top:12px;"></pre>
+          <div id="probeSummary" class="probe-summary muted hidden"></div>
+          <div id="probeResultsList" class="probe-results-list"></div>
         </section>
 
+        </div>
+
+        <div class="settings-panel hidden" data-system-panel="plugin">
         <section class="card">
           <div class="card-head">
             <div class="settings-title-row">
               <h2 data-i18n="settings.title">插件设置</h2>
-              <span class="help-tip" tabindex="0" role="note">?<span class="help-tip-bubble" role="tooltip" data-i18n="settings.desc">修改插件配置，部分配置保存后需重载插件生效</span></span>
+              <span class="help-tip" tabindex="0" role="note">?<span class="help-tip-bubble" role="tooltip" data-i18n="settings.desc">修改插件配置（触发词修改后即时生效）</span></span>
             </div>
           </div>
 
@@ -893,7 +940,7 @@
             <div class="field">
               <div class="field-label-row">
                 <label for="setCgTrigger" data-i18n="settings.cgTrigger">全局队列指令触发词</label>
-                <span class="help-tip" tabindex="0" role="note">?<span class="help-tip-bubble" role="tooltip" data-i18n="settings.cgTriggerHint">修改后需重载插件生效</span></span>
+                <span class="help-tip" tabindex="0" role="note">?<span class="help-tip-bubble" role="tooltip" data-i18n="settings.cgTriggerHint">修改后即时生效</span></span>
               </div>
               <input id="setCgTrigger" type="text" placeholder="cg" />
             </div>
@@ -951,6 +998,7 @@
             <span id="settingsMsg" class="muted inline-msg"></span>
           </div>
         </section>
+        </div>
       </section>
     </main>
   </div>

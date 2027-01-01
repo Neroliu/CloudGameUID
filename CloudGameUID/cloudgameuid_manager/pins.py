@@ -11,7 +11,7 @@ import secrets
 import threading
 from typing import Any
 
-PIN_REGEX = re.compile(r"^\d{4}$")
+PIN_REGEX = re.compile(r"^(?:\d{4}|\d{6})$")
 _PBKDF2_ITERATIONS = 120_000
 _SALT_BYTES = 16
 
@@ -25,9 +25,10 @@ def is_valid_pin_format(pin: str) -> bool:
 
 
 class CGMUserPinStore:
-    """Thread-safe atomic JSON store for per-user salted PBKDF2-HMAC-SHA256 4-digit web PIN hashes.
+    """Thread-safe atomic JSON store for per-user salted PBKDF2-HMAC-SHA256 web PIN hashes.
 
-    Plaintext PINs are never stored or logged.
+    PIN 支持 4 位或 6 位纯数字；明文 PIN 永不落盘或进日志。
+    错误计数按单次登录链接计（由 Web 控制器维护），本存储只负责密码哈希。
     """
 
     def __init__(self, path: Path) -> None:
@@ -57,6 +58,8 @@ class CGMUserPinStore:
             return self._empty_payload()
         if not isinstance(payload, dict) or not isinstance(payload.get("users"), dict):
             return self._empty_payload()
+        # 旧版本会写入用户级失败计数 failures，现已改为按链接计数，读取时忽略并丢弃
+        payload.pop("failures", None)
         self._cache = deepcopy(payload)
         self._cache_mtime_ns = mtime_ns
         return payload
@@ -93,7 +96,7 @@ class CGMUserPinStore:
             raise ValueError("user_id 不能为空")
         clean_pin = str(pin or "").strip()
         if not is_valid_pin_format(clean_pin):
-            raise ValueError("安全密码必须为 4 位纯数字（例如 1234）")
+            raise ValueError("安全密码必须为 4 位或 6 位纯数字（例如 1234 或 123456）")
         salt_hex = secrets.token_bytes(_SALT_BYTES).hex()
         digest_hex = self._derive(clean_pin, salt_hex, _PBKDF2_ITERATIONS)
         with self._lock:
@@ -108,6 +111,7 @@ class CGMUserPinStore:
             self._write_raw(payload)
 
     def verify_pin(self, user_id: str, pin: str) -> bool:
+        """Verify a PIN against the stored hash; failure counting is per-link and lives in the web controller."""
         uid = str(user_id or "").strip()
         clean_pin = str(pin or "").strip()
         if not uid or not is_valid_pin_format(clean_pin):
@@ -117,9 +121,9 @@ class CGMUserPinStore:
             entry = payload["users"].get(uid)
             if not isinstance(entry, dict):
                 return False
-            salt_hex = str(entry.get("salt") or "")
-            expected_hex = str(entry.get("hash") or "")
             try:
+                salt_hex = str(entry.get("salt") or "")
+                expected_hex = str(entry.get("hash") or "")
                 iterations = max(10_000, int(entry.get("iterations") or _PBKDF2_ITERATIONS))
                 if not salt_hex or not expected_hex:
                     return False

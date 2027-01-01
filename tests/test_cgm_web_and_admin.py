@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import typing
 from typing import Any
 import unittest
 from urllib.parse import urlparse
 
-from support import ROOT, load_modules, stub_module
+from support import ROOT, build_node_dom_harness, load_modules, run_node_script, stub_module
 
 
 class _FakeTimeoutError(Exception):
@@ -377,8 +378,8 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sess.claim_id, "")
                 self.assertIn("1***1", html_p1)
                 self.assertIn('"pin_is_set": true', html_p1)
-                # Editable auto-daily toggle removed; replaced with read-only status + QQ command hint
-                self.assertNotIn("autoDailyToggle", html_p1)
+                # Editable auto-daily toggle is available on the config page
+                self.assertIn("autoDailyToggle", html_p1)
                 self.assertIn("autoDailyStatusBadge", html_p1)
                 self.assertIn("autoDailyCmdHint", html_p1)
                 self.assertIn("开启自动每日", html_p1)
@@ -487,7 +488,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(st_cross, 404)
 
             # Save own config cleanly: enforces locked field, strips hidden scheduler keys,
-            # and IGNORES/PRESERVES `auto_daily` (does NOT enable auto_daily or call auto_daily_sync!)
+            # and applies explicit `auto_daily` changes from the web panel.
             st_save, saved_body = await ctrl.save_account_config(
                 sess.token,
                 {
@@ -503,25 +504,29 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 cookie_val=cfg_claim,
             )
             self.assertEqual(st_save, 200)
-            self.assertFalse(saved_body["account"]["auto_daily"])
+            self.assertTrue(saved_body["account"]["auto_daily"])
+            self.assertGreater(saved_body["account"]["auto_daily_order"], 0)
             self.assertTrue(saved_body["account"]["task_configs"]["DailyTask"]["Exit After Task"])
             self.assertFalse(saved_body["account"]["task_configs"]["DailyTask"]["Use Stamina"])
             self.assertNotIn("scheduled_tasks", saved_body["account"]["task_configs"]["DailyTask"])
-            self.assertEqual(sync_events, [])
+            self.assertEqual(
+                sync_events,
+                [("okww", "10001", "okww_10001_1", True, None)],
+            )
 
             # Verify disk persistence survives a brand-new CGMBindingStore reload
             reloaded_bindings = self.bindings_mod.CGMBindingStore(Path(tmp) / "b.json")
             reloaded_acc = reloaded_bindings.resolve_account("okww", "10001", "okww_10001_1")
             assert reloaded_acc is not None
-            self.assertFalse(reloaded_acc.auto_daily)
+            self.assertTrue(reloaded_acc.auto_daily)
+            self.assertGreater(reloaded_acc.auto_daily_order, 0)
             self.assertEqual(reloaded_acc.tasks, ["DailyTask"])
             self.assertFalse(reloaded_acc.task_configs["DailyTask"]["Use Stamina"])
             self.assertTrue(reloaded_acc.task_configs["DailyTask"]["Exit After Task"])
             self.assertNotIn("scheduled_tasks", reloaded_acc.task_configs["DailyTask"])
             self.assertEqual(reloaded_acc.extra_options.get("workflow_name"), "daily_flow")
 
-            # Conversely, when auto_daily is enabled via CloudGameUID chat command (`set_auto_daily`),
-            # saving web personal config with `auto_daily: False` MUST preserve auto_daily=True & order!
+            # The web panel can also turn auto_daily off explicitly.
             bindings.set_auto_daily("okww", "10001", "okww_10001_1", enabled=True)
             before_acc = bindings.resolve_account("okww", "10001", "okww_10001_1")
             assert before_acc is not None
@@ -540,10 +545,35 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 cookie_val=cfg_claim,
             )
             self.assertEqual(st_preserve, 200)
-            self.assertTrue(preserve_body["account"]["auto_daily"])
-            self.assertEqual(preserve_body["account"]["auto_daily_order"], orig_order)
+            self.assertFalse(preserve_body["account"]["auto_daily"])
+            self.assertEqual(preserve_body["account"]["auto_daily_order"], 0)
             self.assertEqual(preserve_body["account"]["tasks"], ["DailyTask", "FarmEchoTask"])
-            self.assertEqual(sync_events, [])
+            self.assertEqual(len(sync_events), 2)
+            self.assertEqual(
+                sync_events[1],
+                ("okww", "10001", "okww_10001_1", False, None),
+            )
+
+            # Omitting auto_daily (older clients / chat-command enabled account) preserves it.
+            bindings.set_auto_daily("okww", "10001", "okww_10001_1", enabled=True)
+            before_acc = bindings.resolve_account("okww", "10001", "okww_10001_1")
+            assert before_acc is not None
+            orig_order = before_acc.auto_daily_order
+            self.assertTrue(before_acc.auto_daily)
+            self.assertGreater(orig_order, 0)
+            st_keep, keep_body = await ctrl.save_account_config(
+                sess.token,
+                {
+                    "game_id": "okww",
+                    "account_tag": "okww_10001_1",
+                    "tasks": ["DailyTask"],
+                },
+                cookie_val=cfg_claim,
+            )
+            self.assertEqual(st_keep, 200)
+            self.assertTrue(keep_body["account"]["auto_daily"])
+            self.assertEqual(keep_body["account"]["auto_daily_order"], orig_order)
+            self.assertEqual(len(sync_events), 2)
 
             # HTTPS cookie detection helper
             class _Req:
@@ -2475,9 +2505,6 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("当前无畅玩卡且可用游戏时长为 0，启动任务将自动停止，请先补充时长。", tpl)
 
     async def test_schema_i18n_object_options_routine_items_and_zero_object_object_rendering(self) -> None:
-        import asyncio
-        import shutil
-
         normalize = self.user_web_mod.normalize_game_schema
         filter_cached = self.user_web_mod._filter_cached_schema
 
@@ -2726,7 +2753,7 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
                 bindings=bindings,
                 schedules=schedules,
                 schema_cache=cache,
-                client_factory=lambda: None,  # type: ignore[arg-type, return-value]
+                client_factory=lambda: None,
                 pin_store=pin_store,
             )
             sess = cfg_store.create(user_id="30001", initial_game_id="oknte")
@@ -2789,48 +2816,12 @@ class CGMWebAndAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("暂未添加目标，请从下方选择添加；可重复添加同一目标", tpl_text)
         self.assertIn("+ 添加目标", tpl_text)
 
-        if shutil.which("node"):
-            m = re.search(r"<script>(.*?)</script>", tpl_text, re.S)
-            assert m is not None
-            script_src = m.group(1).replace("__BOOTSTRAP_JSON__", "{}")
-            harness = r"""
-const vm = require('vm');
-class Elem {
-  constructor(tag) {
-    this.tagName = tag.toUpperCase();
-    this.children = [];
-    this.style = {};
-    this.className = '';
-    this._textContent = '';
-    this.value = '';
-    this.checked = false;
-    this.disabled = false;
-    this.type = '';
-    this.classList = {
-      _set: new Set(),
-      add(c) { this._set.add(c); },
-      remove(c) { this._set.delete(c); },
-      toggle(c, f) { if (f === undefined) { this._set.has(c) ? this._set.delete(c) : this._set.add(c); } else if (f) this._set.add(c); else this._set.delete(c); },
-    };
-  }
-  get textContent() { return this._textContent; }
-  set textContent(v) { this._textContent = String(v ?? ''); this.children = []; }
-  appendChild(c) { this.children.push(c); return c; }
-  addEventListener() {}
-  focus() {}
-  get options() { return this.children.filter((c) => c.tagName === 'OPTION'); }
-  get selectedIndex() { return this.options.findIndex((o) => o.value === this.value); }
-}
-const elemsById = new Map();
-const document = {
-  createElement: (tag) => new Elem(tag),
-  createTextNode: (txt) => ({ nodeType: 3, textContent: String(txt) }),
-  getElementById: (id) => {
-    if (!elemsById.has(id)) elemsById.set(id, new Elem('div'));
-    return elemsById.get(id);
-  },
-  querySelectorAll: () => [],
-};
+        if not shutil.which("node"):
+            self.skipTest("需要 Node.js 才能运行模板/控制台 DOM 行为测试")
+        m = re.search(r"<script>(.*?)</script>", tpl_text, re.S)
+        assert m is not None
+        script_src = m.group(1).replace("__BOOTSTRAP_JSON__", "{}")
+        harness = r"""
 const ctx = {
   document,
   window: {},
@@ -2857,20 +2848,6 @@ const ctx = {
 };
 vm.createContext(ctx);
 vm.runInContext(SCRIPT_SRC, ctx);
-
-function collectAllText(node, out = []) {
-  if (!node) return out;
-  if (node.textContent) out.push(String(node.textContent));
-  if (node.value !== undefined && node.value !== '') out.push(String(node.value));
-  if (Array.isArray(node.children)) node.children.forEach((c) => collectAllText(c, out));
-  return out;
-}
-function findAll(node, pred, out = []) {
-  if (!node) return out;
-  if (pred(node)) out.push(node);
-  if (Array.isArray(node.children)) node.children.forEach((c) => findAll(c, pred, out));
-  return out;
-}
 
 // A) routine_items interactive checklist + exclusive_group + save round-trip
 const routineField = {
@@ -2981,26 +2958,17 @@ if (!dupAfterAddTexts.includes('1.') || !dupAfterAddTexts.includes('2.') || !dup
     !dupAfterAddTexts.includes('墨菲克斯') || !dupAfterAddTexts.includes('讨债人')) {
   throw new Error('Missing numbered rows or Chinese labels in allow_duplication queue: ' + dupAfterAddTexts);
 }
-// Move 3rd item (Eternal Memory) up -> ['Good Boy Stamp', 'Eternal Memory', 'Good Boy Stamp']
-const upBtns = findAll(dupRow, (n) => n.tagName === 'BUTTON' && n.textContent === '↑');
-if (upBtns.length !== 3 || !upBtns[0].disabled || upBtns[2].disabled) throw new Error('Bad ↑ button state');
-upBtns[2].onclick();
-dupSaved = ctx.getFieldValue('AnomalyPilgrimage', dupField);
-if (JSON.stringify(dupSaved) !== JSON.stringify(['Good Boy Stamp', 'Eternal Memory', 'Good Boy Stamp'])) {
-  throw new Error('Move up failed: ' + JSON.stringify(dupSaved));
+// Drag-based queue rows carry drag handles (no ↑ / ↓ arrow buttons)
+const dupHandles = findAll(dupRow, (n) => typeof n.className === 'string' && n.className.includes('drag-handle'));
+if (dupHandles.length !== 3) throw new Error('Missing drag handles in allow_duplication queue: ' + dupHandles.length);
+if (findAll(dupRow, (n) => n.tagName === 'BUTTON' && (n.textContent === '↑' || n.textContent === '↓')).length !== 0) {
+  throw new Error('allow_duplication queue should use drag handles instead of arrow buttons');
 }
-// Move 1st item down -> ['Eternal Memory', 'Good Boy Stamp', 'Good Boy Stamp']
-const dnBtns = findAll(dupRow, (n) => n.tagName === 'BUTTON' && n.textContent === '↓');
-dnBtns[0].onclick();
-dupSaved = ctx.getFieldValue('AnomalyPilgrimage', dupField);
-if (JSON.stringify(dupSaved) !== JSON.stringify(['Eternal Memory', 'Good Boy Stamp', 'Good Boy Stamp'])) {
-  throw new Error('Move down failed: ' + JSON.stringify(dupSaved));
-}
-// Remove 2nd item -> ['Eternal Memory', 'Good Boy Stamp']
+// Remove 2nd item -> ['Good Boy Stamp', 'Eternal Memory']
 const rmBtns = findAll(dupRow, (n) => n.tagName === 'BUTTON' && n.textContent === '×');
 rmBtns[1].onclick();
 dupSaved = ctx.getFieldValue('AnomalyPilgrimage', dupField);
-if (JSON.stringify(dupSaved) !== JSON.stringify(['Eternal Memory', 'Good Boy Stamp'])) {
+if (JSON.stringify(dupSaved) !== JSON.stringify(['Good Boy Stamp', 'Eternal Memory'])) {
   throw new Error('Remove failed: ' + JSON.stringify(dupSaved));
 }
 
@@ -3017,19 +2985,12 @@ if (nestedTexts.includes('[object Object]') || !nestedTexts.includes('"摩拉"')
 }
 console.log('NODE_DOM_CHECK_OK');
 """
-            node_code = f"const SCRIPT_SRC = {json.dumps(script_src)};\n" + harness
-            proc = await asyncio.create_subprocess_exec(
-                "node",
-                "-e",
-                node_code,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout_bytes, stderr_bytes = await proc.communicate()
-            stdout_text = stdout_bytes.decode("utf-8", errors="replace")
-            stderr_text = stderr_bytes.decode("utf-8", errors="replace")
-            self.assertEqual(proc.returncode, 0, f"Node check failed:\n{stdout_text}\n{stderr_text}")
-            self.assertIn("NODE_DOM_CHECK_OK", stdout_text)
+        node_code = build_node_dom_harness(
+            f"const SCRIPT_SRC = {json.dumps(script_src)};\n"
+        ) + harness
+        returncode, stdout_text, stderr_text = await run_node_script(node_code)
+        self.assertEqual(returncode, 0, f"Node check failed:\n{stdout_text}\n{stderr_text}")
+        self.assertIn("NODE_DOM_CHECK_OK", stdout_text)
 
     async def test_admin_transport_mode_routes_sidecar_feedback_and_ui_rendering(self) -> None:
         import asyncio
@@ -3607,9 +3568,6 @@ vm.runInContext(APP_JS, ctx);
             self.assertIn("ADMIN_TRANSPORT_NODE_OK", stdout_text)
 
     async def test_oknte_anomaly_sub_configs_and_routine_jump_ui(self) -> None:
-        import asyncio
-        import shutil
-
         normalize = self.user_web_mod.normalize_game_schema
         filter_cached = self.user_web_mod._filter_cached_schema
 
@@ -3768,72 +3726,25 @@ vm.runInContext(APP_JS, ctx);
         )
         self.assertEqual(anom_fields["循环模式"]["sub_configs"], {"自定义循环": ["循环序列"]})
 
-        if shutil.which("node"):
-            tpl_html = (
-                ROOT / "CloudGameUID" / "cloudgameuid_manager" / "templates" / "user_task_config.html"
-            ).read_text(encoding="utf-8")
-            script_match = re.search(r"<script>([\s\S]*?)</script>", tpl_html)
-            assert script_match is not None
-            script_src = script_match.group(1)
-            boot_json = json.dumps(
-                {
-                    "api_base": "/api/cloudgameuid/u/api/config/testtok",
-                    "expires_at_ms": 4102444800000,
-                    "pin_verified": True,
-                    "pin_is_set": True,
-                    "claim_conflict": False,
-                }
-            )
-            script_src = script_src.replace("__BOOTSTRAP_JSON__", boot_json)
-            harness = r"""
-const vm = require('vm');
-class Elem {
-  constructor(tag) {
-    this.tagName = tag.toUpperCase();
-    this.children = [];
-    this.style = {};
-    this.dataset = {};
-    this._textContent = '';
-    this.value = '';
-    this.checked = false;
-    this.disabled = false;
-    this.placeholder = '';
-    this.title = '';
-    this.selectedIndex = 0;
-    this._classes = new Set();
-    this.classList = {
-      add: (...cs) => cs.forEach((c) => this._classes.add(c)),
-      remove: (...cs) => cs.forEach((c) => this._classes.delete(c)),
-      toggle: (c, f) => {
-        if (f === undefined) {
-          if (this._classes.has(c)) this._classes.delete(c); else this._classes.add(c);
-        } else if (f) this._classes.add(c); else this._classes.delete(c);
-      },
-      contains: (c) => this._classes.has(c),
-    };
-  }
-  get options() { return this.children.filter((c) => c.tagName === 'OPTION'); }
-  get className() { return Array.from(this._classes).join(' '); }
-  set className(v) { this._classes = new Set(String(v || '').split(/\s+/).filter(Boolean)); }
-  get textContent() { return this._textContent; }
-  set textContent(v) { this._textContent = String(v ?? ''); this.children = []; }
-  appendChild(c) { this.children.push(c); return c; }
-  addEventListener() {}
-  focus() {}
-  blur() {}
-  scrollIntoView() { this._scrolled = true; }
-}
-const elemsById = new Map();
-const document = {
-  activeElement: null,
-  createElement: (tag) => new Elem(tag),
-  createTextNode: (t) => ({ tagName: '#TEXT', textContent: String(t) }),
-  getElementById: (id) => {
-    if (!elemsById.has(id)) elemsById.set(id, new Elem('div'));
-    return elemsById.get(id);
-  },
-  querySelectorAll: () => [],
-};
+        if not shutil.which("node"):
+            self.skipTest("需要 Node.js 才能运行模板/控制台 DOM 行为测试")
+        tpl_html = (
+            ROOT / "CloudGameUID" / "cloudgameuid_manager" / "templates" / "user_task_config.html"
+        ).read_text(encoding="utf-8")
+        script_match = re.search(r"<script>([\s\S]*?)</script>", tpl_html)
+        assert script_match is not None
+        script_src = script_match.group(1)
+        boot_json = json.dumps(
+            {
+                "api_base": "/api/cloudgameuid/u/api/config/testtok",
+                "expires_at_ms": 4102444800000,
+                "pin_verified": True,
+                "pin_is_set": True,
+                "claim_conflict": False,
+            }
+        )
+        script_src = script_src.replace("__BOOTSTRAP_JSON__", boot_json)
+        harness = r"""
 let putCalls = [];
 const fetch = async (url, opts) => {
   if (url.endsWith('/state')) {
@@ -3914,32 +3825,23 @@ const ctx = {
 vm.createContext(ctx);
 vm.runInContext(SCRIPT_SRC, ctx);
 
-function findNodes(root, pred, out = []) {
-  if (!root || typeof root !== 'object') return out;
-  if (pred(root)) out.push(root);
-  if (Array.isArray(root.children)) {
-    for (const c of root.children) findNodes(c, pred, out);
-  }
-  return out;
-}
-
 (async () => {
   for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
 
-  // 1) Expand DailyRoutineTask and click "配置目标 ↗" on daily_anomaly -> expands AnomalyTask
+  // 1) DailyRoutineTask 已启用且带嵌套日常子项；点嵌套任务本身 -> 向下展开 AnomalyTask 的配置项
   const taskList = document.getElementById('taskList');
   const drCard = taskList.children.find((c) => c.dataset.taskId === 'DailyRoutineTask');
-  const drCfgBtn = findNodes(drCard, (n) => n.tagName === 'BUTTON' && n.textContent.includes('配置项'))[0];
-  drCfgBtn.onclick();
+  if (findAll(drCard, (n) => n.tagName === 'BUTTON' && n.textContent === '配置目标 ↗').length !== 0) {
+    throw new Error('配置目标 button should be removed');
+  }
+  const routineRow = findAll(drCard, (n) => n.dataset && n.dataset.routineId === 'daily_anomaly')[0];
+  if (!routineRow) throw new Error('Missing clickable routine row for daily_anomaly');
+  routineRow.onclick(); // daily_anomaly -> expand AnomalyTask inline
 
-  const drCardOpen = taskList.children.find((c) => c.dataset.taskId === 'DailyRoutineTask');
-  const jumpBtns = findNodes(drCardOpen, (n) => n.tagName === 'BUTTON' && n.textContent === '配置目标 ↗');
-  if (jumpBtns.length !== 3) throw new Error('Expected 3 routine jump buttons, got ' + jumpBtns.length);
-  jumpBtns[0].onclick(); // daily_anomaly -> AnomalyTask
-
-  // 2) Verify AnomalyTask initial sub_configs visibility
-  const anomCard = taskList.children.find((c) => c.dataset.taskId === 'AnomalyTask');
-  const rowByKey = (card, k) => findNodes(card, (n) => n.dataset && n.dataset.fieldKey === k)[0];
+  // 2) Verify AnomalyTask initial sub_configs visibility (inline panel below nested task row)
+  const anomCard = findAll(taskList, (n) => n.classList && n.classList.contains('nested-config-panel'))[0];
+  if (!anomCard) throw new Error('Nested config panel not expanded');
+  const rowByKey = (card, k) => findAll(card, (n) => n.dataset && n.dataset.fieldKey === k)[0];
   if (!rowByKey(anomCard, '具体奖励目标') || rowByKey(anomCard, '具体奖励目标').classList.contains('hidden')) {
     throw new Error('具体奖励目标 should be visible initially');
   }
@@ -3951,7 +3853,7 @@ function findNodes(root, pred, out = []) {
   }
 
   // 3) Switch 任务类型 -> 异能升级材料
-  const typeSel = findNodes(rowByKey(anomCard, '任务类型'), (n) => n.tagName === 'SELECT')[0];
+  const typeSel = findAll(rowByKey(anomCard, '任务类型'), (n) => n.tagName === 'SELECT')[0];
   typeSel.value = JSON.stringify('异能升级材料');
   typeSel.onchange();
   if (!rowByKey(anomCard, '具体奖励目标').classList.contains('hidden')) {
@@ -3962,7 +3864,7 @@ function findNodes(root, pred, out = []) {
   }
 
   // 4) Switch 循环模式 -> 自定义循环
-  const cycleSel = findNodes(rowByKey(anomCard, '循环模式'), (n) => n.tagName === 'SELECT')[0];
+  const cycleSel = findAll(rowByKey(anomCard, '循环模式'), (n) => n.tagName === 'SELECT')[0];
   cycleSel.value = JSON.stringify('自定义循环');
   cycleSel.onchange();
   if (rowByKey(anomCard, '循环序列').classList.contains('hidden')) {
@@ -3971,9 +3873,9 @@ function findNodes(root, pred, out = []) {
 
   // 5) Enable anomaly_pilgrimage in Routine Items with empty AnomalyPilgrimage targets -> save guard triggers
   const drCardNow = taskList.children.find((c) => c.dataset.taskId === 'DailyRoutineTask');
-  const routineCbs = findNodes(drCardNow, (n) => n.tagName === 'INPUT' && n.type === 'checkbox');
-  // First checkbox is DailyRoutineTask head checkbox; next 3 are routine items [daily_anomaly, daily_anomaly_hunter, anomaly_pilgrimage]
-  const pilgCb = routineCbs[3];
+  const pilgRow = findAll(drCardNow, (n) => n.dataset && n.dataset.routineId === 'anomaly_pilgrimage')[0];
+  if (!pilgRow) throw new Error('Missing routine row for anomaly_pilgrimage');
+  const pilgCb = findAll(pilgRow, (n) => n.tagName === 'INPUT' && n.type === 'checkbox')[0];
   pilgCb.checked = true;
   pilgCb.onchange();
   await document.getElementById('saveBtn').onclick();
@@ -3984,8 +3886,8 @@ function findNodes(root, pred, out = []) {
   }
 
   // 6) Add a target in AnomalyPilgrimage -> save succeeds
-  const pilgCard = taskList.children.find((c) => c.dataset.taskId === 'AnomalyPilgrimage');
-  const addTargetBtn = findNodes(pilgCard, (n) => n.tagName === 'BUTTON' && n.textContent === '+ 添加目标')[0];
+  const pilgCard = findAll(taskList, (n) => n.classList && n.classList.contains('nested-config-panel'))[0];
+  const addTargetBtn = findAll(pilgCard, (n) => n.tagName === 'BUTTON' && n.textContent === '+ 添加目标')[0];
   addTargetBtn.onclick();
   await document.getElementById('saveBtn').onclick();
   if (putCalls.length !== 1) throw new Error('Expected save to succeed after adding target, got ' + putCalls.length);
@@ -3996,23 +3898,15 @@ function findNodes(root, pred, out = []) {
   process.exit(1);
 });
 """
-            node_code = (
-                f"const SCHEMA = {json.dumps(filtered, ensure_ascii=False)};\n"
-                f"const SCRIPT_SRC = {json.dumps(script_src)};\n"
-                + harness
-            )
-            proc = await asyncio.create_subprocess_exec(
-                "node",
-                "-e",
-                node_code,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout_bytes, stderr_bytes = await proc.communicate()
-            stdout_text = stdout_bytes.decode("utf-8", errors="replace")
-            stderr_text = stderr_bytes.decode("utf-8", errors="replace")
-            self.assertEqual(proc.returncode, 0, f"Node oknte anomaly UI check failed:\n{stdout_text}\n{stderr_text}")
-            self.assertIn("OKNTE_ANOMALY_UI_NODE_OK", stdout_text)
+        node_code = build_node_dom_harness(
+            f"const SCHEMA = {json.dumps(filtered, ensure_ascii=False)};\n"
+            f"const SCRIPT_SRC = {json.dumps(script_src)};\n"
+        ) + harness
+        returncode, stdout_text, stderr_text = await run_node_script(node_code)
+        self.assertEqual(
+            returncode, 0, f"Node oknte anomaly UI check failed:\n{stdout_text}\n{stderr_text}"
+        )
+        self.assertIn("OKNTE_ANOMALY_UI_NODE_OK", stdout_text)
 
     async def test_admin_first_entry_auto_update_check_and_banner_reminder(self) -> None:
         import asyncio
@@ -4237,7 +4131,6 @@ function runScenario({ failCheck }) {
 
     async def test_okww_farm_echo_sub_configs_with_initial_visible_false(self) -> None:
         """okww FarmEchoTask child fields with server-side visible=False must show when parent sub_configs activates."""
-        import asyncio
         import re
         import shutil
 
@@ -4366,67 +4259,23 @@ function runScenario({ failCheck }) {
 
         template_path = ROOT / "CloudGameUID" / "cloudgameuid_manager" / "templates" / "user_task_config.html"
         html_text = template_path.read_text(encoding="utf-8")
-        m = re.search(r"<script>\s*(.*)\s*</script>", html_text, re.DOTALL)
+        m = re.search(r"<script>(.*?)</script>", html_text, re.S)
         self.assertIsNotNone(m)
         script_src = m.group(1).replace(
             "__BOOTSTRAP_JSON__",
             json.dumps({
-                "api_base": "/api",
-                "token": "tok",
-                "user_id": "u1",
-                "require_pin": False,
+                "api_base": "/api/cloudgameuid/u/api/config/testtok",
+                "expires_at_ms": 4102444800000,
                 "pin_verified": True,
-                "expires_at": 4102444800,
+                "pin_is_set": True,
+                "claim_conflict": False,
+                "masked_qq": "1***1",
             }),
         )
 
-        if shutil.which("node"):
-            harness = r"""
-const vm = require('vm');
-class Elem {
-  constructor(tag) {
-    this.tagName = tag.toUpperCase();
-    this.children = [];
-    this.style = {};
-    this.dataset = {};
-    this.classList = new Set();
-    this.classList.add = (...cs) => cs.forEach((c) => Set.prototype.add.call(this.classList, c));
-    this.classList.remove = (...cs) => cs.forEach((c) => Set.prototype.delete.call(this.classList, c));
-    this.classList.toggle = (c, f) => {
-      if (f === undefined) {
-        if (this.classList.has(c)) this.classList.delete(c); else this.classList.add(c);
-      } else if (f) this.classList.add(c); else this.classList.delete(c);
-    };
-    this.classList.contains = (c) => this.classList.has(c);
-    this._textContent = '';
-    this.value = '';
-    this.checked = false;
-    this.disabled = false;
-  }
-  get textContent() { return this._textContent; }
-  set textContent(v) { this._textContent = String(v ?? ''); this.children = []; }
-  appendChild(c) { this.children.push(c); return c; }
-  addEventListener() {}
-  setAttribute(k, v) { this[k] = v; }
-  scrollIntoView() {}
-  focus() {}
-}
-function findNodes(root, pred, out = []) {
-  if (!root) return out;
-  if (pred(root)) out.push(root);
-  for (const c of (root.children || [])) findNodes(c, pred, out);
-  return out;
-}
-const elemsById = new Map();
-const document = {
-  getElementById(id) {
-    if (!elemsById.has(id)) elemsById.set(id, new Elem('div'));
-    return elemsById.get(id);
-  },
-  createElement(tag) { return new Elem(tag); },
-  createTextNode(t) { return { tagName: '#TEXT', textContent: String(t) }; },
-  querySelectorAll() { return []; },
-};
+        if not shutil.which("node"):
+            return
+        harness = r"""
 const stateResp = {
   ok: true,
   selected_game_id: 'okww',
@@ -4437,7 +4286,7 @@ const stateResp = {
     auto_daily_enabled: true,
     auto_daily_time: '04:30',
     task_timeout_minutes: 90,
-    default_tasks: ['DailyTask'],
+    default_tasks: ['FarmEchoTask'],
     active_alias: '账号1',
     accounts: [{
       alias: '账号1',
@@ -4446,31 +4295,62 @@ const stateResp = {
       auto_daily: false,
       tasks: ['FarmEchoTask'],
       task_configs: {},
+      regular_tasks: ['FarmEchoTask'],
+      regular_task_configs: {},
       extra_options: {},
     }],
   }],
 };
 const fetch = async (url) => {
-  if (url.endsWith('/state')) return { status: 200, ok: true, json: async () => stateResp };
-  if (url.includes('/schema')) return { status: 200, ok: true, json: async () => ({ ok: true, schema: SCHEMA }) };
-  return { status: 200, ok: true, json: async () => ({ ok: true }) };
+  if (url.endsWith('/state')) return { status: 200, json: async () => stateResp };
+  if (url.includes('/schema')) return { status: 200, json: async () => ({ ok: true, schema: SCHEMA }) };
+  return { status: 200, json: async () => ({ ok: true }) };
 };
-const sandbox = {
-  window: { __USER_CONFIG_BOOT__: { api_base: '/api', token: 'tok', user_id: 'u1' }, addEventListener() {} },
-  document, fetch, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {}, encodeURIComponent, console, JSON, Map, Set, Array, Object, String, Number, Boolean, Error,
+const ctx = {
+  document,
+  window: { addEventListener() {} },
+  fetch,
+  console,
+  setInterval: () => 0,
+  clearInterval: () => {},
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  confirm: () => true,
+  JSON,
+  Array,
+  Object,
+  String,
+  Number,
+  Boolean,
+  Set,
+  Map,
+  Math,
+  Date,
+  Promise,
+  encodeURIComponent,
+  parseInt,
+  parseFloat,
 };
-vm.createContext(sandbox);
-vm.runInContext(SCRIPT_SRC, sandbox);
+vm.createContext(ctx);
+vm.runInContext(SCRIPT_SRC, ctx);
 
 (async () => {
-  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
-  const taskList = document.getElementById('taskList');
-  const card = taskList.children.find((c) => c.dataset.taskId === 'FarmEchoTask');
-  const cfgBtn = findNodes(card, (n) => n.tagName === 'BUTTON' && n.textContent.includes('配置项'))[0];
-  cfgBtn.onclick();
+  for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+  const tabs = document.getElementById('taskCategories');
+  const regularTab = findAll(tabs, (n) => n.tagName === 'BUTTON' && n.dataset && n.dataset.tab === 'regular')[0];
+  if (!regularTab) throw new Error('Missing regular task tab');
+  regularTab.onclick();
+  for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r));
 
-  const openCard = taskList.children.find((c) => c.dataset.taskId === 'FarmEchoTask');
-  const rowByKey = (k) => findNodes(openCard, (n) => n.dataset && n.dataset.fieldKey === k)[0];
+  const taskList = document.getElementById('taskList');
+  let card = taskList.children.find((c) => c.dataset.taskId === 'FarmEchoTask');
+  if (!card) throw new Error('Missing FarmEchoTask card');
+  const head = findAll(card, (n) => n.classList && n.classList.contains('task-head'))[0];
+  if (!head) throw new Error('Missing FarmEchoTask task head');
+  head.onclick();
+  for (let i = 0; i < 2; i++) await new Promise((r) => setImmediate(r));
+  card = taskList.children.find((c) => c.dataset.taskId === 'FarmEchoTask');
+  const rowByKey = (k) => findAll(card, (n) => n.dataset && n.dataset.fieldKey === k)[0];
   const isHidden = (k) => {
     const r = rowByKey(k);
     if (!r) throw new Error('Missing field row: ' + k);
@@ -4482,7 +4362,7 @@ vm.runInContext(SCRIPT_SRC, sandbox);
     if (!isHidden(k)) throw new Error('Expected initially hidden: ' + k);
   }
 
-  const tpSel = findNodes(rowByKey('Teleport to Boss'), (n) => n.tagName === 'SELECT')[0];
+  const tpSel = findAll(rowByKey('Teleport to Boss'), (n) => n.tagName === 'SELECT')[0];
 
   // Switch -> Weekly Challenge (战歌重奏)
   tpSel.value = JSON.stringify('Weekly Challenge');
@@ -4523,7 +4403,7 @@ vm.runInContext(SCRIPT_SRC, sandbox);
 
   // Boolean sub_configs ("True" from Python vs JS boolean true)
   if (!isHidden('External Cmd Path')) throw new Error('Expected External Cmd Path hidden when checkbox=false');
-  const extChk = findNodes(rowByKey('Enable External Cmd'), (n) => n.tagName === 'INPUT' && n.type === 'checkbox')[0];
+  const extChk = findAll(rowByKey('Enable External Cmd'), (n) => n.tagName === 'INPUT' && n.type === 'checkbox')[0];
   extChk.checked = true;
   extChk.onchange();
   if (isHidden('External Cmd Path')) throw new Error('Expected External Cmd Path visible when checkbox=true (Python "True" key)');
@@ -4532,7 +4412,7 @@ vm.runInContext(SCRIPT_SRC, sandbox);
   if (isHidden('Only Priority') || !isHidden('Buy Only')) {
     throw new Error('Expected Only Priority visible and Buy Only hidden initially for Region Modes=["据点兑换"]');
   }
-  const regionChks = findNodes(rowByKey('Region Modes'), (n) => n.tagName === 'INPUT' && n.type === 'checkbox');
+  const regionChks = findAll(rowByKey('Region Modes'), (n) => n.tagName === 'INPUT' && n.type === 'checkbox');
   regionChks[1].checked = true; // enable "买卖货"
   regionChks[1].onchange();
   if (isHidden('Buy Only')) throw new Error('Expected Buy Only visible after checking "买卖货"');
@@ -4543,23 +4423,17 @@ vm.runInContext(SCRIPT_SRC, sandbox);
   process.exit(1);
 });
 """
-            node_code = (
-                f"const SCHEMA = {json.dumps(schema, ensure_ascii=False)};\n"
-                f"const SCRIPT_SRC = {json.dumps(script_src)};\n"
-                + harness
-            )
-            proc = await asyncio.create_subprocess_exec(
-                "node",
-                "-e",
-                node_code,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout_bytes, stderr_bytes = await proc.communicate()
-            stdout_text = stdout_bytes.decode("utf-8", errors="replace")
-            stderr_text = stderr_bytes.decode("utf-8", errors="replace")
-            self.assertEqual(proc.returncode, 0, f"Node okww FarmEchoTask sub_configs check failed:\n{stdout_text}\n{stderr_text}")
-            self.assertIn("OKWW_FARM_ECHO_SUB_CONFIGS_OK", stdout_text)
+        node_code = build_node_dom_harness(
+            f"const SCHEMA = {json.dumps(schema, ensure_ascii=False)};\n"
+            f"const SCRIPT_SRC = {json.dumps(script_src)};\n"
+        ) + harness
+        returncode, stdout_text, stderr_text = await run_node_script(node_code)
+        self.assertEqual(
+            returncode,
+            0,
+            f"Node okww FarmEchoTask sub_configs check failed:\n{stdout_text}\n{stderr_text}",
+        )
+        self.assertIn("OKWW_FARM_ECHO_SUB_CONFIGS_OK", stdout_text)
 
     async def test_admin_settings_queue_and_game_update_check_apis(self) -> None:
         """Cover PR #3 admin settings, queue actions, game update check (with parallel mirror race & cache invalidation)."""
@@ -4605,6 +4479,7 @@ vm.runInContext(SCRIPT_SRC, sandbox);
         fake_res_path = stub_module(
             "CloudGameUID.utils.resource.RESOURCE_PATH",
             OKWW_BINDINGS_PATH=Path("/tmp/nonexistent_okww_bindings.json"),
+            CGM_PROFILE_USAGE_PATH=Path("/tmp/nonexistent_profile_usage.json"),
         )
 
         # Fake httpx.AsyncClient for _remote_head_sha racing test
@@ -4956,6 +4831,7 @@ vm.runInContext(SCRIPT_SRC, sandbox);
                 "CloudGameUID.utils.resource.RESOURCE_PATH": stub_module(
                     "CloudGameUID.utils.resource.RESOURCE_PATH",
                     OKWW_BINDINGS_PATH=Path("/tmp/nonexistent_okww_bindings.json"),
+                    CGM_PROFILE_USAGE_PATH=Path("/tmp/nonexistent_profile_usage.json"),
                 ),
             },
         )

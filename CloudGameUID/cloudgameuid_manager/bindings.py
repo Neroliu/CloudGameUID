@@ -5,9 +5,9 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import json
 from pathlib import Path
-import threading
 from typing import Any
 
+from .jsonstore import JsonStore
 from .schedules import (
     DEFAULT_GAME_METADATA,
     filter_allowed_task_configs,
@@ -16,8 +16,26 @@ from .schedules import (
 from ..utils.sender import sanitize_token
 
 
+def normalize_notify_channel_pref(raw: Any) -> str:
+    """规范化通知渠道偏好；channel:<umo> 里的群标识保留原始大小写。"""
+    value = str(raw or "auto").strip()
+    lower = value.lower()
+    if lower in ("auto", "private", "none"):
+        return lower
+    if lower.startswith("channel:"):
+        return "channel:" + value[len("channel:"):]
+    return "auto"
+
+
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _quota_business_fields(quota: dict[str, object] | None) -> dict[str, object]:
+    """Extract quota business fields while ignoring the volatile updated_at timestamp."""
+    if not isinstance(quota, dict):
+        return {}
+    return {key: value for key, value in quota.items() if key != "updated_at"}
 
 
 def build_account_tag(game_id: str, user_id: str, alias: str) -> str:
@@ -62,6 +80,8 @@ class CGMBoundAccount:
     auto_daily_order: int = 0
     tasks: list[str] = field(default_factory=list)
     task_configs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    regular_tasks: list[str] = field(default_factory=list)
+    regular_task_configs: dict[str, dict[str, Any]] = field(default_factory=dict)
     extra_options: dict[str, Any] = field(default_factory=dict)
     last_cloud_quota: dict[str, Any] = field(default_factory=dict)
 
@@ -93,8 +113,24 @@ class CGMBoundAccount:
         if isinstance(raw_task_configs, dict):
             for tid, cfg in raw_task_configs.items():
                 if str(tid).strip() and isinstance(cfg, dict):
-                    task_configs[str(tid).strip()] = deepcopy(cfg)
+                    task_configs[str(tid).strip()] = cfg
         task_configs = filter_allowed_task_configs(gid, task_configs)
+        raw_regular_tasks = raw.get("regular_tasks")
+        if isinstance(raw_regular_tasks, list):
+            cleaned_regular_tasks = [str(t).strip() for t in raw_regular_tasks if str(t).strip()]
+            regular_tasks = filter_allowed_tasks(gid, cleaned_regular_tasks)
+            if cleaned_regular_tasks and not regular_tasks:
+                meta = DEFAULT_GAME_METADATA.get(gid) or {}
+                regular_tasks = list(meta.get("default_tasks") or [])
+        else:
+            regular_tasks = []
+        raw_regular_configs = raw.get("regular_task_configs")
+        regular_task_configs: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_regular_configs, dict):
+            for tid, cfg in raw_regular_configs.items():
+                if str(tid).strip() and isinstance(cfg, dict):
+                    regular_task_configs[str(tid).strip()] = cfg
+        regular_task_configs = filter_allowed_task_configs(gid, regular_task_configs)
         raw_extra = raw.get("extra_options")
         extra_options = deepcopy(raw_extra) if isinstance(raw_extra, dict) else {}
         raw_quota = raw.get("last_cloud_quota")
@@ -110,6 +146,8 @@ class CGMBoundAccount:
             auto_daily_order=auto_daily_order,
             tasks=tasks,
             task_configs=enforce_locked_task_configs(gid, task_configs),
+            regular_tasks=regular_tasks,
+            regular_task_configs=enforce_locked_task_configs(gid, regular_task_configs),
             extra_options=extra_options,
             last_cloud_quota=last_cloud_quota,
         )
@@ -118,26 +156,40 @@ class CGMBoundAccount:
         return asdict(self)
 
 
-class CGMBindingStore:
+class CGMBindingStore(JsonStore):
     """Thread-safe atomic JSON store mapping (game_id, user_id) to accounts & per-user task configs."""
 
     def __init__(self, path: Path) -> None:
-        self.path = path
-        self._lock = threading.RLock()
-        self._cache: dict[str, Any] | None = None
-        self._cache_mtime_ns: int | None = None
+        super().__init__(path)
         self._sanitized_migrated: bool = False
+        # F31 延迟迁移会破坏测试（构造后立即检查磁盘已清洗），因此保留构造期迁移。
         if self.path.is_file():
             self.migrate_sanitized_configs()
 
-    @staticmethod
-    def _empty_payload() -> dict[str, Any]:
+    def _empty_payload(self) -> dict[str, object]:
         return {
             "games": {},
             "queue_seq": 0,
             "tag_seq": 0,
             "retired_tags": [],
         }
+
+    def _normalize_payload(self, raw: object) -> dict[str, object] | None:
+        if not isinstance(raw, dict) or not isinstance(raw.get("games"), dict):
+            return None
+        payload = {str(key): value for key, value in raw.items()}
+        if not isinstance(payload.get("queue_seq"), int):
+            payload["queue_seq"] = 0
+        if not isinstance(payload.get("tag_seq"), int):
+            payload["tag_seq"] = 0
+        if not isinstance(payload.get("retired_tags"), list):
+            payload["retired_tags"] = []
+        return payload
+
+    def _migrate_payload(self, payload: dict[str, object]) -> bool:
+        migrated = self._sanitize_payload_locked(payload)
+        self._sanitized_migrated = True
+        return migrated > 0
 
     def _sanitize_payload_locked(self, payload: dict[str, Any]) -> int:
         """Sanitize all bound accounts in-place and return the count of modified accounts."""
@@ -194,53 +246,6 @@ class CGMBindingStore:
             if migrated > 0:
                 self._write_raw(payload)
             return migrated
-
-    def _read_raw(self, *, run_migration: bool = True) -> dict[str, Any]:
-        if not self.path.is_file():
-            self._cache = self._empty_payload()
-            self._cache_mtime_ns = None
-            return deepcopy(self._cache)
-        try:
-            mtime_ns = self.path.stat().st_mtime_ns
-        except OSError:
-            return self._empty_payload()
-        if self._cache is not None and self._cache_mtime_ns == mtime_ns:
-            return deepcopy(self._cache)
-        try:
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return self._empty_payload()
-        if not isinstance(payload, dict) or not isinstance(payload.get("games"), dict):
-            return self._empty_payload()
-        if not isinstance(payload.get("queue_seq"), int):
-            payload["queue_seq"] = 0
-        if not isinstance(payload.get("tag_seq"), int):
-            payload["tag_seq"] = 0
-        if not isinstance(payload.get("retired_tags"), list):
-            payload["retired_tags"] = []
-        if run_migration:
-            migrated = self._sanitize_payload_locked(payload)
-            self._sanitized_migrated = True
-            if migrated > 0:
-                self._write_raw(payload)
-                return deepcopy(payload)
-        self._cache = deepcopy(payload)
-        self._cache_mtime_ns = mtime_ns
-        return payload
-
-    def _write_raw(self, payload: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.path.with_suffix(f"{self.path.suffix}.tmp")
-        tmp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        tmp_path.replace(self.path)
-        self._cache = deepcopy(payload)
-        try:
-            self._cache_mtime_ns = self.path.stat().st_mtime_ns
-        except OSError:
-            self._cache_mtime_ns = None
 
     @staticmethod
     def _parse_user_entry(game_id: str, entry: Any) -> tuple[list[CGMBoundAccount], str]:
@@ -451,6 +456,8 @@ class CGMBindingStore:
                         auto_daily_order=existing.auto_daily_order,
                         tasks=list(existing.tasks),
                         task_configs=deepcopy(existing.task_configs),
+                        regular_tasks=list(existing.regular_tasks),
+                        regular_task_configs=deepcopy(existing.regular_task_configs),
                         extra_options=deepcopy(existing.extra_options),
                         last_cloud_quota=deepcopy(existing.last_cloud_quota),
                     )
@@ -533,6 +540,39 @@ class CGMBindingStore:
             self._write_raw(payload)
             return target, "ok"
 
+    def set_auto_daily_notify_channel(
+        self,
+        game_id: str,
+        user_id: str,
+        account_tag: str,
+        channel: str,
+    ) -> CGMBoundAccount | None:
+        """记录账号已绑定的自动每日通知渠道（auto / private / none / channel:<key>）。"""
+        gid = str(game_id or "").strip().lower()
+        uid = str(user_id)
+        tag = str(account_tag or "").strip()
+        clean = normalize_notify_channel_pref(channel)
+        with self._lock:
+            payload = self._read_raw()
+            users = self._game_users_locked(payload, gid)
+            accounts, active_alias = self._parse_user_entry(gid, users.get(uid))
+            target: CGMBoundAccount | None = None
+            for acc in accounts:
+                if acc.account_tag == tag:
+                    target = acc
+                    break
+            if target is None:
+                return None
+            extra = dict(target.extra_options or {})
+            extra["auto_daily_notify_channel"] = clean
+            target.extra_options = extra
+            users[uid] = {
+                "active_alias": active_alias,
+                "accounts": [acc.to_dict() for acc in accounts],
+            }
+            self._write_raw(payload)
+            return target
+
     def update_task_profile(
         self,
         game_id: str,
@@ -541,10 +581,12 @@ class CGMBindingStore:
         *,
         tasks: list[str] | None = None,
         task_configs: dict[str, dict[str, Any]] | None = None,
+        regular_tasks: list[str] | None = None,
+        regular_task_configs: dict[str, dict[str, Any]] | None = None,
         extra_options: dict[str, Any] | None = None,
         auto_daily: bool | None = None,
     ) -> tuple[CGMBoundAccount | None, str]:
-        """Atomically update a user's per-account task list, per-task config overrides, and auto_daily."""
+        """Atomically update a user's daily/regular task profiles and auto_daily."""
         gid = str(game_id or "").strip().lower()
         uid = str(user_id)
         with self._lock:
@@ -581,6 +623,20 @@ class CGMBindingStore:
                     filter_allowed_task_configs(gid, task_configs),
                 )
 
+            if regular_tasks is not None:
+                cleaned_regular_tasks = [str(t).strip() for t in regular_tasks if str(t).strip()]
+                filtered_regular_tasks = filter_allowed_tasks(gid, cleaned_regular_tasks)
+                if cleaned_regular_tasks and not filtered_regular_tasks:
+                    meta = DEFAULT_GAME_METADATA.get(gid) or {}
+                    filtered_regular_tasks = list(meta.get("default_tasks") or [])
+                target.regular_tasks = filtered_regular_tasks
+
+            if regular_task_configs is not None:
+                target.regular_task_configs = enforce_locked_task_configs(
+                    gid,
+                    filter_allowed_task_configs(gid, regular_task_configs),
+                )
+
             if extra_options is not None:
                 cleaned_extra: dict[str, Any] = {}
                 for key in ("workflow_name", "workflow_step_path", "one_dragon_config", "plan_id"):
@@ -591,6 +647,14 @@ class CGMBindingStore:
                     cleaned_extra["use_paid_time"] = bool(extra_options["use_paid_time"])
                 elif "use_paid_time" in (target.extra_options or {}):
                     cleaned_extra["use_paid_time"] = bool(target.extra_options["use_paid_time"])
+                if "auto_daily_notify_channel" in extra_options:
+                    cleaned_extra["auto_daily_notify_channel"] = normalize_notify_channel_pref(
+                        extra_options.get("auto_daily_notify_channel")
+                    )
+                elif "auto_daily_notify_channel" in (target.extra_options or {}):
+                    cleaned_extra["auto_daily_notify_channel"] = normalize_notify_channel_pref(
+                        target.extra_options.get("auto_daily_notify_channel")
+                    )
                 target.extra_options = cleaned_extra
 
             users[uid] = {
@@ -632,6 +696,7 @@ class CGMBindingStore:
         selector: str | None,
         *,
         task_id: str | None = None,
+        profile: str | None = None,
     ) -> CGMBoundAccount | None:
         gid = str(game_id or "").strip().lower()
         uid = str(user_id)
@@ -642,11 +707,21 @@ class CGMBindingStore:
             target = self._resolve_in_accounts(accounts, active_alias, selector)
             if target is None:
                 return None
+            profile_key = str(profile or "").strip().lower()
             if task_id and task_id.strip():
-                target.task_configs.pop(task_id.strip(), None)
+                tid = task_id.strip()
+                if profile_key == "regular":
+                    target.regular_task_configs.pop(tid, None)
+                elif profile_key == "daily":
+                    target.task_configs.pop(tid, None)
+                else:
+                    target.task_configs.pop(tid, None)
+                    target.regular_task_configs.pop(tid, None)
             else:
                 target.tasks = []
                 target.task_configs = {}
+                target.regular_tasks = []
+                target.regular_task_configs = {}
                 target.extra_options = {}
             users[uid] = {
                 "active_alias": active_alias,
@@ -676,6 +751,9 @@ class CGMBindingStore:
                 return None
             saved_quota = deepcopy(quota)
             saved_quota.setdefault("updated_at", _now_iso())
+            if _quota_business_fields(target.last_cloud_quota) == _quota_business_fields(saved_quota):
+                # 业务字段未变化时跳过写盘，避免轮询把整份绑定库反复重写。
+                return target
             target.last_cloud_quota = saved_quota
             users[uid] = {
                 "active_alias": active_alias,
